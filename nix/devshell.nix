@@ -3,54 +3,46 @@
 # Fedora with the distro's -devel packages is still the normal dev loop; this
 # exists so a machine without them can build, and so the flake's own inputs can
 # be checked without a full build.
+#
+# The compile-time inputs are the Linux package's own, so the shell cannot drift
+# from what the derivation builds with.
 {
   lib,
   mkShell,
   rustToolchain,
-  pkg-config,
-  clang,
   libclang,
-  libplacebo,
-  vulkan-headers,
   vulkan-loader,
-  libxkbcommon,
-  fontconfig,
-  wayland,
   libGL,
   nixfmt,
   sources,
+  linux,
 }:
 
 mkShell {
   nativeBuildInputs = [
     # The same rust-lang build the packages use, Windows target included.
     rustToolchain
-    pkg-config
-    clang
     libclang
     nixfmt
-  ];
+  ]
+  ++ linux.nativeBuildInputs;
 
-  buildInputs = [
-    libplacebo
-    vulkan-headers
+  # `linux.buildInputs` plus the two libraries that only matter at run time.
+  buildInputs = linux.buildInputs ++ [
     vulkan-loader
-    libxkbcommon
-    fontconfig
-    wayland
     libGL
   ];
 
   env = {
-    SIPHON_CHILLAX_TTF = "${sources.chillax}/Fonts/TTF/Chillax-Variable.ttf";
+    SIPHON_CHILLAX_TTF = sources.chillaxTtf;
     LIBCLANG_PATH = "${lib.getLib libclang}/lib";
     # `ash` loads vulkan-1.so at run time, and the window needs a driver.
-    LD_LIBRARY_PATH = lib.makeLibraryPath [
-      vulkan-loader
-      libplacebo
-      wayland
-      libxkbcommon
-      libGL
-    ];
+    LD_LIBRARY_PATH = lib.makeLibraryPath (
+      linux.buildInputs
+      ++ [
+        vulkan-loader
+        libGL
+      ]
+    );
   };
 }

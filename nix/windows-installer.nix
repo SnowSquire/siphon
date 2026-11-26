@@ -27,6 +27,7 @@
   installerSrc,
   version,
   label ? "",
+  notices,
   sources,
 }:
 
@@ -36,13 +37,19 @@ let
   base = "siphon-${version}${label}";
 in
 stdenvNoCC.mkDerivation {
-  pname = "siphon-windows-installer";
-  inherit version;
+  # The label is part of the derivation name, so a tag build and a branch build
+  # of one version are distinguishable in the store as well as in the file
+  # names.
+  name = "siphon-windows-installer-${version}${label}";
 
   # The license texts, the fonts' OFL files, the NSIS script and the VC++
   # redistributable bootstrapper: the whole of what packaging reads, and
   # nothing else, so editing a note or the flake does not rebuild the setup.
   src = installerSrc;
+
+  # Both the staged files' mtimes and the two zips are stamped with this, so a
+  # rebuild is byte-identical.
+  env.SOURCE_DATE_EPOCH = sources.sourceDateEpoch;
 
   nativeBuildInputs = [
     nsis
@@ -56,6 +63,11 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$stage" "$dist"
 
     cp ${windows}/bin/siphon.exe ${windows}/bin/siphon-daemon.exe "$stage/"
+
+    # The Rust crates' notices; the C libraries' texts are copied below. Both
+    # live beside the executables, which is where the tray's "Third-party
+    # licenses" entry looks for this file.
+    cp ${notices}/THIRD-PARTY-NOTICES.txt "$stage/"
 
     cp LICENSE-MIT LICENSE-APACHE README.md "$stage/"
     # The bundled face is OFL and its license text has to travel with it.
@@ -77,7 +89,7 @@ stdenvNoCC.mkDerivation {
     # NSIS records the staged files' timestamps and zip stores them per entry,
     # so pin them: without this the setup differs in a handful of bytes and the
     # zips differ in their entry headers.
-    epoch=''${SOURCE_DATE_EPOCH:-315532800} # 1980-01-01, the oldest date zip stores
+    epoch="$SOURCE_DATE_EPOCH"
     find "$stage" -exec touch -h -d "@$epoch" {} +
 
     # `File` inside the script resolves against the script's own directory, so

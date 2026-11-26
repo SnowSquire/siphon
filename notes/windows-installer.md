@@ -214,5 +214,5 @@ upgrade path to preserve.
 `nix build --rebuild .#windows-installer` produces byte-identical artifacts.
 Two details make that hold: NSIS records the staged files' timestamps, and a zip
 stores each entry's, so the staging tree and the PDBs are pinned to
-`SOURCE_DATE_EPOCH` (which the stdenv sets) before packing, and both zips are
-written with `zip -X`.
+`SOURCE_DATE_EPOCH` (named in the derivation from the same constant the payload
+uses) before packing, and both zips are written with `zip -X`.

@@ -40,6 +40,7 @@ use windows_sys::Win32::UI::Shell::NIN_SELECT;
 use windows_sys::Win32::UI::Shell::NOTIFYICON_VERSION_4;
 use windows_sys::Win32::UI::Shell::NOTIFYICONDATAW;
 use windows_sys::Win32::UI::Shell::Shell_NotifyIconW;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::AppendMenuW;
 use windows_sys::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
 use windows_sys::Win32::UI::WindowsAndMessaging::CreatePopupMenu;
@@ -64,6 +65,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::SM_CYICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSMICON;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_BOTTOMALIGN;
@@ -112,7 +114,13 @@ const WM_TRAY: u32 = WM_APP + 1;
 const NIN_KEYSELECT: u32 = 1025;
 const MENU_OPEN: i32 = 1001;
 const MENU_RESTART: i32 = 1002;
-const MENU_QUIT: i32 = 1003;
+const MENU_LICENSES: i32 = 1003;
+const MENU_QUIT: i32 = 1004;
+
+/// The file `nix/notices.nix` generates and the installer stages beside the
+/// executables. Nothing is embedded: a dev build has no such file, and only a
+/// payload that ships copies has to carry the notices.
+const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
 
 #[cfg(debug_assertions)]
 const TOOLTIP: &str = "Siphon Dev";
@@ -413,6 +421,7 @@ fn show_menu(hwnd: HWND) {
     }
     let open = wide("Open");
     let restart = wide("Restart service");
+    let licenses = wide("Third-party licenses");
     let quit = wide("Quit");
     // SAFETY: appending a string item to a live menu with a nul-terminated
     // label that outlives the call.
@@ -420,6 +429,9 @@ fn show_menu(hwnd: HWND) {
     // SAFETY: appending a string item to a live menu with a nul-terminated
     // label that outlives the call.
     unsafe { AppendMenuW(menu, MF_STRING, MENU_RESTART as usize, restart.as_ptr()) };
+    // SAFETY: appending a string item to a live menu with a nul-terminated
+    // label that outlives the call.
+    unsafe { AppendMenuW(menu, MF_STRING, MENU_LICENSES as usize, licenses.as_ptr()) };
     // SAFETY: appending a string item to a live menu with a nul-terminated
     // label that outlives the call.
     unsafe { AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit.as_ptr()) };
@@ -447,8 +459,55 @@ fn show_menu(hwnd: HWND) {
         dispatch(TrayAction::Show);
     } else if picked == MENU_RESTART {
         dispatch(TrayAction::Restart);
+    } else if picked == MENU_LICENSES {
+        open_notices();
     } else if picked == MENU_QUIT {
         dispatch(TrayAction::Quit);
+    }
+}
+
+/// Hands the notices beside the executable to the shell's default text
+/// viewer. The file is part of the package, so a missing one only happens in a
+/// dev build, and that is a log line rather than an error to the user.
+fn open_notices() {
+    let Ok(exe) = std::env::current_exe() else {
+        tracing::warn!(target: "tray", "cannot resolve the executable path");
+        return;
+    };
+    let Some(directory) = exe.parent() else {
+        tracing::warn!(target: "tray", "{} has no parent directory", exe.display());
+        return;
+    };
+    let path = directory.join(NOTICES);
+    if !path.exists() {
+        tracing::warn!(
+            target: "tray",
+            "no {NOTICES} beside {}; only a packaged build ships one",
+            exe.display()
+        );
+        return;
+    }
+    let operation = wide("open");
+    let file = wide(&path.to_string_lossy());
+    // SAFETY: both strings are nul-terminated and outlive the call; the shell
+    // resolves `open` itself and needs no owning window.
+    let result = unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute returns a value <= 32 when it fails.
+    if result as isize <= 32 {
+        tracing::warn!(
+            target: "tray",
+            "the shell could not open {}",
+            path.display()
+        );
     }
 }
 

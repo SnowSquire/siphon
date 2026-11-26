@@ -6,7 +6,7 @@
 let
   # nixos-unstable currently packages xwin 0.9.0; the manifest selection and the
   # splat layout below are the 0.10.0 ones, so that is the version this flake
-  # builds. It is used when nixpkgs' package is any other version.
+  # builds.
   xwinVersion = "0.10.0";
 
   # The Windows SDK and VC toolset to pin. Both names are manifest v18
@@ -15,8 +15,10 @@ let
   sdkVersion = "10.0.28000";
   crtVersion = "14.52";
 
-  # The Microsoft Software License Terms cover the CRT and the SDK. Both
-  # derivations that carry those files say so, and the flake's
+  shadercVersion = "2026.4";
+
+  # One checkout of the Microsoft Software License Terms covers the CRT and the
+  # SDK. Both derivations that carry those files say so, and the flake's
   # `allowUnfreePredicate` names them.
   msvcLicense = {
     fullName = "Microsoft Software License Terms";
@@ -24,6 +26,12 @@ let
     free = false;
     url = "https://visualstudio.microsoft.com/license-terms/mt644918/";
   };
+
+  # The one date every reproducible artifact is stamped with: 1980-01-01, the
+  # oldest date zip stores. The stdenv's fallback is the same value; naming it
+  # here keeps the payload and the installer from drifting apart if that
+  # fallback ever moves.
+  sourceDateEpoch = "315532800";
 
   # The Visual Studio 18 channel manifest, the same document `xwin
   # --manifest-version 18` fetches from `https://aka.ms/vs/18/stable/channel`
@@ -43,71 +51,52 @@ let
     "--crt-version=${crtVersion}"
   ];
 
-  # xwin 0.10.0. See `xwinVersion` above; everything else here is written for
-  # the `--manifest` / `--preserve-ms-arch-notation` interface.
-  xwin =
-    if pkgs.xwin.version == xwinVersion then
-      pkgs.xwin
-    else
-      pkgs.rustPlatform.buildRustPackage {
-        pname = "xwin";
-        version = xwinVersion;
+  # xwin 0.10.0, with nixpkgs' own packaging: anything that moved between 0.9
+  # and 0.10 (features, build inputs) stays declared in one place.
+  xwin = pkgs.xwin.overrideAttrs (old: {
+    version = xwinVersion;
+    src = pkgs.fetchFromGitHub {
+      owner = "Jake-Shadle";
+      repo = "xwin";
+      tag = xwinVersion;
+      hash = "sha256-kUbRHrM88x3ezy0+GIpbGQfEROn16dSwPtobjdYauRM=";
+    };
+    cargoHash = "sha256-34v/YDT0Juwjv8EbwsOsmbp/Q89Z4c+BYxcA60X7Q3A=";
+    # The upstream tests want a compiler and a live manifest; the SDK below is
+    # the actual check that the binary works.
+    doCheck = false;
+    doInstallCheck = false;
+  });
 
-        src = pkgs.fetchFromGitHub {
-          owner = "Jake-Shadle";
-          repo = "xwin";
-          tag = xwinVersion;
-          hash = "sha256-kUbRHrM88x3ezy0+GIpbGQfEROn16dSwPtobjdYauRM=";
-        };
-        cargoHash = "sha256-34v/YDT0Juwjv8EbwsOsmbp/Q89Z4c+BYxcA60X7Q3A=";
-
-        nativeBuildInputs = [ pkgs.pkg-config ];
-        buildInputs = [ pkgs.openssl ];
-
-        doCheck = false;
-
-        meta.mainProgram = "xwin";
-      };
+  # The two derivations that reach the network by hand need the CA bundle; the
+  # stdenv does not put one in front of them.
+  caBundleEnv = {
+    SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+    NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  };
 
   # The CRT and SDK payloads, downloaded once and pinned by the hash of the whole
   # cache directory. `xwin download` without `--temp` keeps them under `dl/` and
   # `unpack/`, which is what `xwin splat` reads below.
-  msvcCache = pkgs.stdenvNoCC.mkDerivation {
-    pname = "win-sdk-cache";
-    version = "${sdkVersion}-${crtVersion}";
+  msvcCache =
+    pkgs.runCommandLocal "win-sdk-cache-${sdkVersion}-${crtVersion}"
+      (
+        caBundleEnv
+        // {
+          nativeBuildInputs = [ xwin ];
 
-    dontUnpack = true;
-    nativeBuildInputs = [
-      xwin
-      pkgs.cacert
-    ];
+          # The hash covers the downloaded payloads only, not whatever fixup would
+          # rewrite, so the phases are bypassed and the command produces `$out`.
+          outputHashMode = "recursive";
+          outputHash = "sha256-yAmCLyRrBm+6LCnmpRjmdqOvoGjcePkw4Fv1KZZHSP0=";
 
-    outputHashMode = "recursive";
-    outputHash = "sha256-yAmCLyRrBm+6LCnmpRjmdqOvoGjcePkw4Fv1KZZHSP0=";
-
-    # The hash covers the downloaded payloads only, not whatever this nixpkgs'
-    # fixup pass would rewrite.
-    dontFixup = true;
-
-    env = {
-      SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-    };
-
-    meta.license = msvcLicense;
-
-    buildPhase = ''
-      runHook preBuild
-      xwin ${lib.concatStringsSep " " xwinArgs} --cache-dir="$PWD/cache" download
-      runHook postBuild
-    '';
-
-    installPhase = ''
-      runHook preInstall
-      mv cache $out
-      runHook postInstall
-    '';
-  };
+          meta.license = msvcLicense;
+        }
+      )
+      ''
+        xwin ${lib.escapeShellArgs xwinArgs} --cache-dir="$PWD/cache" download
+        mv cache $out
+      '';
 
   # The splat clang-cl, lld-link and the C dependencies of the Rust crates read
   # their headers and import libraries from. `--preserve-ms-arch-notation` keeps
@@ -124,7 +113,7 @@ let
 
     buildPhase = ''
       runHook preBuild
-      xwin ${lib.concatStringsSep " " xwinArgs} --cache-dir=. \
+      xwin ${lib.escapeShellArgs xwinArgs} --cache-dir=. \
         splat --output="$PWD/splat" --preserve-ms-arch-notation
       runHook postBuild
     '';
@@ -169,62 +158,52 @@ let
   # needs glslang, SPIRV-Tools and SPIRV-Headers side by side. `git-sync-deps`
   # clones exactly the revisions named in `DEPS`; this fixed-output derivation
   # runs it once and records the tree, so the build itself stays offline.
-  shaderc = pkgs.stdenvNoCC.mkDerivation {
-    pname = "shaderc-synced";
-    version = "2026.4";
-
-    src = pkgs.fetchgit {
-      url = "https://github.com/google/shaderc";
-      rev = "b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc";
-      hash = "sha256-T9+bpLgBQc3XmyMKL3l2Us6ZJ2d7LZJL/FpSCgA3OfE=";
-    };
-
-    nativeBuildInputs = [
-      pkgs.git
-      pkgs.python3
-    ];
-
-    outputHashMode = "recursive";
-    outputHash = "sha256-2h1faV1xBQwIjEGnOb2h//adKPtDpc3ARiwFQnB7VRI=";
-
-    # The hash covers the checked-out sources only. `fixupPhase` would rewrite
-    # shebangs to this nixpkgs' bash, which changes whenever nixpkgs does.
-    dontFixup = true;
-
-    env = {
-      SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      # `git-sync-deps` shells out to git, which wants an identity even for the
-      # checkouts it only reads.
-      GIT_AUTHOR_NAME = "nix";
-      GIT_AUTHOR_EMAIL = "nix@localhost";
-    };
-
-    buildPhase = ''
-      runHook preBuild
-      cp -a "$src" shaderc
-      chmod -R u+w shaderc
-      (cd shaderc && python3 utils/git-sync-deps)
-      # The clones carry their own history, which the build does not read and
-      # which would make the output depend on packfile layout.
-      find shaderc -name .git -prune -exec rm -rf {} +
-      runHook postBuild
-    '';
-
-    installPhase = ''
-      runHook preInstall
-      mv shaderc $out
-      runHook postInstall
-    '';
+  shadercSrc = pkgs.fetchgit {
+    url = "https://github.com/google/shaderc";
+    rev = "b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc";
+    hash = "sha256-T9+bpLgBQc3XmyMKL3l2Us6ZJ2d7LZJL/FpSCgA3OfE=";
   };
 
+  shaderc =
+    pkgs.runCommandLocal "shaderc-synced-${shadercVersion}"
+      (
+        caBundleEnv
+        // {
+          nativeBuildInputs = [
+            pkgs.git
+            pkgs.python3
+          ];
+
+          # `git-sync-deps` shells out to git, which wants an identity even for the
+          # checkouts it only reads.
+          GIT_AUTHOR_NAME = "nix";
+          GIT_AUTHOR_EMAIL = "nix@localhost";
+
+          # The hash covers the checked-out sources only. A fixup pass would rewrite
+          # shebangs to this nixpkgs' bash, which changes whenever nixpkgs does.
+          outputHashMode = "recursive";
+          outputHash = "sha256-2h1faV1xBQwIjEGnOb2h//adKPtDpc3ARiwFQnB7VRI=";
+        }
+      )
+      ''
+        cp -a ${shadercSrc} shaderc
+        chmod -R u+w shaderc
+        (cd shaderc && python3 utils/git-sync-deps)
+        # The clones carry their own history, which the build does not read and
+        # which would make the output depend on packfile layout.
+        find shaderc -name .git -prune -exec rm -rf {} +
+        mv shaderc $out
+      '';
+
   # The Vulkan SDK layout libplacebo's Windows build and `libplacebo-sys` expect:
-  # an `Include/` holding `vulkan/` and `vk_video/`. nixpkgs' `vulkan-headers`
-  # is the same Khronos headers under the usual `include/`.
+  # an `Include/` holding `vulkan/` and `vk_video/`, and the registry the meson
+  # build reads `vk.xml` from.
   vulkanSdk = pkgs.runCommand "vulkan-sdk-msvc" { } ''
-    mkdir -p $out/Include
+    mkdir -p $out/Include $out/share/vulkan/registry
     ln -s ${pkgs.vulkan-headers}/include/vulkan $out/Include/vulkan
     ln -s ${pkgs.vulkan-headers}/include/vk_video $out/Include/vk_video
+    ln -s ${pkgs.vulkan-headers}/share/vulkan/registry/vk.xml \
+      $out/share/vulkan/registry/vk.xml
   '';
 in
 {
@@ -232,10 +211,14 @@ in
     chillax
     libplacebo
     libplaceboRev
-    msvcCache
     msvcSdk
     shaderc
+    shadercVersion
+    sourceDateEpoch
     vulkanSdk
-    xwin
     ;
+
+  # The one path the three cargo builds name; `crates/ui/build.rs` reads it as
+  # `SIPHON_CHILLAX_TTF`.
+  chillaxTtf = "${chillax}/Fonts/TTF/Chillax-Variable.ttf";
 }

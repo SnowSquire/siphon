@@ -19,15 +19,11 @@
   nasm,
   perl,
   llvmPackages_23,
-  vulkan-headers,
   sources,
   # `-march=` for every C/C++ translation unit and `-C target-cpu=` for rustc,
   # e.g. `"znver4"`. `null` keeps the release artifact's generic x86-64, which
   # is the one that has to run on a stranger's machine.
   cpu ? null,
-  # `shared` ships `libplacebo-<api>.dll` beside the executables; `static` links
-  # the archive into `siphon.exe` instead, which drops the DLL from the payload.
-  libplaceboLink ? "shared",
 }:
 let
   # The MSVC STL in the pinned toolset refuses anything older than clang 22
@@ -45,6 +41,15 @@ let
   clangBin = lib.getBin clang-unwrapped;
   llvmBin = lib.getBin llvm;
   lldBin = lib.getBin lld;
+  toolchain = [
+    llvmBin
+    lldBin
+    clangBin
+  ];
+
+  # The two cross-compiled libraries carry the tuning in their own name, so a
+  # zen4 and a generic build are distinguishable in the store.
+  variant = lib.optionalString (cpu != null) "-${cpu}";
 
   sdk = sources.msvcSdk;
   crt = "${sdk}/crt";
@@ -55,19 +60,18 @@ let
 
   # The MSVC CRT and Windows SDK headers and import libraries. The flattened
   # layout is the one `xwin splat` produces on a case-sensitive filesystem.
-  msvcIncludeDirs = [
+  includeDirs = [
     "${crt}/include"
     "${winSdk}/include/ucrt"
     "${winSdk}/include/um"
     "${winSdk}/include/shared"
+    "${sources.vulkanSdk}/Include"
   ];
-  msvcLibDirs = [
+  libDirs = [
     "${crt}/lib/${arch}"
     "${winSdk}/lib/um/${arch}"
     "${winSdk}/lib/ucrt/${arch}"
   ];
-
-  vulkanInclude = "${sources.vulkanSdk}/Include";
 
   # One CPU choice, in every flag list a build reads: clang-cl's `-march` for
   # the crates' C shims, the CMake toolchain file shaderc gets, meson's cross
@@ -75,97 +79,127 @@ let
   # `-C target-cpu`. A build that tuned only the Rust half would still call into
   # a generic libplacebo, and one that tuned only C would leave the pipeline on
   # the baseline ISA.
-  march = lib.optionalString (cpu != null) " -march=${cpu}";
-  cpuRust = lib.optionalString (cpu != null) " -C target-cpu=${cpu}";
-  staticPlacebo = libplaceboLink == "static";
+  march = lib.optional (cpu != null) "-march=${cpu}";
+  target = "--target=x86_64-pc-windows-msvc";
 
   # clang-cl takes `/imsvc`; libclang in bindgen's GNU driver mode wants
   # `-isystem` and the target triple.
-  clangFlags =
-    lib.concatMapStrings (dir: " /imsvc${dir}") (msvcIncludeDirs ++ [ vulkanInclude ]) + march;
-  bindgenFlags =
-    lib.concatMapStrings (dir: " -isystem ${dir}") (
-      msvcIncludeDirs
-      ++ [
-        vulkanInclude
-      ]
-    )
-    + march;
-  # `-Lnative=` for the SDK's import libraries, shaderc's archive when a static
-  # libplacebo has to name it, and the CPU, which rustc spells differently.
-  rustLinkFlags =
-    lib.concatMapStrings (dir: " -Lnative=${dir}") msvcLibDirs
-    + lib.optionalString staticPlacebo " -Lnative=${shaderc}/lib"
-    + cpuRust;
+  clangFlags = lib.concatStringsSep " " (
+    [ target ] ++ map (dir: "/imsvc${dir}") includeDirs ++ march
+  );
+  bindgenFlags = lib.concatStringsSep " " (
+    [ target ]
+    ++ lib.concatMap (dir: [
+      "-isystem"
+      dir
+    ]) includeDirs
+    ++ march
+  );
+  # `-Lnative=` for the SDK's import libraries and shaderc's archive, which a
+  # static libplacebo names on its own link line, plus the CPU, which rustc
+  # spells differently.
+  rustLinkFlags = lib.concatStringsSep " " (
+    map (dir: "-Lnative=${dir}") libDirs
+    ++ [ "-Lnative=${shaderc}/lib" ]
+    ++ lib.optional (cpu != null) "-C target-cpu=${cpu}"
+  );
 
   # The C/C++ build scripts (shaderc's CMake, libplacebo's meson) read the SDK
-  # from these, so the cross files above do not have to repeat the paths.
+  # from these, so their cross files do not have to repeat the paths.
   msvcEnv = {
-    INCLUDE = lib.concatStringsSep ";" (msvcIncludeDirs ++ [ vulkanInclude ]);
-    LIB = lib.concatStringsSep ";" msvcLibDirs;
+    INCLUDE = lib.concatStringsSep ";" includeDirs;
+    LIB = lib.concatStringsSep ";" libDirs;
   };
 
   # The CMake cross file: clang-cl and lld-link, with the SDK flags on the
   # compile line so CMake's compiler checks work without an environment.
-  msvcCmake = writeText "msvc-cross.cmake" ''
-    set(CMAKE_SYSTEM_NAME Windows)
-    set(CMAKE_SYSTEM_PROCESSOR x86_64)
-    set(CMAKE_C_COMPILER ${clangBin}/bin/clang-cl)
-    set(CMAKE_CXX_COMPILER ${clangBin}/bin/clang-cl)
-    set(CMAKE_LINKER ${lldBin}/bin/lld-link)
-    set(CMAKE_AR ${llvmBin}/bin/llvm-lib)
-    set(CMAKE_RC_COMPILER ${llvmBin}/bin/llvm-rc)
-    set(CMAKE_MT ${llvmBin}/bin/llvm-mt)
-    set(CMAKE_C_COMPILER_TARGET x86_64-pc-windows-msvc)
-    set(CMAKE_CXX_COMPILER_TARGET x86_64-pc-windows-msvc)${
-      lib.optionalString (cpu != null) ''
+  msvcCmake = writeText "msvc-cross.cmake" (
+    lib.concatLines (
+      [
+        "set(CMAKE_SYSTEM_NAME Windows)"
+        "set(CMAKE_SYSTEM_PROCESSOR x86_64)"
+        "set(CMAKE_C_COMPILER ${clangBin}/bin/clang-cl)"
+        "set(CMAKE_CXX_COMPILER ${clangBin}/bin/clang-cl)"
+        "set(CMAKE_LINKER ${lldBin}/bin/lld-link)"
+        "set(CMAKE_AR ${llvmBin}/bin/llvm-lib)"
+        "set(CMAKE_RC_COMPILER ${llvmBin}/bin/llvm-rc)"
+        "set(CMAKE_MT ${llvmBin}/bin/llvm-mt)"
+        "set(CMAKE_C_COMPILER_TARGET x86_64-pc-windows-msvc)"
+        "set(CMAKE_CXX_COMPILER_TARGET x86_64-pc-windows-msvc)"
+      ]
+      ++ lib.optionals (cpu != null) [
+        ""
+        "# shaderc is the only CMake build here; its flags come from this file."
+        "set(CMAKE_C_FLAGS_INIT \"-march=${cpu}\")"
+        "set(CMAKE_CXX_FLAGS_INIT \"-march=${cpu}\")"
+      ]
+    )
+  );
 
-        # shaderc is the only CMake build here; its flags come from this file.
-        set(CMAKE_C_FLAGS_INIT "-march=${cpu}")
-        set(CMAKE_CXX_FLAGS_INIT "-march=${cpu}")''
-    }
-  '';
+  # The meson cross file. Meson arrays take single-quoted strings, which is all
+  # the value renderer has to know about; `needs_exe_wrapper` is here because
+  # nothing the build produces is run during the build.
+  mesonValue =
+    value:
+    if lib.isList value then
+      "[${lib.concatMapStringsSep ", " mesonValue value}]"
+    else if lib.isBool value then
+      lib.boolToString value
+    else
+      "'${value}'";
 
-  # The meson cross file. `needs_exe_wrapper` is here because nothing the build
-  # produces is run during the build.
-  msvcMeson = writeText "msvc-cross.ini" ''
-    [binaries]
-    c = 'clang-cl'
-    cpp = 'clang-cl'
-    ar = 'llvm-lib'
-    strip = 'llvm-strip'
-    windres = 'llvm-rc'
-    pkg-config = 'pkg-config'
+  mesonFlags = [
+    target
+    "-fuse-ld=lld"
+  ]
+  ++ march
+  ++ map (dir: "/imsvc${dir}") includeDirs;
+  mesonLinkFlags = map (dir: "/libpath:${dir}") libDirs;
 
-    [host_machine]
-    system = 'windows'
-    subsystem = 'windows'
-    kernel = 'nt'
-    cpu_family = 'x86_64'
-    cpu = 'x86_64'
-    endian = 'little'
+  msvcMeson = writeText "msvc-cross.ini" (
+    lib.generators.toINI
+      {
+        mkKeyValue = lib.generators.mkKeyValueDefault { mkValueString = mesonValue; } "=";
+      }
+      {
+        binaries = {
+          c = "${clangBin}/bin/clang-cl";
+          cpp = "${clangBin}/bin/clang-cl";
+          ar = "${llvmBin}/bin/llvm-lib";
+          strip = "${llvmBin}/bin/llvm-strip";
+          windres = "${llvmBin}/bin/llvm-rc";
+          pkg-config = "pkg-config";
+        };
 
-    [built-in options]
-    c_args = ['--target=x86_64-pc-windows-msvc', '-fuse-ld=lld'${
-      lib.optionalString (cpu != null) ", '-march=${cpu}'"
-    }${lib.concatMapStrings (dir: ", '/imsvc${dir}'") (msvcIncludeDirs ++ [ vulkanInclude ])}]
-    cpp_args = ['--target=x86_64-pc-windows-msvc', '-fuse-ld=lld'${
-      lib.optionalString (cpu != null) ", '-march=${cpu}'"
-    }${lib.concatMapStrings (dir: ", '/imsvc${dir}'") (msvcIncludeDirs ++ [ vulkanInclude ])}]
-    c_link_args = [${lib.concatMapStrings (dir: "'/libpath:${dir}', ") msvcLibDirs}]
-    cpp_link_args = [${lib.concatMapStrings (dir: "'/libpath:${dir}', ") msvcLibDirs}]
+        host_machine = {
+          system = "windows";
+          subsystem = "windows";
+          kernel = "nt";
+          cpu_family = "x86_64";
+          cpu = "x86_64";
+          endian = "little";
+        };
 
-    [properties]
-    needs_exe_wrapper = true
-  '';
+        "built-in options" = {
+          c_args = mesonFlags;
+          cpp_args = mesonFlags;
+          c_link_args = mesonLinkFlags;
+          cpp_link_args = mesonLinkFlags;
+        };
+
+        properties = {
+          needs_exe_wrapper = true;
+        };
+      }
+  );
 
   # shaderc's GLSL compiler, statically linked so libplacebo gains no second
   # DLL. Mirrors the release's old shell build: the `shaderc_combined` archive,
   # the public headers, and a pkg-config file naming the archive rather than
   # the shared target shaderc's own `.pc` describes.
   shaderc = stdenvNoCC.mkDerivation {
-    pname = "shaderc-msvc";
-    version = "2026.4";
+    pname = "shaderc-msvc${variant}";
+    version = sources.shadercVersion;
 
     src = sources.shaderc;
 
@@ -173,10 +207,8 @@ let
       cmake
       ninja
       python3
-      llvmBin
-      lldBin
-      clangBin
-    ];
+    ]
+    ++ toolchain;
 
     env = msvcEnv;
 
@@ -219,7 +251,7 @@ let
 
       Name: shaderc
       Description: Shaderc static SPIR-V compiler (combined archive)
-      Version: 2026.4
+      Version: ${sources.shadercVersion}
       Libs: -L$out/lib -lshaderc_combined
       Cflags: -I$out/include
       EOF
@@ -227,11 +259,11 @@ let
     '';
   };
 
-  # libplacebo against the cross-built shaderc. Same options as the release's
-  # old shell build: Vulkan enabled but no platform GL/D3D11, no optional
-  # codecs or lcms, demos and tests off.
+  # libplacebo against the cross-built shaderc. Vulkan on, no platform
+  # GL/D3D11, no optional codecs or lcms, demos and tests off; the archive is
+  # what gets linked into `siphon.exe`, so there is no DLL beside it.
   libplacebo = stdenvNoCC.mkDerivation {
-    pname = "libplacebo-msvc";
+    pname = "libplacebo-msvc${variant}";
     version = "unstable-${lib.substring 0 8 sources.libplaceboRev}";
 
     src = sources.libplacebo;
@@ -248,10 +280,8 @@ let
       ninja
       pkg-config
       python3
-      llvmBin
-      lldBin
-      clangBin
-    ];
+    ]
+    ++ toolchain;
 
     env = msvcEnv;
 
@@ -263,9 +293,10 @@ let
         --libdir=lib \
         --bindir=bin \
         --buildtype=release \
-        ${lib.optionalString staticPlacebo "-Ddefault_library=static \\\n        "}-Dvulkan=enabled \
+        -Ddefault_library=static \
+        -Dvulkan=enabled \
         -Dvk-proc-addr=disabled \
-        -Dvulkan-registry=${vulkan-headers}/share/vulkan/registry/vk.xml \
+        -Dvulkan-registry=${sources.vulkanSdk}/share/vulkan/registry/vk.xml \
         -Db_vscrt=md \
         -Dopengl=disabled \
         -Dd3d11=disabled \
@@ -295,46 +326,36 @@ let
       runHook postInstall
     '';
   };
-
 in
 {
-  # `windows.nix` reads `staticPlacebo` to decide whether a DLL belongs in the
-  # payload; `cpu` is only here so a caller can see what it asked for.
-  inherit libplacebo cpu staticPlacebo;
-
   # The environment a cargo invocation for the target needs. `windows.nix`
   # turns it into the package's `env`; the dev shell exports it verbatim.
   env = {
     CARGO_BUILD_TARGET = "x86_64-pc-windows-msvc";
-    CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "lld-link";
+    CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "${lldBin}/bin/lld-link";
 
-    CC_x86_64_pc_windows_msvc = "clang-cl";
-    CXX_x86_64_pc_windows_msvc = "clang-cl";
-    AR_x86_64_pc_windows_msvc = "llvm-lib";
-    CFLAGS_x86_64_pc_windows_msvc = "--target=x86_64-pc-windows-msvc${clangFlags}";
-    CXXFLAGS_x86_64_pc_windows_msvc = "--target=x86_64-pc-windows-msvc${clangFlags}";
+    CC_x86_64_pc_windows_msvc = "${clangBin}/bin/clang-cl";
+    CXX_x86_64_pc_windows_msvc = "${clangBin}/bin/clang-cl";
+    AR_x86_64_pc_windows_msvc = "${llvmBin}/bin/llvm-lib";
+    CFLAGS_x86_64_pc_windows_msvc = clangFlags;
+    CXXFLAGS_x86_64_pc_windows_msvc = clangFlags;
 
     RUSTFLAGS = rustLinkFlags;
 
     # `libplacebo-sys` in prefix mode, rather than pkg-config (there is no
-    # cross-aware pkg-config for the target).
+    # cross-aware pkg-config for the target). The archive is always linked in,
+    # so the payload is two executables.
     LIBPLACEBO_SOURCE = "prefix";
     LIBPLACEBO_PREFIX = "${libplacebo}";
+    LIBPLACEBO_LINK = "static";
     VULKAN_SDK = "${sources.vulkanSdk}";
     LIBPLACEBO_SPLAT = "${sdk}";
 
     LIBCLANG_PATH = "${lib.getLib libclang}/lib";
-    BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-pc-windows-msvc${bindgenFlags}";
-  }
-  # `libplacebo-sys` defaults to a dynamic link, so only the static build says
-  # anything; an unconditional variable would change the release derivation's
-  # environment for no reason.
-  // lib.optionalAttrs staticPlacebo { LIBPLACEBO_LINK = "static"; };
+    BINDGEN_EXTRA_CLANG_ARGS = bindgenFlags;
+  };
 
-  nativeBuildInputs = [
-    llvmBin
-    lldBin
-    clangBin
+  nativeBuildInputs = toolchain ++ [
     # `ring` assembles its pregenerated x86_64 .asm with nasm on Windows.
     nasm
     perl

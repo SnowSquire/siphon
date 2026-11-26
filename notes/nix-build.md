@@ -29,7 +29,7 @@ Linux, so that is the one host that can produce both.
 |---|---|
 | nixpkgs (LLVM, libplacebo, shaderc, meson, cmake for Linux) | `flake.lock`, bumped with `nix flake update` |
 | Rust 1.100.0 and its Windows standard library | `rust-overlay` in `flake.lock`; the version is `rustVersion` in `flake.nix` |
-| Cargo dependencies, including the `zgui` git workspace | `Cargo.lock` + `cargoLock.outputHashes` in `flake.nix` |
+| Cargo dependencies, including the `zgui` git workspace | `Cargo.lock` + the `cargoHashes` table in `flake.nix` (crane's `outputHashes`) |
 | Chillax (the UI's brand face) | `nix/sources.nix`: `fetchzip` of Fontshare's endpoint, hashed over the unpacked tree because the zip is generated per request |
 | libplacebo source for the Windows prefix | `nix/sources.nix`: `fetchgit` at `LIBPLACEBO_REV` |
 | shaderc's third-party checkouts | `nix/sources.nix`: a fixed-output derivation that runs `utils/git-sync-deps` once and records the tree |
@@ -42,30 +42,36 @@ place network access is allowed, and each one fails loudly if the bytes moved.
 
 ## The Windows build in pieces
 
-`nix/msvc.nix` holds the cross environment and the two libraries that need it;
-`nix/windows.nix` is the payload alone. In order:
+`nix/msvc.nix` holds the cross environment and the two libraries that need it,
+`nix/cargo.nix` the cargo plumbing both platforms share, and `nix/windows.nix`
+the payload alone. In order:
 
 1. **shaderc**, CMake with the `msvc-cross.cmake` toolchain file, target
    `shaderc_combined`, installed as a static archive plus a `.pc` that names it.
    libplacebo needs a GLSL compiler at run time, and linking it in keeps the
-   payload to two exes and one DLL.
+   payload to two exes and no DLL.
 2. **libplacebo**, meson with `msvc-cross.ini`, the cross file carrying the
-   `/imsvc` SDK includes and the `-libpath` import libraries (Vulkan on, GL/D3D11/glslang off, shaderc on, codecs and lcms off).
+   `/imsvc` SDK includes and the `/libpath` import libraries (Vulkan on, GL/D3D11/glslang off, shaderc on, codecs and lcms off).
 3. **Rust**, for `x86_64-pc-windows-msvc` with
-   `CC_x86_64_pc_windows_msvc=clang-cl`, `lld-link` as the linker and the SDK
-   import directories on `RUSTFLAGS`. `libplacebo-sys` is pointed at the prefix
-   with `LIBPLACEBO_SOURCE=prefix`, which is also how it finds the DLL to copy
-   next to the executable. The profile is the shipped one — fat LTO in a single
-   codegen unit — so `.#windows` is slower than `cargo build --release` and is
-   worth backgrounding.
+   `CC_x86_64_pc_windows_msvc` naming clang-cl, `lld-link` as the linker and the
+   SDK import directories on `RUSTFLAGS`. `libplacebo-sys` is pointed at the
+   prefix with `LIBPLACEBO_SOURCE=prefix` and `LIBPLACEBO_LINK=static`, so the
+   archive is linked into `siphon.exe`. The profile is the shipped one — fat LTO
+   in a single codegen unit — so `.#windows` is slower than `cargo build
+   --release` and is worth backgrounding.
 
-The Rust step is three derivations, not one (`craneLib` in `flake.nix`):
+The Rust step is three derivations, not one (`nix/cargo.nix`):
 
 | derivation | rebuilt when |
 |---|---|
 | `siphon-windows-deps` | the dependency set in `Cargo.lock`, rustc, the cross environment or the profile changes — not the workspace version (`depsSrc`) |
 | `siphon-windows-ui` | plus anything under `crates/` the UI depends on |
 | `siphon-windows-daemon` | plus anything under `crates/` the daemon depends on |
+
+The names are crane's: it appends `-deps` and `-clippy` to the project name, so
+the modules pass `pname = "siphon"` / `"siphon-windows"` and the zen4 flavour
+passes `pname = "siphon-windows-zen4"` — every output is then distinguishable in
+the store, including the two libplacebo builds.
 
 `buildDepsOnly` compiles the lockfile's dependencies against a dummy source
 (crane also drops in a dummy build script, so build-dependencies are covered),
@@ -110,10 +116,10 @@ Four pieces are Nix-only plumbing worth knowing about:
 
 ## A CPU-tuned, statically linked payload
 
-Every Windows payload links libplacebo statically: the flake instantiates
-`nix/msvc.nix` with `libplaceboLink = "static"`, so the executable carries the
-archive and the payload is two files. `.#windows-zen4` adds the one-machine
-choice on top, `cpu = "znver4"`.
+Every Windows payload links libplacebo statically: `nix/msvc.nix` always builds
+the archive, so the executable carries it and the payload is two files.
+`.#windows-zen4` adds the one-machine choice on top, `cpu = "znver4"`, and gives
+the derivation names a `-zen4` suffix.
 
 `cpu` is one choice reaching five flag lists, because tuning half a binary is
 worse than tuning none:
@@ -126,9 +132,8 @@ worse than tuning none:
 | `RUSTFLAGS` | `-C target-cpu=znver4` |
 | `BINDGEN_EXTRA_CLANG_ARGS` | `-march=znver4`, so the headers see the same ISA |
 
-`libplaceboLink = "static"` builds the archive instead of the DLL, so the
-payload is two files. Three things only the DLL used to provide move to
-`libplacebo-sys`: the name the linker asks for (`libplacebo.lib` is the import
+The archive is what gets linked, so three things only the DLL used to provide
+move to `libplacebo-sys`: the name the linker asks for (`libplacebo.lib` is the import
 library meson generates for the DLL; a static clang-cl build installs
 `libplacebo.a`, the GNU name rustc resolves from `static=placebo`),
 `-DPL_STATIC` (meson writes it into the `.pc`'s `Cflags.private`, and a prefix
@@ -148,12 +153,13 @@ run on a CPU from this decade.
 ## xwin, and why it is pinned here
 
 nixos-unstable currently packages xwin 0.9.0. This flake needs 0.10.0, so
-`nix/sources.nix` builds it from the 0.10.0 tag when nixpkgs' copy is a different
-version. The SDK and toolset are not "latest in the manifest": manifest v18 is
-fetched and hashed, and the selection inside it is pinned to
-`--sdk-version=10.0.28000 --crt-version=14.52`, so a manifest update cannot move
-the headers or libraries under the build. Bumping either means bumping the
-versions in `nix/sources.nix` and re-hashing the download derivation.
+`nix/sources.nix` starts from nixpkgs' derivation and moves its version, source
+and `cargoHash` to the 0.10.0 tag with `overrideAttrs`; the build inputs and
+features stay the ones nixpkgs declares. The SDK and toolset are not "latest in
+the manifest": manifest v18 is fetched and hashed, and the selection inside it is
+pinned to `--sdk-version=10.0.28000 --crt-version=14.52`, so a manifest update
+cannot move the headers or libraries under the build. Bumping either means
+bumping the versions in `nix/sources.nix` and re-hashing the download derivation.
 
 The CRT/SDK stay under Microsoft's license (`meta.license` is unfree), which is
 why `flake.nix` narrows `allowUnfreePredicate` to that one package. Building the
@@ -186,12 +192,15 @@ manifests it builds from and puts `version` in the derivation name: changing
 save it because the derivation itself had moved.
 
 `depsSrc` in `flake.nix` is the fix: the same tree with `[workspace.package]
-version` and the three members' `[[package]]` entries in `Cargo.lock` rewritten
-to `0.0.0`. The dependency layers build from it at `version = "0"`, and vendor
-their crates from it too, so the layer is keyed on the dependency *set*. The
-binaries still build from `cargoSrc`, so their names, PDBs and `--version`
-carry the real number. Verified by evaluating `.#windows-deps.drvPath` and
-`.#linux-deps.drvPath` across a version change: identical, while `.#default`
+version` and the `[[package]]` entries of every member that inherits it
+(`version.workspace = true`) in `Cargo.lock`, rewritten to `0.0.0`. Which
+members those are is read from the tree at evaluation time, so adding a member
+cannot leave the lock stale: a manifest that moved without the lock makes
+`--locked` fail. The dependency layers build from `depsSrc` at `version = "0"`,
+and vendor their crates from it too, so the layer is keyed on the dependency
+*set*. The binaries still build from `cargoSrc`, so their names, PDBs and
+`--version` carry the real number. Verified by evaluating `.#windows-deps.drvPath`
+and `.#linux-deps.drvPath` across a version change: identical, while `.#default`
 and `.#windows-installer` move.
 
 For editing code, use the dev shell: it has the same toolchain, CRT/SDK and
@@ -230,9 +239,13 @@ They are packages as well as checks: `nix build` only inserts the system for
 `packages`/`legacyPackages`, so `.#checks.linux-clippy` would need
 `.#checks.x86_64-linux.linux-clippy`, while `.#linux-clippy` resolves.
 
+`checks.<system>.format` is the cheap one: `nixfmt --check` over `flake.nix` and
+`nix/`, which is the formatter the flake already declares, so the tree CI lints
+is the tree `nix fmt` produces. `statix`/`deadnix` are still run by hand.
+
 `nix flake check --no-build` evaluates every output; the real `nix flake check`
-now builds both lint checks as well, which is a full workspace compile per
-target.
+builds the format check and both lints as well, which is a full workspace
+compile per target.
 
 ## CI caching
 
@@ -288,8 +301,9 @@ which is why the entry stays under the cap.
 
 There is deliberately no external binary cache. The trade-off: the cache lives
 inside Actions, so a worktree or a fresh checkout still compiles the dependency
-layer from scratch — the layers only help the runner. The tree is also clean under `nix fmt` (nixfmt), `statix check`,
-`deadnix`, and `nixpkgs-hammering` for both packages.
+layer from scratch — the layers only help the runner. The tree is also clean under `nix fmt` (nixfmt, which
+`checks.format` enforces), `statix check`, `deadnix`, and `nixpkgs-hammering`
+for both packages.
 
 ## The installer
 
@@ -299,6 +313,17 @@ source, runs `makensis`, and zips the payload and the PDBs out of `symbols/`.
 `nsis` and `zip` are the only tools it needs — no `cargo`, no `jq`, because the
 version comes from `Cargo.toml` through the flake rather than from
 `cargo metadata`.
+
+One of the staged files is `THIRD-PARTY-NOTICES.txt`, from `nix/notices.nix`: a
+Python pass over `cargoLib.vendorDeps` that writes one line per vendored crate
+(version, declared expression, copyright), each license text once (the copyright
+lines stay in the index, so dual-licensed crates do not produce a block each),
+the MPL-2.0 crates' source URLs, any `NOTICE` files, and the fixed list of code
+ported from other projects (mediacommon, gortsplib, twitch-dlp). It fails the
+build on a license it has no preference for, so a new copyleft dependency is a
+decision rather than a silent entry. The tray's "Third-party licenses" entry
+opens the installed copy; nothing is embedded in the executable, and a dev build
+simply logs that the file is absent.
 
 All three artifacts are byte-identical across rebuilds, verified with
 `nix build --rebuild .#windows-installer`. NSIS records the staged files'
@@ -346,10 +371,12 @@ binary:
 Both files are then byte-identical across builds and still match each other, so
 a Windows `.dmp` resolves its symbols. The other half of that is
 `SOURCE_DATE_EPOCH` in `commonArgs.env`: lld-link stamps the wall clock into the
-COFF header and the debug directory, and Nix does not set the variable, so
-without it two builds of the same derivation differ in those six bytes (measured
-between two CI runs of one commit: 14 bytes in a 32 MB `siphon.exe`, of which 8
-are the GUID, and `.text` and every other mapped section identical).
+COFF header and the debug directory, and the value is named explicitly (the
+stdenv's fallback happens to be the same date, and the installer names the same
+constant) so it cannot move with nixpkgs. Without it two builds of the same
+derivation differ in those six bytes (measured between two CI runs of one commit:
+14 bytes in a 32 MB `siphon.exe`, of which 8 are the GUID, and `.text` and every
+other mapped section identical).
 
 The dependency layer is built with `CARGO_PROFILE_RELEASE_DEBUG=2` as well:
 lld merges each rlib's `.debug$S` into the PDB, and a minidump is a snapshot of

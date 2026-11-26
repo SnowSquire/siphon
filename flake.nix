@@ -52,7 +52,7 @@
             config = {
               allowUnfreePredicate =
                 pkg:
-                builtins.elem (pkg.pname or pkg.name or "") [
+                builtins.elem (lib.getName pkg) [
                   "win-sdk"
                   "win-sdk-cache"
                 ];
@@ -107,21 +107,30 @@
           # to a constant. Only the dependency layers build from it; the
           # binaries still use `cargoSrc`, so their names, PDBs and `--version`
           # carry the real number.
+          #
+          # Which members to rewrite is read from the tree, not hardcoded: a
+          # member that inherits `version.workspace = true` gets a lock entry
+          # that must move with the manifest, or `--locked` fails.
+          memberManifests = map (
+            member: lib.importTOML (./. + "/${member}/Cargo.toml")
+          ) (lib.importTOML ./Cargo.toml).workspace.members;
+          sharedMembers = map (manifest: manifest.package.name) (
+            lib.filter (manifest: manifest.package.version.workspace or false) memberManifests
+          );
+
           depsSrc = pkgs.runCommandLocal "siphon-cargo-src-versionless" { } ''
-            cp -r ${cargoSrc} $out
-            chmod -R u+w $out
+            cp -r --no-preserve=mode ${cargoSrc} $out
 
             # `[workspace.package] version`, up to the next table header.
             ${pkgs.gnused}/bin/sed -i \
               '/^\[workspace\.package\]/,/^\[/ s/^version = .*/version = "0.0.0"/' \
               $out/Cargo.toml
 
-            # The three workspace members' `[[package]]` entries. A member's
-            # version line always follows its `name` line, and no dependency
-            # shares those names.
-            ${pkgs.gawk}/bin/awk '
+            # Those members' `[[package]]` entries. A member's version line
+            # always follows its `name` line, and no dependency shares the name.
+            ${pkgs.gawk}/bin/awk -v names="(${lib.concatStringsSep "|" sharedMembers})" '
               /^name = / { n = $0 }
-              /^version = / && n ~ /"(daemon|siphon-shared|siphon-ui)"/ {
+              /^version = / && n ~ "\"" names "\"" {
                 print "version = \"0.0.0\""
                 next
               }
@@ -161,6 +170,9 @@
                 rustPlatform
                 rustToolchain
                 ;
+              # The cargo scaffolding `linux.nix` and `windows.nix` share. The
+              # name matters: `cargo` in this set would shadow `pkgs.cargo`.
+              cargoLib = callPackage ./nix/cargo.nix { };
             }
           );
 
@@ -169,22 +181,26 @@
           # Both Rust packages return `{ package, clippy }`: the lint shares the
           # dependency artifacts, so it does not recompile them.
           linux = callPackage ./nix/linux.nix { };
-          # Every Windows artifact links libplacebo's archive into the
-          # executable: no DLL beside it, and the payload is two files. The
-          # LGPL material for that is the source and this flake (README.md).
-          msvc = callPackage ./nix/msvc.nix { libplaceboLink = "static"; };
+          # The Windows payload links libplacebo's archive into the executable:
+          # no DLL beside it, and the payload is two files. The LGPL material for
+          # that is the source and this flake (README.md).
+          msvc = callPackage ./nix/msvc.nix { };
           windows = callPackage ./nix/windows.nix { inherit msvc; };
 
           # One machine's tuning: every C and Rust translation unit built for
           # Zen 4 (`-march=znver4`, so AVX-512 and the rest of what that core
-          # has), with libplacebo's archive linked into the executable instead
-          # of loaded as a DLL. Nothing here runs on a CPU older than Zen 4.
-          msvc-zen4 = callPackage ./nix/msvc.nix {
-            cpu = "znver4";
-            libplaceboLink = "static";
+          # has). Nothing here runs on a CPU older than Zen 4.
+          msvc-zen4 = callPackage ./nix/msvc.nix { cpu = "znver4"; };
+          windows-zen4 = callPackage ./nix/windows.nix {
+            msvc = msvc-zen4;
+            pname = "siphon-windows-zen4";
           };
-          windows-zen4 = callPackage ./nix/windows.nix { msvc = msvc-zen4; };
+          # The notices beside the executables: generated from the same vendored
+          # crates the binaries are built from, so it cannot drift.
+          notices = callPackage ./nix/notices.nix { };
+
           windows-installer = callPackage ./nix/windows-installer.nix {
+            inherit notices;
             windows = windows.package;
           };
 
@@ -192,8 +208,9 @@
           # main builds one of these: two builds of 0.5.1 are otherwise
           # indistinguishable, and only a tag ships the plain release name.
           windows-installer-sha = callPackage ./nix/windows-installer.nix {
+            inherit notices;
             windows = windows.package;
-            label = "-${self.shortRev or self.dirtyShortRev or "dirty"}";
+            label = "-${self.dirtyShortRev or self.shortRev or "dirty"}";
           };
         in
         {
@@ -218,6 +235,10 @@
             # the system spelled out, `.#linux-clippy` does not.
             linux-clippy = linux.clippy;
             windows-clippy = windows.clippy;
+
+            # What the installer stages beside the executables; also buildable
+            # on its own to inspect the text.
+            inherit notices;
           };
 
           # `nix flake check` builds these; `packages.*-clippy` is the same
@@ -225,10 +246,17 @@
           checks = {
             linux-clippy = linux.clippy;
             windows-clippy = windows.clippy;
+
+            # `notes/nix-build.md` says the tree is clean under nixfmt/statix/
+            # deadnix; this is the one CI can enforce without another toolchain.
+            format = pkgs.runCommandLocal "nix-fmt-check" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
+              nixfmt --check ${./flake.nix} ${./nix}/*.nix
+              touch $out
+            '';
           };
 
           devShells = {
-            default = callPackage ./nix/devshell.nix { };
+            default = callPackage ./nix/devshell.nix { inherit linux; };
             windows = callPackage ./nix/winshell.nix { inherit msvc; };
           };
 
