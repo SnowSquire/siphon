@@ -45,4 +45,22 @@ mkShell {
       ]
     );
   };
+
+  # Compiler caching, when this machine has one. `kache init` writes its shims
+  # to ~/.local/lib/kache/shims; putting them first makes the C/C++ compiles
+  # build scripts run go through the cache too (rustc already does, from
+  # ~/.cargo/config.toml). kache dispatches on argv[0] and re-resolves the real
+  # compiler further down PATH, so this shell's clang and its wrapper flags are
+  # unchanged. No kache on the machine means no directory and no change, and
+  # `nix build` never sees any of this: its sandbox has no $HOME, so neither the
+  # shims nor the cargo config exist there.
+  shellHook = ''
+    kache_shims="''${KACHE_SHIMS:-$HOME/.local/lib/kache/shims}"
+    if [ -d "$kache_shims" ]; then
+      case ":$PATH:" in
+        *":$kache_shims:"*) ;;
+        *) PATH="$kache_shims:$PATH" ;;
+      esac
+    fi
+  '';
 }

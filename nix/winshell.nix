@@ -24,6 +24,15 @@ mkShell {
   ++ msvc.nativeBuildInputs;
 
   # `mkShell` exports every `env` entry, so cargo, `cc` and bindgen see exactly
-  # what the package derivation puts in front of them.
-  inherit (msvc) env;
+  # what the package derivation puts in front of them — except the C/C++
+  # compiler: `CC`/`CXX` point at kache's single-executable launcher so the
+  # MSVC-cross object compiles are cached too. The launcher finds the real
+  # `clang-cl` on `PATH` (msvc.nativeBuildInputs already puts nix's there) and
+  # forwards the arguments unchanged, and the derivation keeps its
+  # `${clangBin}/bin/clang-cl`, so `nix build` stays hermetic. Needs
+  # `kache-clang-cl` on the host `PATH`; without it the shell's C builds fail.
+  env = msvc.env // {
+    CC_x86_64_pc_windows_msvc = "kache-clang-cl";
+    CXX_x86_64_pc_windows_msvc = "kache-clang-cl";
+  };
 }

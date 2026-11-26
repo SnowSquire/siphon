@@ -2,9 +2,8 @@
   description = "Siphon — a Twitch HLS client: the daemon, its UI, and the Windows cross build";
 
   inputs = {
-    # Pinned to a commit rather than a channel so a second machine gets the same
-    # libplacebo, LLVM and toolchain. `nix flake update` moves both pins.
-    nixpkgs.url = "github:NixOS/nixpkgs/2786a2a72088ecf32aea5b3ec52099e6a7cff78f";
+    # Tracks nixos-unstable; flake.lock pins the exact revision per checkout.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # rust-lang's own toolchain, wrapped: nixpkgs' rustc is built from source
     # and only ships the host standard library, while this can add a target's.
     rust-overlay = {
