@@ -4,7 +4,7 @@
 name = "siphon-ui"
 version.workspace = true
 edition = "2024"
-description = "Siphon UI: a ZGUI window fed by the daemon RPC, presented through DXGI or a Vulkan swapchain"
+description = "Siphon UI: a ZGUI window fed by the daemon RPC, presented through Vulkan WSI"
 authors = ["Ozeniken"]
 license.workspace = true
 publish = false
@@ -15,34 +15,31 @@ path = "src/main.rs"
 
 [dependencies]
 ash = "0.38"
-compio = { version = "0.19", features = ["net", "time", "runtime", "fs"] }
-dirs = "6"
-eros = { version = "=0.9.0-rc.0", default-features = false, features = [
-  "alloc",
-  "context",
-] }
+compio = { workspace = true, features = ["net", "time", "runtime", "fs"] }
+dirs = { workspace = true }
+eros = { workspace = true, features = ["alloc", "context"] }
 # Must match the fontique parley resolves inside zgui: the window asks the
 # collection for its Emoji generic family, and that query takes this type.
 fontique = "0.11.1"
-kanal = "0.1.1"
+kanal = { workspace = true }
 libplacebo-sys = { path = "../libplacebo-sys" }
 pollster = "0.4"
 raw-window-handle = "0.6"
 siphon-shared = { path = "../shared" }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 zgui = { git = "https://github.com/sheoiken/zgui", rev = "82fb89f28911d2711bd44b65f3fb0af646a11b75" }
 zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "82fb89f28911d2711bd44b65f3fb0af646a11b75" }
 zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "82fb89f28911d2711bd44b65f3fb0af646a11b75" }
 zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "82fb89f28911d2711bd44b65f3fb0af646a11b75" }
 
-# The Win32 shell: the tray, the single-instance handover and the DXGI chain.
+# The Win32 shell: the tray, the single-instance handover and the WSI surface.
 [target.'cfg(windows)'.dependencies]
 app-single-instance = "0.1"
 # OS toasts: the window decides and raises them, the daemon only publishes the
 # transition. `winreg` writes the per-user AUMID.
 tauri-winrt-notification = "0.8"
-winreg = "0.55"
+winreg = { workspace = true }
 windows = { version = "0.62.2", features = [
   "Win32_Devices_Display",
   "Win32_Foundation",
@@ -57,7 +54,7 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",

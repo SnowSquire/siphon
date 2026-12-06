@@ -11,6 +11,24 @@ resolver = "2"
 version = "0.5.1"
 license = "MIT OR Apache-2.0"
 
+# Versions live here for anything more than one crate uses. Members keep their
+# own feature sets: a workspace dependency's features are additive, so a union
+# of features never leaks into a crate that does not ask for them.
+[workspace.dependencies]
+compio = "0.19"
+dirs = "6"
+eros = { version = "=0.9.0-rc.0", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+kanal = "0.1.1"
+rustls = { version = "0.23", default-features = false }
+serde = { version = "1", features = ["derive"] }
+sonic-rs = "0.5.8"
+thiserror = "2.0.20"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+winreg = "0.55"
+windows-sys = "0.61"
+
 [workspace.lints.rust]
 warnings = "deny"
 future_incompatible = { level = "deny", priority = -1 }
