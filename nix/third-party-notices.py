@@ -71,6 +71,28 @@ their entirety and only with respect to the Combined Software.
 """
 }
 
+# Canonical texts for licenses that a vendored crate declares but ships no file
+# for. A real file is always preferred; these only keep a permissive license
+# from failing the build when the crate's own LICENSE is a different one.
+FALLBACK_TEXTS = {
+    "MIT-0": """\
+MIT No Attribution
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+""",
+}
+
 # Code that came from another project rather than from crates.io. Kept here
 # because it is not in the vendor tree, so no scan can find it.
 PORTED = [
@@ -403,8 +425,11 @@ def generic_texts(crates) -> dict[str, str]:
                 generic[identifier] = strip_copyright(crate["texts"][identifier])
                 break
         else:
+            if identifier in FALLBACK_TEXTS:
+                generic[identifier] = FALLBACK_TEXTS[identifier]
+                continue
             raise ManifestError(
-                f"no vendored crate ships the text of {identifier}; add one to EXCEPTION_TEXTS or the repo"
+                f"no vendored crate ships the text of {identifier}; add it to FALLBACK_TEXTS or the repo"
             )
     return generic
 
