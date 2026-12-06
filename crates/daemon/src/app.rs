@@ -162,6 +162,16 @@ pub enum JobDone {
     Registry(Job),
 }
 
+/// One in-flight config save, or the want of one.
+///
+/// `Running { dirty }` means the write is in flight and `dirty` says whether a
+/// change arrived after it started; that change starts the next write when this
+/// one finishes. The old pair of booleans allowed "running and not running".
+enum Save {
+    Idle,
+    Running { dirty: bool },
+}
+
 /// One in-flight job. `!Send` is fine: everything stays on the reactor thread.
 #[allow(clippy::struct_excessive_bools)]
 pub struct App {
@@ -228,8 +238,7 @@ pub struct App {
 
     pub(crate) pending_unsubscribes: Vec<(NanoId, Topic)>,
 
-    save_dirty: bool,
-    save_running: bool,
+    save: Save,
     /// The allowlist and pairing window a `PairConfirm` is checked against.
     trust: Option<Trust>,
     /// The snapshot the QUIC verifier consults, refreshed from `trust`.
@@ -316,8 +325,7 @@ impl App {
             last_downloader: DownloaderSummary::default(),
             last_pipelines: HashMap::new(),
             pending_unsubscribes: Vec::new(),
-            save_dirty: false,
-            save_running: false,
+            save: Save::Idle,
             trust,
             trust_shared,
             trust_at: Instant::now(),
@@ -797,11 +805,12 @@ impl App {
                 self.complete_live_refresh(id, result);
             }
             JobDone::SaveFinished(result) => {
-                self.save_running = false;
+                let dirty = matches!(self.save, Save::Running { dirty: true });
+                self.save = Save::Idle;
                 if let Err(error) = result {
                     self.set_error(format!("config save failed: {error}"));
                 }
-                if self.save_dirty {
+                if dirty {
                     self.spawn_save();
                 }
             }
@@ -1362,15 +1371,14 @@ impl App {
     }
 
     fn queue_save(&mut self) {
-        self.save_dirty = true;
-        if !self.save_running {
-            self.spawn_save();
+        match &mut self.save {
+            Save::Idle => self.spawn_save(),
+            Save::Running { dirty } => *dirty = true,
         }
     }
 
     fn spawn_save(&mut self) {
-        self.save_running = true;
-        self.save_dirty = false;
+        self.save = Save::Running { dirty: false };
         let config = self.config.clone();
         let path = self.config_path.clone();
         self.spawn_job(async move { JobDone::SaveFinished(config::save(&config, &path).await) });
