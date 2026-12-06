@@ -54,7 +54,6 @@ use tracing::warn;
 
 use crate::lane::LaneHandle;
 use crate::lane::Start;
-use crate::media::SegmentMeta;
 use crate::media::wire::AccessUnit;
 use crate::media::wire::AccessUnits;
 use crate::media::wire::Container;
@@ -1018,6 +1017,7 @@ mod tests {
     use super::*;
     use crate::arena::ArenaSet;
     use crate::lane::Lanes;
+    use crate::media::SegmentMeta;
     use crate::spool::Spool;
     use crate::spool::WakeSet;
     use crate::spool::Writer;

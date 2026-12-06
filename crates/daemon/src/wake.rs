@@ -44,6 +44,7 @@ impl CellWake {
     }
 
     /// Resolves once a signal arrived since the last call.
+    #[allow(clippy::future_not_send)] // one reactor thread; the caller is not Send either
     pub async fn wait(&self) {
         poll_fn(|context| {
             if self.signaled.replace(false) {

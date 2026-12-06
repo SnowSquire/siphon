@@ -451,7 +451,7 @@ struct DvrWork {
 
 impl DvrWork {
     /// Something moved the DVR forward: the next stall timer is a new one.
-    fn progress(&mut self) {
+    const fn progress(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.armed = None;
     }
@@ -470,15 +470,15 @@ impl DvrWork {
         generation == self.generation
     }
 
-    fn in_flight(&self) -> Option<&InFlightChunk> {
+    const fn in_flight(&self) -> Option<&InFlightChunk> {
         self.in_flight.as_ref()
     }
 
-    fn in_flight_mut(&mut self) -> Option<&mut InFlightChunk> {
+    const fn in_flight_mut(&mut self) -> Option<&mut InFlightChunk> {
         self.in_flight.as_mut()
     }
 
-    fn take(&mut self) -> Option<InFlightChunk> {
+    const fn take(&mut self) -> Option<InFlightChunk> {
         self.in_flight.take()
     }
 

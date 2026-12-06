@@ -66,13 +66,11 @@ pub(super) fn hole_end(
 
 pub(super) fn chunk_time_of(chunk: &DvrSegment, clock: Clock, dvr_origin: Option<i64>) -> u64 {
     match clock {
-        Clock::Pdt => match chunk.meta.pdt_ms {
-            Some(pdt) => pdt,
-            None => match dvr_origin {
-                Some(origin) => add_signed(chunk.meta.start_ms, origin),
-                None => chunk.meta.start_ms,
-            },
-        },
+        Clock::Pdt => chunk.meta.pdt_ms.unwrap_or_else(|| {
+            dvr_origin.map_or(chunk.meta.start_ms, |origin| {
+                add_signed(chunk.meta.start_ms, origin)
+            })
+        }),
         Clock::Elapsed => chunk.meta.start_ms,
     }
 }

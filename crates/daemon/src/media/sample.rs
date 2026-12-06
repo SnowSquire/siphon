@@ -51,6 +51,7 @@ impl Sample {
     }
 
     /// The `tkhd`/`tfhd` track id this sample belongs to; 0 for MPEG-TS.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub const fn track(self) -> u32 {
         self.track
@@ -58,12 +59,14 @@ impl Sample {
 
     /// Sample duration, in [`Self::timescale`] units; 0 when the container does
     /// not say (MPEG-TS).
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub const fn duration(self) -> i64 {
         self.duration
     }
 
     /// The composition offset, in [`Self::timescale`] units.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub const fn composition_offset(self) -> i64 {
         self.pts - self.dts
@@ -84,6 +87,7 @@ impl Sample {
 
     /// Whether the container calls this a sync sample (`trun` sample flags or
     /// `sdtp`; true when the fragment says nothing).
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub const fn sync(self) -> bool {
         self.sync
@@ -136,13 +140,14 @@ impl SampleStore {
     }
 
     /// The sample's NAL units as ranges into [`Self::data`], empty for audio.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub fn nals(&self, sample: Sample) -> &[(usize, usize)] {
         &self.nals[sample.nals_start..sample.nals_end]
     }
 
     /// The byte buffer for one track, for a demuxer appending to it.
-    pub(super) fn bytes_mut(&mut self, video: bool) -> &mut Vec<u8> {
+    pub(super) const fn bytes_mut(&mut self, video: bool) -> &mut Vec<u8> {
         if video {
             &mut self.video
         } else {
@@ -151,7 +156,10 @@ impl SampleStore {
     }
 
     /// The byte buffer for one track and the NAL ranges at the same time.
-    pub(super) fn parts_mut(&mut self, video: bool) -> (&mut Vec<u8>, &mut Vec<(usize, usize)>) {
+    pub(super) const fn parts_mut(
+        &mut self,
+        video: bool,
+    ) -> (&mut Vec<u8>, &mut Vec<(usize, usize)>) {
         let bytes = if video {
             &mut self.video
         } else {

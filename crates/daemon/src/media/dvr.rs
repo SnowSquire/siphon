@@ -177,13 +177,8 @@ impl DvrTimeline {
     #[must_use]
     pub fn origin_ms(&self, index: usize) -> Option<i64> {
         let segment = self.segments.get(index)?;
-        if segment.meta.pdt_ms.is_none() {
-            return None;
-        }
-        Some(
-            i64::try_from(segment.meta.pdt_ms?).ok()?
-                - i64::try_from(segment.meta.start_ms).ok()?,
-        )
+        let pdt = segment.meta.pdt_ms?;
+        Some(i64::try_from(pdt).ok()? - i64::try_from(segment.meta.start_ms).ok()?)
     }
 }
 

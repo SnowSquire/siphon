@@ -49,7 +49,6 @@ use crate::disk::DiskOptions;
 use crate::disk::DiskOutput;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
-use crate::media::SegmentMeta;
 use crate::media::dvr::Dvr;
 use crate::media::lane::LaneConsumer;
 use crate::media::wire::Container;
@@ -1568,6 +1567,7 @@ mod tests {
     use futures_util::pin_mut;
 
     use super::*;
+    use crate::media::SegmentMeta;
     use crate::variant::debug_portrait_variant;
     use crate::variant::debug_variant;
 

@@ -92,7 +92,7 @@ impl Hermes {
         }
     }
 
-    pub fn open_mut(&mut self) -> Option<&mut Open> {
+    pub const fn open_mut(&mut self) -> Option<&mut Open> {
         match self {
             Self::Open(open) => Some(open),
             Self::Down { .. } | Self::Connecting { .. } => None,

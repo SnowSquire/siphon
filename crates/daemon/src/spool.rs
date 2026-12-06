@@ -29,7 +29,6 @@ use std::rc::Rc;
 use std::rc::Weak;
 use std::task::Context;
 use std::task::Poll;
-use std::task::Waker;
 
 pub use crate::arena::ArenaFull;
 pub use crate::arena::ArenaSet;
@@ -279,6 +278,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
+    use std::task::Waker;
 
     use compio::buf::IoBuf;
 

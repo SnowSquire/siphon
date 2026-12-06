@@ -35,7 +35,6 @@ use tracing::info;
 use tracing::warn;
 
 use crate::lane::Lanes;
-use crate::media::SegmentMeta;
 use crate::media::lane::LaneProducer;
 use crate::media::lane::MediaSender;
 use crate::media::lane::PipeSignal;
@@ -655,6 +654,7 @@ mod tests {
     use crate::arena::ArenaSet;
     use crate::bus::Bus;
     use crate::http::Client as HttpClient;
+    use crate::media::SegmentMeta;
     use crate::metrics::DownloaderMetrics;
     use crate::registry::Options as RegistryOptions;
     use crate::registry::Registry;

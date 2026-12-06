@@ -54,7 +54,6 @@ pub use siphon_shared::riffle::object::TIMESTAMP_PREFIX;
 
 use crate::media::fmp4;
 use crate::media::sample::SampleStore;
-use crate::media::sample::TS_TIMESCALE;
 use crate::media::ts;
 
 /// One candidate datagram, header and payload together.
@@ -600,6 +599,7 @@ mod tests {
     use siphon_shared::riffle::object::DATAGRAM_HEADER;
 
     use super::*;
+    use crate::media::sample::TS_TIMESCALE;
 
     /// The fixtures are gitignored, so a checkout without `captures/` skips.
     fn fixture(relative: &str) -> Option<PathBuf> {
