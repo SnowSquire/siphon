@@ -207,12 +207,46 @@ struct LiveVariant {
 
 #[derive(Default)]
 struct DvrState {
-    url: Option<String>,
-    timeline: Option<Rc<DvrTimeline>>,
+    source: DvrSource,
     /// The variant the live scheduler picked. The public archive's master is
     /// fetched in parallel, but its media playlist can only be chosen once this
     /// is known.
     live_variant: Option<LiveVariant>,
+}
+
+/// What the DVR knows about its playlist.
+///
+/// The URL and the timeline are one value on purpose: a timeline parsed from an
+/// old URL must never be served after the URL moves. A URL change drops back to
+/// [`Self::Discovering`], so the next refresh is the only way to get a timeline
+/// again.
+#[derive(Default)]
+enum DvrSource {
+    #[default]
+    Undiscovered,
+    /// The playlist URL is known; no timeline has been parsed from it yet.
+    Discovering { url: String },
+    /// The timeline in effect, parsed from exactly this URL.
+    Ready {
+        url: String,
+        timeline: Rc<DvrTimeline>,
+    },
+}
+
+impl DvrSource {
+    fn url(&self) -> Option<&str> {
+        match self {
+            Self::Undiscovered => None,
+            Self::Discovering { url } | Self::Ready { url, .. } => Some(url),
+        }
+    }
+
+    const fn timeline(&self) -> Option<&Rc<DvrTimeline>> {
+        match self {
+            Self::Ready { timeline, .. } => Some(timeline),
+            Self::Undiscovered | Self::Discovering { .. } => None,
+        }
+    }
 }
 
 /// The discovered DVR playlist shared by the refresh task, the media lane and
@@ -235,8 +269,9 @@ impl Dvr {
     pub fn new(url: Option<String>) -> Rc<Self> {
         Rc::new(Self {
             state: RefCell::new(DvrState {
-                url,
-                timeline: None,
+                source: url.map_or(DvrSource::Undiscovered, |url| DvrSource::Discovering {
+                    url,
+                }),
                 live_variant: None,
             }),
             stop: Cell::new(false),
@@ -291,11 +326,17 @@ impl Dvr {
     /// The discovered playlist URL, once discovery succeeded.
     #[must_use]
     pub fn url(&self) -> Option<String> {
-        self.state.borrow().url.clone()
+        self.state.borrow().source.url().map(str::to_owned)
     }
 
     fn set_url(&self, url: String) {
-        self.state.borrow_mut().url = Some(url);
+        let mut state = self.state.borrow_mut();
+        if state.source.url() == Some(url.as_str()) {
+            return;
+        }
+        // A timeline belongs to the URL it was parsed from.
+        state.source = DvrSource::Discovering { url };
+        drop(state);
         self.changed();
     }
 
@@ -303,16 +344,26 @@ impl Dvr {
     /// of mutating it, so a reader can hold one without blocking the refresh.
     #[must_use]
     pub fn snapshot(&self) -> Option<Rc<DvrTimeline>> {
-        self.state.borrow().timeline.clone()
+        self.state.borrow().source.timeline().cloned()
     }
 
     /// Parse `text` into the shared timeline, replacing the previous snapshot.
+    /// Ignored when `base_url` is no longer the source's URL.
     fn set_timeline(&self, base_url: &str, text: &str) {
         let timeline = Rc::new(DvrTimeline::parse(base_url, text));
         if !timeline.segments.is_empty() {
             debug!(segments = timeline.segments.len(), "dvr: playlist ready");
         }
-        self.state.borrow_mut().timeline = Some(timeline);
+        let mut state = self.state.borrow_mut();
+        if state.source.url() != Some(base_url) {
+            debug!(%base_url, "dvr: dropping a timeline for a stale URL");
+            return;
+        }
+        state.source = DvrSource::Ready {
+            url: base_url.to_owned(),
+            timeline,
+        };
+        drop(state);
         self.changed();
     }
 
@@ -326,7 +377,7 @@ impl Dvr {
     #[must_use]
     pub fn segment_at(&self, position_ms: u64) -> Option<(String, u64, u64)> {
         let state = self.state.borrow();
-        let timeline = state.timeline.as_ref()?;
+        let timeline = state.source.timeline()?;
         let index = timeline.find(position_ms).or_else(|| {
             let index = timeline
                 .segments
@@ -343,8 +394,8 @@ impl Dvr {
     pub fn is_empty(&self) -> bool {
         self.state
             .borrow()
-            .timeline
-            .as_ref()
+            .source
+            .timeline()
             .is_none_or(|timeline| timeline.segments.is_empty())
     }
 
@@ -353,8 +404,8 @@ impl Dvr {
     pub fn end_ms(&self) -> u64 {
         self.state
             .borrow()
-            .timeline
-            .as_ref()
+            .source
+            .timeline()
             .map_or(0, |timeline| timeline.end_ms)
     }
 }
@@ -917,7 +968,7 @@ https://cdn/1080p-portrait/index-dvr.m3u8
 
     #[test]
     fn segment_at_is_stable_across_playlist_refreshes() {
-        let dvr = Dvr::new(None);
+        let dvr = Dvr::new(Some("http://127.0.0.2:8000/index-dvr.m3u8".to_owned()));
         dvr.set_timeline("http://127.0.0.2:8000/index-dvr.m3u8", DVR);
 
         let (url, start, duration) = dvr.segment_at(15_000).expect("segment");
@@ -935,6 +986,21 @@ https://cdn/1080p-portrait/index-dvr.m3u8
 
         // Past the published end: the live edge takes over.
         assert_eq!(dvr.segment_at(30_000), None);
+    }
+
+    #[test]
+    fn a_url_change_drops_the_timeline_that_belonged_to_it() {
+        let dvr = Dvr::new(Some("http://host/a.m3u8".to_owned()));
+        dvr.set_timeline("http://host/a.m3u8", DVR);
+        assert!(dvr.snapshot().is_some());
+
+        dvr.set_url("http://host/b.m3u8".to_owned());
+        assert!(dvr.snapshot().is_none());
+        assert!(dvr.is_empty());
+
+        // A refresh for the old URL cannot resurrect its timeline.
+        dvr.set_timeline("http://host/a.m3u8", DVR);
+        assert!(dvr.snapshot().is_none());
     }
 
     #[test]
