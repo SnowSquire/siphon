@@ -99,6 +99,7 @@ use self::io::write_record;
 use self::plan::Clock;
 use self::plan::DiscontinuityMark;
 use self::plan::HolePlan;
+use self::plan::Resume;
 use self::plan::RunRecordMeta;
 use self::plan::chunk_time_of;
 use self::plan::hole_end;
@@ -419,15 +420,6 @@ impl RunData {
     }
 }
 
-/// Where a resumed recording continues: an absolute time and, when the index
-/// said which clock it is in, that clock. They are one value because applying
-/// half a resume cursor is meaningless.
-#[derive(Clone, Copy, Debug)]
-struct Resume {
-    at: u64,
-    clock: Option<Clock>,
-}
-
 struct InFlightChunk {
     pub(super) chunk: DvrSegment,
     pub(super) dst_offset: u64,
@@ -732,10 +724,7 @@ impl Disk {
         if snapshot.has_dvr {
             // DVR records: the canonical is the DVR file. Without a URL the
             // discovery deadline decides; DVR -> live is not automatic.
-            self.resume = Some(Resume {
-                at: snapshot.resume_abs,
-                clock: snapshot.resume_clock,
-            });
+            self.resume = Some(snapshot.resume);
             let canonical = open_canonical(&self.dir, &snapshot).await?;
             self.enter_dvr(canonical);
             self.dvr_seen_url = has_url;

@@ -13,6 +13,15 @@ pub(super) enum Clock {
     Elapsed,
 }
 
+/// Where a resumed recording continues: an absolute time and, when the index
+/// said which clock it is in, that clock. They are one value because applying
+/// half a resume cursor is meaningless.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Resume {
+    pub(super) at: u64,
+    pub(super) clock: Option<Clock>,
+}
+
 /// The `time` of a live record in the selected clock.
 pub(super) fn record_time(record: &SegmentRecord, clock: Clock, live_origin: Option<i64>) -> u64 {
     match clock {

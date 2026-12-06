@@ -28,6 +28,7 @@ use super::index::parse_records;
 use super::io::copy_between;
 use super::io::read_exact_at;
 use super::plan::Clock;
+use super::plan::Resume;
 use super::plan::RunRecordMeta;
 use super::plan::origin_of;
 
@@ -42,8 +43,7 @@ pub(super) struct Snapshot {
     pub(super) next_run: u32,
     pub(super) live_origin: Option<i64>,
     pub(super) has_dvr: bool,
-    pub(super) resume_abs: u64,
-    pub(super) resume_clock: Option<Clock>,
+    pub(super) resume: Resume,
 }
 
 pub(super) async fn read_canonical(
@@ -286,12 +286,18 @@ pub(super) async fn read_canonical(
             active_init = Some(init.hash);
         }
     }
-    let (resume_abs, resume_clock) = if resume_pdt != 0 {
-        (resume_pdt, Some(Clock::Pdt))
+    let resume = if resume_pdt != 0 {
+        Resume {
+            at: resume_pdt,
+            clock: Some(Clock::Pdt),
+        }
     } else if resume_elapsed != 0 {
-        (resume_elapsed, Some(Clock::Elapsed))
+        Resume {
+            at: resume_elapsed,
+            clock: Some(Clock::Elapsed),
+        }
     } else {
-        (0, None)
+        Resume { at: 0, clock: None }
     };
     Ok(Some(Snapshot {
         records,
@@ -302,8 +308,7 @@ pub(super) async fn read_canonical(
         next_run: next_run.max(scan_run_number(dir)),
         live_origin,
         has_dvr,
-        resume_abs,
-        resume_clock,
+        resume,
     }))
 }
 
