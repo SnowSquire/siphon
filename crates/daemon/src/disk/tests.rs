@@ -6,6 +6,7 @@ use std::time::UNIX_EPOCH;
 use super::index::*;
 use super::plan::*;
 use super::*;
+use crate::media::SegmentMeta;
 
 fn segment(
     source: u8,
@@ -83,26 +84,32 @@ fn prefill_and_hole_boundaries_follow_chunk_edges() {
     let timeline = DvrTimeline {
         segments: vec![
             DvrSegment {
-                start_ms: 0,
-                duration_ms: 10_000,
-                pdt_ms: 1_000_000,
-                sequence: 0,
+                meta: SegmentMeta {
+                    start_ms: 0,
+                    duration_ms: 10_000,
+                    pdt_ms: Some(1_000_000),
+                    sequence: 0,
+                },
                 url: "a".into(),
                 map: None,
             },
             DvrSegment {
-                start_ms: 10_000,
-                duration_ms: 10_000,
-                pdt_ms: 1_010_000,
-                sequence: 1,
+                meta: SegmentMeta {
+                    start_ms: 10_000,
+                    duration_ms: 10_000,
+                    pdt_ms: Some(1_010_000),
+                    sequence: 1,
+                },
                 url: "b".into(),
                 map: None,
             },
             DvrSegment {
-                start_ms: 20_000,
-                duration_ms: 10_000,
-                pdt_ms: 1_020_000,
-                sequence: 2,
+                meta: SegmentMeta {
+                    start_ms: 20_000,
+                    duration_ms: 10_000,
+                    pdt_ms: Some(1_020_000),
+                    sequence: 2,
+                },
                 url: "c".into(),
                 map: None,
             },

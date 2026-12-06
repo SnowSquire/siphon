@@ -9,6 +9,8 @@
 //! access unit into the objects the lane ships, and [`lane`] is the lane: a
 //! demuxer per lane, a datagram sender per connection.
 
+pub use segment::SegmentMeta;
+
 #[allow(dead_code)]
 pub mod aac;
 pub mod dvr;
@@ -23,6 +25,7 @@ pub mod h264;
 // datagram sender per connection.
 pub mod lane;
 mod sample;
+mod segment;
 #[allow(dead_code)]
 pub mod ts;
 // The segment source and the packer: the media lane is their consumer.

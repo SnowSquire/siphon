@@ -36,6 +36,7 @@ use crate::constants::MAX_JSON;
 use crate::constants::MAX_VOD_MANIFEST;
 use crate::constants::TWITCH_GQL_ENDPOINT;
 use crate::http::Client;
+use crate::media::SegmentMeta;
 use crate::playlist::Event;
 use crate::playlist::InitMap;
 use crate::playlist::Playlist;
@@ -93,13 +94,7 @@ const VARIANT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DvrSegment {
-    pub start_ms: u64,
-    pub duration_ms: u64,
-    /// Absolute `EXT-X-PROGRAM-DATE-TIME` of the chunk, or `0` when the playlist
-    /// publishes none.
-    pub pdt_ms: u64,
-    /// The playlist's own sequence number for this chunk.
-    pub sequence: u64,
+    pub meta: SegmentMeta,
     pub url: String,
     /// Index into [`DvrTimeline::maps`] for the `EXT-X-MAP` in effect.
     pub map: Option<usize>,
@@ -154,12 +149,9 @@ impl DvrTimeline {
                 }
                 Event::Media(media) => {
                     let url = resolve_url(base_url, media.uri);
-                    self.end_ms = media.timestamp_ms.saturating_add(media.duration_ms);
+                    self.end_ms = media.meta.end_ms();
                     self.segments.push(DvrSegment {
-                        start_ms: media.timestamp_ms,
-                        duration_ms: media.duration_ms,
-                        pdt_ms: media.pdt_ms.unwrap_or(0),
-                        sequence: media.sequence,
+                        meta: media.meta,
                         url,
                         map: current_map,
                     });
@@ -174,10 +166,10 @@ impl DvrTimeline {
     pub fn find(&self, position_ms: u64) -> Option<usize> {
         let index = self
             .segments
-            .partition_point(|segment| segment.start_ms <= position_ms);
+            .partition_point(|segment| segment.meta.start_ms <= position_ms);
         let index = index.checked_sub(1)?;
         let segment = &self.segments[index];
-        (position_ms < segment.start_ms.saturating_add(segment.duration_ms)).then_some(index)
+        (position_ms < segment.meta.end_ms()).then_some(index)
     }
 
     /// `pdt - elapsed` for the segment at `index`, the broadcast's wall-clock
@@ -185,10 +177,13 @@ impl DvrTimeline {
     #[must_use]
     pub fn origin_ms(&self, index: usize) -> Option<i64> {
         let segment = self.segments.get(index)?;
-        if segment.pdt_ms == 0 {
+        if segment.meta.pdt_ms.is_none() {
             return None;
         }
-        Some(i64::try_from(segment.pdt_ms).ok()? - i64::try_from(segment.start_ms).ok()?)
+        Some(
+            i64::try_from(segment.meta.pdt_ms?).ok()?
+                - i64::try_from(segment.meta.start_ms).ok()?,
+        )
     }
 }
 
@@ -381,11 +376,15 @@ impl Dvr {
         let index = timeline.find(position_ms).or_else(|| {
             let index = timeline
                 .segments
-                .partition_point(|segment| segment.start_ms < position_ms);
+                .partition_point(|segment| segment.meta.start_ms < position_ms);
             (index < timeline.segments.len()).then_some(index)
         })?;
         let segment = timeline.segments.get(index)?;
-        Some((segment.url.clone(), segment.start_ms, segment.duration_ms))
+        Some((
+            segment.url.clone(),
+            segment.meta.start_ms,
+            segment.meta.duration_ms,
+        ))
     }
 
     /// Whether no timeline has been published yet (discovery still running, or
@@ -923,7 +922,7 @@ https://cdn/1080p-portrait/index-dvr.m3u8
         let timeline = DvrTimeline::parse("http://127.0.0.2:8000/index-dvr.m3u8", DVR);
         assert_eq!(timeline.segments.len(), 3);
         assert_eq!(timeline.end_ms, 30_000);
-        assert_eq!(timeline.segments[1].start_ms, 10_000);
+        assert_eq!(timeline.segments[1].meta.start_ms, 10_000);
         assert_eq!(timeline.segments[1].url, "http://127.0.0.2:8000/dvr/1.ts");
     }
 

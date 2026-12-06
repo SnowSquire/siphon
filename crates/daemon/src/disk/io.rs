@@ -83,17 +83,17 @@ pub(super) async fn append_live_segment(
     }
     let record = SegmentRecord {
         source: SOURCE_LIVE,
-        sequence: segment.sequence_num,
-        elapsed_ms: ms_u32(segment.timestamp_ms),
-        pdt_ms: segment.pdt_ms,
-        duration_ms: ms_u32(segment.duration_ms),
+        sequence: segment.meta.sequence,
+        elapsed_ms: ms_u32(segment.meta.start_ms),
+        pdt_ms: segment.meta.pdt_ms.unwrap_or(0),
+        duration_ms: ms_u32(segment.meta.duration_ms),
         byte_offset: start,
         byte_length: u32::try_from(written).unwrap_or(u32::MAX),
         hash: hasher.digest128(),
         flags: 0,
     };
     *segs_end += written;
-    metrics.note_written(segment.timestamp_ms, written);
+    metrics.note_written(segment.meta.start_ms, written);
     write_record(index, *index_end, &Record::Segment(record.clone())).await?;
     *index_end += u64::from(1 + SEGMENT_BODY);
     Ok(Some(record))
@@ -539,7 +539,7 @@ pub(super) fn spawn_fetch(
             }
         };
         let (done_tx, done_rx) = kanal::bounded(1);
-        let span = debug_span!("dvr chunk", sequence = chunk.sequence);
+        let span = debug_span!("dvr chunk", sequence = chunk.meta.sequence);
         let send = downloaders
             .send(ToDownloader::FetchURL {
                 url: chunk.url.into(),

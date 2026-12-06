@@ -136,10 +136,10 @@ async fn worker(
             .set(metrics.in_flight.get().saturating_sub(1));
         if let Some(stats) = stats {
             stats.metrics.push_segment(SegmentRecord {
-                sequence: stats.sequence,
-                timestamp_ms: stats.timestamp_ms,
-                duration_ms: stats.duration_ms,
-                pdt_ms: stats.pdt_ms,
+                sequence: stats.meta.sequence,
+                timestamp_ms: stats.meta.start_ms,
+                duration_ms: stats.meta.duration_ms,
+                pdt_ms: stats.meta.pdt_ms.unwrap_or(0),
                 bytes: u64::try_from(writer.published()).unwrap_or(u64::MAX),
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 retries: attempt,

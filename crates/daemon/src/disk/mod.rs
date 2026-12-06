@@ -835,8 +835,8 @@ impl Disk {
                     // segment's timestamp is where the new domain starts.
                     self.pending_discontinuity = false;
                     self.discontinuities.push(DiscontinuityMark {
-                        pdt_ms: segment.pdt_ms,
-                        elapsed_ms: segment.timestamp_ms,
+                        pdt_ms: segment.meta.pdt_ms.unwrap_or(0),
+                        elapsed_ms: segment.meta.start_ms,
                     });
                 }
                 if self.phase.promoted() {
@@ -913,10 +913,10 @@ impl Disk {
 
     async fn write_promoted(&mut self, segment: Segment) -> Result<(), DiskOutputError> {
         debug!(
-            sequence = segment.sequence_num,
+            sequence = segment.meta.sequence,
             "disk: writing live segment"
         );
-        let (pdt, elapsed) = (segment.pdt_ms, segment.timestamp_ms);
+        let (pdt, elapsed) = (segment.meta.pdt_ms.unwrap_or(0), segment.meta.start_ms);
         let Some(canonical) = &mut self.canonical else {
             return Ok(());
         };
@@ -962,14 +962,14 @@ impl Disk {
     }
 
     async fn write_live(&mut self, segment: Segment) -> Result<(), DiskOutputError> {
-        let pdt = segment.pdt_ms;
-        let elapsed = segment.timestamp_ms;
-        let duration = segment.duration_ms;
+        let pdt = segment.meta.pdt_ms.unwrap_or(0);
+        let elapsed = segment.meta.start_ms;
+        let duration = segment.meta.duration_ms;
 
         if self.is_gap(pdt, elapsed) {
             debug!(
                 previous = ?self.live_edge,
-                sequence = segment.sequence_num,
+                sequence = segment.meta.sequence,
                 "disk: live timestamp gap, splitting the run"
             );
             // An empty run may have just been opened for a new map. Keep it: its
@@ -1254,7 +1254,7 @@ impl Disk {
             canonical.segs.set_len(in_flight.dst_offset).await?;
             self.notify_error(format!(
                 "disk: DVR chunk {} failed; leaving a gap",
-                in_flight.chunk.sequence
+                in_flight.chunk.meta.sequence
             ));
             self.dvr_stall = self.dvr_stall.wrapping_add(1);
             self.stall_armed = None;
@@ -1263,25 +1263,31 @@ impl Disk {
             {
                 // Without the crossing chunk there is no aligned hole; abandon
                 // the run and let the DVR's later chunks supply what they can.
-                self.abandon_run(run, in_flight.chunk.start_ms, in_flight.chunk.start_ms)
-                    .await?;
+                self.abandon_run(
+                    run,
+                    in_flight.chunk.meta.start_ms,
+                    in_flight.chunk.meta.start_ms,
+                )
+                .await?;
             }
             self.dvr_next_start_ms = in_flight
                 .chunk
+                .meta
                 .start_ms
-                .saturating_add(in_flight.chunk.duration_ms);
+                .saturating_add(in_flight.chunk.meta.duration_ms);
             return Ok(());
         }
 
         if in_flight.written == 0 {
             self.notify_error(format!(
                 "disk: DVR chunk {} was empty; leaving a gap",
-                in_flight.chunk.sequence
+                in_flight.chunk.meta.sequence
             ));
             self.dvr_next_start_ms = in_flight
                 .chunk
+                .meta
                 .start_ms
-                .saturating_add(in_flight.chunk.duration_ms);
+                .saturating_add(in_flight.chunk.meta.duration_ms);
             return Ok(());
         }
 
@@ -1298,10 +1304,10 @@ impl Disk {
 
         let record = SegmentRecord {
             source: SOURCE_DVR,
-            sequence: in_flight.chunk.sequence,
-            elapsed_ms: ms_u32(in_flight.chunk.start_ms),
-            pdt_ms: in_flight.chunk.pdt_ms,
-            duration_ms: ms_u32(in_flight.chunk.duration_ms),
+            sequence: in_flight.chunk.meta.sequence,
+            elapsed_ms: ms_u32(in_flight.chunk.meta.start_ms),
+            pdt_ms: in_flight.chunk.meta.pdt_ms.unwrap_or(0),
+            duration_ms: ms_u32(in_flight.chunk.meta.duration_ms),
             byte_offset: in_flight.dst_offset,
             byte_length: u32::try_from(in_flight.written).unwrap_or(u32::MAX),
             hash: in_flight.hasher.digest128(),
@@ -1317,12 +1323,13 @@ impl Disk {
         canonical.segs_end = in_flight.dst_offset + in_flight.written;
         self.dvr_next_start_ms = in_flight
             .chunk
+            .meta
             .start_ms
-            .saturating_add(in_flight.chunk.duration_ms);
+            .saturating_add(in_flight.chunk.meta.duration_ms);
         self.dvr_stall = self.dvr_stall.wrapping_add(1);
         self.stall_armed = None;
         debug!(
-            sequence = in_flight.chunk.sequence,
+            sequence = in_flight.chunk.meta.sequence,
             bytes = in_flight.written,
             "disk: wrote DVR chunk"
         );
@@ -1454,7 +1461,7 @@ impl Disk {
             };
             let run_number = run.number;
             let chunk_start = chunk_time_of(&chunk, clock, self.dvr_origin);
-            let chunk_end = chunk_start.saturating_add(chunk.duration_ms);
+            let chunk_end = chunk_start.saturating_add(chunk.meta.duration_ms);
 
             if chunk_end <= run_start {
                 // Pre-fill or the ad gap before the run: the whole chunk is
@@ -1530,7 +1537,7 @@ impl Disk {
         }
         let index = timeline
             .segments
-            .partition_point(|chunk| chunk.start_ms < self.dvr_next_start_ms);
+            .partition_point(|chunk| chunk.meta.start_ms < self.dvr_next_start_ms);
         timeline.segments.get(index).cloned()
     }
 
@@ -1548,12 +1555,12 @@ impl Disk {
             // Only apply the resume cursor once.
             self.resume_abs = None;
             self.clock = self.resume_clock.or(self.clock);
-            self.dvr_next_start_ms = chunk.start_ms;
+            self.dvr_next_start_ms = chunk.meta.start_ms;
         }
         if crossing {
             let clock = self.clock.unwrap_or(Clock::Elapsed);
-            let hole_start =
-                chunk_time_of(&chunk, clock, self.dvr_origin).saturating_add(chunk.duration_ms);
+            let hole_start = chunk_time_of(&chunk, clock, self.dvr_origin)
+                .saturating_add(chunk.meta.duration_ms);
             let Some(run) = self.next_unprocessed_run().map(|run| run.number) else {
                 return Ok(());
             };
@@ -1848,7 +1855,10 @@ impl Disk {
         let Some(live) = run.origin() else {
             return false;
         };
-        let Some(start_dvr) = origin_of(parked.crossing.pdt_ms, parked.crossing.start_ms) else {
+        let Some(start_dvr) = origin_of(
+            parked.crossing.meta.pdt_ms.unwrap_or(0),
+            parked.crossing.meta.start_ms,
+        ) else {
             return false;
         };
         if (live - start_dvr).abs() > ORIGIN_TOLERANCE_MS {
@@ -1860,7 +1870,7 @@ impl Disk {
             .rev()
             .find(|chunk| chunk_time_of(chunk, clock, self.dvr_origin) <= hole_end_time);
         end_chunk
-            .and_then(|chunk| origin_of(chunk.pdt_ms, chunk.start_ms))
+            .and_then(|chunk| origin_of(chunk.meta.pdt_ms.unwrap_or(0), chunk.meta.start_ms))
             .is_some_and(|end_dvr| (live - end_dvr).abs() > ORIGIN_TOLERANCE_MS)
     }
 
@@ -1870,7 +1880,7 @@ impl Disk {
             .iter()
             .position(|chunk| chunk_time_of(chunk, clock, self.dvr_origin) >= time)
         {
-            self.dvr_next_start_ms = timeline.segments[index].start_ms;
+            self.dvr_next_start_ms = timeline.segments[index].meta.start_ms;
         } else {
             self.dvr_next_start_ms = timeline.end_ms;
         }

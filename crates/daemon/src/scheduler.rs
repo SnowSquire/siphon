@@ -23,6 +23,7 @@ use crate::arena::ArenaSet;
 use crate::constants::MAX_MANIFEST;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
+use crate::media::SegmentMeta;
 use crate::metrics::FetchStats;
 use crate::metrics::StreamMetrics;
 use crate::playlist::Event;
@@ -89,16 +90,7 @@ impl Consumer {
 
 #[derive(Clone, Debug)]
 pub struct Segment {
-    /// Presentation time since the start of the broadcast. The media lane
-    /// places its playhead by this, so a viewer can show the absolute position
-    /// in the stream.
-    pub timestamp_ms: u64,
-    /// Absolute `EXT-X-PROGRAM-DATE-TIME` (Unix epoch ms), or `0` when the
-    /// playlist publishes none. The disk output aligns live and DVR by this.
-    pub pdt_ms: u64,
-    /// Length of the segment, so a reader can compute `start + duration`.
-    pub duration_ms: u64,
-    pub sequence_num: u64,
+    pub meta: SegmentMeta,
     pub reader: Reader,
 }
 
@@ -107,10 +99,7 @@ pub struct Segment {
 pub enum SegmentMessage {
     Segment(Segment),
     Prefetch {
-        expected_sequence: u64,
-        /// Playlist time of this segment, extrapolated from the last complete
-        /// segment; prefetch tags do not carry an elapsed time.
-        timestamp_ms: u64,
+        meta: SegmentMeta,
         reader: Reader,
     },
     Discontinuity(),
@@ -499,11 +488,10 @@ impl StreamScheduler {
     async fn dispatch_main(
         &mut self,
         url: &str,
-        expected_sequence: u64,
-        timestamp_ms: u64,
-        pdt_ms: u64,
-        duration_ms: u64,
+        meta: SegmentMeta,
     ) -> eros::Result<(), (ArenaFull, kanal::SendError)> {
+        let expected_sequence = meta.sequence;
+        let duration_ms = meta.duration_ms;
         let prefetch = self
             .prefetches
             .iter()
@@ -527,26 +515,14 @@ impl StreamScheduler {
         let (segment, writer) = if let Some(prefetch) = prefetch {
             (
                 Segment {
-                    sequence_num: expected_sequence,
+                    meta,
                     reader: prefetch.reader,
-                    timestamp_ms,
-                    pdt_ms,
-                    duration_ms,
                 },
                 None,
             )
         } else {
             let (writer, reader) = Spool::open(&self.arena, &self.wakes).union()?;
-            (
-                Segment {
-                    sequence_num: expected_sequence,
-                    reader,
-                    timestamp_ms,
-                    pdt_ms,
-                    duration_ms,
-                },
-                Some(writer),
-            )
+            (Segment { meta, reader }, Some(writer))
         };
         self.segments.push(segment.clone());
 
@@ -559,10 +535,7 @@ impl StreamScheduler {
                     done: None,
                     stats: self.metrics.as_ref().map(|metrics| FetchStats {
                         metrics: Rc::clone(metrics),
-                        sequence: expected_sequence,
-                        timestamp_ms,
-                        duration_ms,
-                        pdt_ms,
+                        meta,
                     }),
                 })
                 .await
@@ -597,11 +570,20 @@ impl StreamScheduler {
         let url = Rc::<str>::from(url);
         let duration_ms = u64::try_from(self.last_segment_dur.as_millis()).unwrap_or(0);
         let timestamp_ms = self.segments.last().map_or(0, |segment| {
-            let offset = expected_sequence.saturating_sub(segment.sequence_num + 1);
+            let offset = expected_sequence.saturating_sub(segment.meta.sequence + 1);
             segment
-                .timestamp_ms
+                .meta
+                .start_ms
                 .saturating_add(duration_ms.saturating_mul(offset + 1))
         });
+        let meta = SegmentMeta {
+            sequence: expected_sequence,
+            start_ms: timestamp_ms,
+            duration_ms,
+            // Prefetch tags carry no program date time; the playlist's map
+            // belongs to the main item that will replace this one.
+            pdt_ms: None,
+        };
 
         self.downloaders
             .send(ToDownloader::FetchURL {
@@ -611,10 +593,7 @@ impl StreamScheduler {
                 done: None,
                 stats: self.metrics.as_ref().map(|metrics| FetchStats {
                     metrics: Rc::clone(metrics),
-                    sequence: expected_sequence,
-                    timestamp_ms,
-                    duration_ms,
-                    pdt_ms: 0,
+                    meta,
                 }),
             })
             .await
@@ -623,8 +602,7 @@ impl StreamScheduler {
         self.readers.retain_unordered(|consumer| {
             consumer.send(
                 SegmentMessage::Prefetch {
-                    expected_sequence,
-                    timestamp_ms,
+                    meta,
                     reader: reader.clone(),
                 },
                 "prefetch",
@@ -712,7 +690,7 @@ impl StreamScheduler {
                         self.segment_tail = self.segment_tail.max(front);
                         self.prefetch_tail = self.prefetch_tail.max(front);
                     }
-                    self.segments.retain(|s| s.sequence_num >= front);
+                    self.segments.retain(|s| s.meta.sequence >= front);
                 }
                 Event::ProgramDateTime(pdt_ms) => {
                     debug!(pdt_ms, "new program date time");
@@ -725,35 +703,24 @@ impl StreamScheduler {
                     return Err(Offline).union();
                 }
                 Event::Media(media) => {
-                    if media.sequence < self.segment_tail {
+                    if media.meta.sequence < self.segment_tail {
                         continue;
                     }
                     // Ads consume sequence numbers and time but are never
                     // downloaded. Announce the span before skipping it: the
                     // recorder closes its run here, so the DVR fills the hole.
                     if media.is_ad {
-                        self.broadcast_ad(
-                            media.timestamp_ms,
-                            media.timestamp_ms.saturating_add(media.duration_ms),
-                        );
+                        self.broadcast_ad(media.meta.start_ms, media.meta.end_ms());
                         continue;
                     }
 
                     if let Some(uri) = pending_init.take() {
-                        debug!(sequence = media.sequence, uri, "applying playlist map");
+                        debug!(sequence = media.meta.sequence, uri, "applying playlist map");
                         self.apply_init(&uri).await.widen()?;
                     }
-                    self.segment_tail = media.sequence + 1;
+                    self.segment_tail = media.meta.sequence + 1;
                     self.prefetch_tail = self.prefetch_tail.max(self.segment_tail);
-                    self.dispatch_main(
-                        media.uri,
-                        media.sequence,
-                        media.timestamp_ms,
-                        media.pdt_ms.unwrap_or(0),
-                        media.duration_ms,
-                    )
-                    .await
-                    .widen()?;
+                    self.dispatch_main(media.uri, media.meta).await.widen()?;
                 }
                 Event::Prefetch { uri, sequence } => {
                     if sequence < self.prefetch_tail {

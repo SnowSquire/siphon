@@ -49,6 +49,7 @@ use crate::disk::DiskOptions;
 use crate::disk::DiskOutput;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
+use crate::media::SegmentMeta;
 use crate::media::dvr::Dvr;
 use crate::media::lane::LaneConsumer;
 use crate::media::wire::Container;
@@ -317,20 +318,20 @@ impl StreamRuntime {
     pub(crate) fn place(&self) -> LanePlace {
         let (position_ms, live_start_ms, sequence) = {
             let window = self.live_window.borrow();
-            let first = window.first().map(|segment| segment.timestamp_ms);
+            let first = window.first().map(|segment| segment.meta.start_ms);
             let last = window.last();
             (
-                last.map_or(0, |segment| {
-                    segment.timestamp_ms.saturating_add(segment.duration_ms)
-                }),
+                last.map_or(0, |segment| segment.meta.end_ms()),
                 first,
-                last.map_or(0, |segment| segment.sequence_num),
+                last.map_or(0, |segment| segment.meta.sequence),
             )
         };
-        let dvr_start_ms = self
-            .dvr
-            .snapshot()
-            .and_then(|timeline| timeline.segments.first().map(|segment| segment.start_ms));
+        let dvr_start_ms = self.dvr.snapshot().and_then(|timeline| {
+            timeline
+                .segments
+                .first()
+                .map(|segment| segment.meta.start_ms)
+        });
         let window_start_ms = match (dvr_start_ms, live_start_ms) {
             (Some(dvr), Some(live)) => dvr.min(live),
             (Some(dvr), None) => dvr,
@@ -379,7 +380,7 @@ pub async fn seek_point(
     wakes: &Rc<WakeSet>,
 ) -> Option<SeekPoint> {
     let oldest = window.first()?;
-    let window_start = oldest.timestamp_ms;
+    let window_start = oldest.meta.start_ms;
     let trimmed = target_ms < window_start;
     let target_ms = target_ms.max(window_start);
 
@@ -391,7 +392,7 @@ pub async fn seek_point(
     let mut bytes = Vec::new();
     let mut init_bytes = Vec::new();
     for segment in window.iter().rev() {
-        if segment.timestamp_ms > target_ms || !segment.reader.is_closed() {
+        if segment.meta.start_ms > target_ms || !segment.reader.is_closed() {
             continue;
         }
         bytes.clear();
@@ -412,10 +413,10 @@ pub async fn seek_point(
         let Ok(source) = SegmentSource::open(&bytes, map) else {
             continue;
         };
-        if let Some(pts_ms) = source.seek_keyframe(segment.timestamp_ms, target_ms) {
+        if let Some(pts_ms) = source.seek_keyframe(segment.meta.start_ms, target_ms) {
             return Some(SeekPoint {
                 pts_ms,
-                sequence: segment.sequence_num,
+                sequence: segment.meta.sequence,
                 trimmed,
             });
         }
@@ -426,7 +427,7 @@ pub async fn seek_point(
     // and it is a clamp, so the client expects to jump.
     Some(SeekPoint {
         pts_ms: target_ms,
-        sequence: oldest.sequence_num,
+        sequence: oldest.meta.sequence,
         trimmed: true,
     })
 }
@@ -1383,7 +1384,7 @@ impl Registry {
             .live_window
             .borrow()
             .last()
-            .map_or(0, |segment| segment.timestamp_ms + segment.duration_ms);
+            .map_or(0, |segment| segment.meta.end_ms());
         let state = if runtime.stopped.get() {
             PipelineState::Stopped
         } else if metrics.segment_tail.get() > 0 {
@@ -1631,10 +1632,12 @@ mod tests {
         duration_ms: u64,
     ) -> Segment {
         Segment {
-            timestamp_ms,
-            pdt_ms: 0,
-            duration_ms,
-            sequence_num: sequence,
+            meta: SegmentMeta {
+                sequence,
+                start_ms: timestamp_ms,
+                duration_ms,
+                pdt_ms: None,
+            },
             reader,
         }
     }

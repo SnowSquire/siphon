@@ -17,6 +17,7 @@ use std::str::Lines;
 
 use thiserror::Error;
 
+use crate::media::SegmentMeta;
 use crate::utils::attribute;
 use crate::utils::float_string_to_millis;
 use crate::utils::parse_iso8601_millis;
@@ -37,12 +38,7 @@ pub enum ManifestParseError {
 
 pub struct MediaSegment<'a> {
     pub uri: &'a str,
-    pub sequence: u64,
-    pub timestamp_ms: u64,
-    /// Absolute `EXT-X-PROGRAM-DATE-TIME` of the segment, or extrapolated from
-    /// the previous segment. `None` before the first PDT of a playlist.
-    pub pdt_ms: Option<u64>,
-    pub duration_ms: u64,
+    pub meta: SegmentMeta,
     pub is_ad: bool,
 }
 
@@ -127,10 +123,14 @@ impl<'a> Iterator for Playlist<'a> {
 
                 let media = MediaSegment {
                     uri: line,
-                    sequence: self.sequence,
-                    timestamp_ms: self.timestamp_ms,
-                    pdt_ms,
-                    duration_ms,
+                    meta: SegmentMeta {
+                        sequence: self.sequence,
+                        start_ms: self.timestamp_ms,
+                        duration_ms,
+                        // Absolute PDT of the segment, or extrapolated from
+                        // the previous one; `None` before the first PDT.
+                        pdt_ms,
+                    },
                     is_ad,
                 };
 
@@ -225,7 +225,9 @@ mod tests {
     fn media(text: &str) -> Vec<(u64, u64, bool)> {
         Playlist::new(text)
             .filter_map(|event| match event.unwrap() {
-                Event::Media(media) => Some((media.sequence, media.timestamp_ms, media.is_ad)),
+                Event::Media(media) => {
+                    Some((media.meta.sequence, media.meta.start_ms, media.is_ad))
+                }
                 _ => None,
             })
             .collect()
@@ -362,7 +364,7 @@ https://a/3.ts
 ";
         let segments: Vec<_> = Playlist::new(text)
             .filter_map(|event| match event.unwrap() {
-                Event::Media(media) => Some(media.pdt_ms),
+                Event::Media(media) => Some(media.meta.pdt_ms),
                 _ => None,
             })
             .collect();

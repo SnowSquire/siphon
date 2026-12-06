@@ -35,6 +35,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::lane::Lanes;
+use crate::media::SegmentMeta;
 use crate::media::lane::LaneProducer;
 use crate::media::lane::MediaSender;
 use crate::media::lane::PipeSignal;
@@ -1561,10 +1562,12 @@ mod tests {
         }
         drop(writer);
         crate::scheduler::Segment {
-            timestamp_ms,
-            pdt_ms: 0,
-            duration_ms: 2_000,
-            sequence_num,
+            meta: SegmentMeta {
+                sequence: sequence_num,
+                start_ms: timestamp_ms,
+                duration_ms: 2_000,
+                pdt_ms: None,
+            },
             reader,
         }
     }

@@ -13,6 +13,7 @@ use siphon_shared::riffle::Update;
 use crate::bus::Bus;
 /// Segments kept per pipeline for `ListSegments` and the UI ring.
 use crate::constants::SEGMENT_RING as RING;
+use crate::media::SegmentMeta;
 
 /// One running pipeline's counters and segment ring.
 pub struct StreamMetrics {
@@ -146,8 +147,5 @@ impl DiskMetrics {
 #[derive(Clone)]
 pub struct FetchStats {
     pub metrics: Rc<StreamMetrics>,
-    pub sequence: u64,
-    pub timestamp_ms: u64,
-    pub duration_ms: u64,
-    pub pdt_ms: u64,
+    pub meta: SegmentMeta,
 }

@@ -55,6 +55,7 @@ use tracing::warn;
 
 use crate::lane::LaneHandle;
 use crate::lane::Start;
+use crate::media::SegmentMeta;
 use crate::media::wire::AccessUnit;
 use crate::media::wire::AccessUnits;
 use crate::media::wire::Container;
@@ -748,11 +749,11 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     // rotated out of the window: starting at that segment's own
                     // first unit is the closest the daemon can still get.
                     let align = if let Some(start) = self.start.take() {
-                        if segment.sequence_num < start.sequence {
+                        if segment.meta.sequence < start.sequence {
                             self.start = Some(start);
                             continue;
                         }
-                        (segment.sequence_num == start.sequence).then_some(start.pts_ms)
+                        (segment.meta.sequence == start.sequence).then_some(start.pts_ms)
                     } else {
                         None
                     };
@@ -813,11 +814,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
     /// `align` is the keyframe a seek starts at, when this is the segment that
     /// holds it.
     async fn feed(&mut self, segment: Segment, align: Option<u64>) -> bool {
-        let Segment {
-            timestamp_ms,
-            mut reader,
-            ..
-        } = segment;
+        let Segment { meta, mut reader } = segment;
         if !self.read_segment(&mut reader).await {
             return false;
         }
@@ -857,7 +854,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // The iterator borrows the source, which is out of `self` for exactly
         // this reason: packing needs `self` mutably.
         let outcome = self
-            .feed_units(source.access_units(), timestamp_ms, align)
+            .feed_units(source.access_units(), meta.start_ms, align)
             .await;
         self.source = Some(source);
         match outcome {
@@ -1139,10 +1136,12 @@ mod tests {
         write(&mut writer, bytes);
         drop(writer);
         Segment {
-            timestamp_ms,
-            pdt_ms: 0,
-            duration_ms: 2_000,
-            sequence_num,
+            meta: SegmentMeta {
+                sequence: sequence_num,
+                start_ms: timestamp_ms,
+                duration_ms: 2_000,
+                pdt_ms: None,
+            },
             reader,
         }
     }
