@@ -12,6 +12,10 @@ use tracing::warn;
 
 use crate::http::Client;
 
+/// Notifications the webhook task may have queued. They are best-effort, so a
+/// full queue drops the newest rather than delaying the reactor.
+const NOTIFY_QUEUE: usize = 64;
+
 /// A cloned handle to the notifier task's queue.
 #[derive(Clone)]
 pub struct Notifier {
@@ -23,7 +27,11 @@ impl Notifier {
     /// most compatible endpoints accept.
     #[must_use]
     pub fn new(client: Rc<Client>, url: String) -> Self {
-        let (tx, rx) = kanal::unbounded();
+        // Bounded: the webhook is a network write and can be slow, while
+        // `notify` is called from the reactor and cannot wait. The existing
+        // `try_send` drops a notification when the queue is full, which is the
+        // right policy for a best-effort toast.
+        let (tx, rx) = kanal::bounded(NOTIFY_QUEUE);
         compio::runtime::spawn(async move {
             let rx = rx.to_async();
             while let Ok(message) = rx.recv().await {

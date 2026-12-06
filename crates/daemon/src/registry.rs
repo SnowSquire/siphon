@@ -795,6 +795,9 @@ impl Registry {
         let wakes = WakeSet::new();
         let live_window = Rc::new(RefCell::new(Vec::new()));
         let init = Rc::new(RefCell::new(None));
+        // Structurally bounded: one registration per attached consumer (a lane
+        // or a disk output), and a consumer is created by a connection that the
+        // accept queue already bounds.
         let (registration, receive) = kanal::unbounded();
         let reader_wake = ConsumerWake::new();
 

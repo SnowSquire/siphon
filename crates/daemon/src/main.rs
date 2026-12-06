@@ -348,6 +348,8 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
         .notify
         .as_ref()
         .map(|url| notify::Notifier::new(Rc::clone(&client), url.clone()));
+    // One registration for the disk consumer (and one per lane the record
+    // command serves): structurally bounded by the consumers, not by traffic.
     let (registration_tx, registration_rx) = kanal::unbounded();
     let dir = output
         .join(if debug { 0 } else { broadcast_id }.to_string())
