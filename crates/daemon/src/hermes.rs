@@ -40,6 +40,77 @@ use crate::constants::HERMES_MAX_RECONNECT_DELAY as MAX_RECONNECT_DELAY;
 use crate::constants::HERMES_STABLE_UP as STABLE_UP;
 use crate::constants::HERMES_WELCOME_TIMEOUT as WELCOME_TIMEOUT;
 
+/// The Hermes socket's state.
+///
+/// These used to be separate fields (`socket`, `welcomed`, `connecting`,
+/// `last_message`, `connected_at`, `keepalive_secs`, `reconnect_at`,
+/// `reconnect_attempt`), and nothing stopped them from disagreeing. As one
+/// value, "welcomed without a socket" and "connecting while connected" are not
+/// representable.
+pub enum Hermes {
+    /// No socket: the next attempt is due at `retry_at`.
+    Down { retry_at: Instant, attempt: u32 },
+    /// The connect job is running.
+    Connecting { attempt: u32 },
+    /// A socket is up.
+    Open(Open),
+}
+
+/// The state of one live Hermes socket.
+pub struct Open {
+    pub socket: WsStream,
+    /// The welcome arrived, so keepalives rather than the welcome deadline
+    /// apply.
+    pub welcomed: bool,
+    /// When the handshake finished. The reconnect backoff resets on how long a
+    /// connection *stayed up*, never on `welcome`: a socket that dies just
+    /// after the handshake is a flapping one.
+    pub since: Instant,
+    /// When the last frame of any kind arrived.
+    pub last_message: Instant,
+    pub keepalive: Duration,
+    /// The backoff attempt that produced this socket.
+    pub attempt: u32,
+    /// Frames decoded on this socket.
+    pub frames_received: u32,
+    /// The `type` of the last frame seen, for disconnect diagnosis.
+    pub last_frame_kind: &'static str,
+}
+
+impl Hermes {
+    pub const fn attempt(&self) -> u32 {
+        match self {
+            Self::Down { attempt, .. } | Self::Connecting { attempt } => *attempt,
+            Self::Open(open) => open.attempt,
+        }
+    }
+
+    pub const fn open(&self) -> Option<&Open> {
+        match self {
+            Self::Open(open) => Some(open),
+            Self::Down { .. } | Self::Connecting { .. } => None,
+        }
+    }
+
+    pub fn open_mut(&mut self) -> Option<&mut Open> {
+        match self {
+            Self::Open(open) => Some(open),
+            Self::Down { .. } | Self::Connecting { .. } => None,
+        }
+    }
+
+    pub fn socket_mut(&mut self) -> Option<&mut WsStream> {
+        self.open_mut().map(|open| &mut open.socket)
+    }
+
+    pub const fn welcomed(&self) -> bool {
+        matches!(self, Self::Open(Open { welcomed: true, .. }))
+    }
+}
+
+/// The keepalive before the server's welcome says what it actually is.
+pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
+
 /// One Hermes pubsub subscription: title/game updates or live/viewer updates
 /// for a channel. The subscription id stays in the app; every welcome replays
 /// the whole map.
@@ -113,7 +184,8 @@ impl App {
     /// that has not landed yet is a separate job; the socket can welcome and
     /// subscribe as soon as the details arrive.
     pub fn start_connect(&mut self) {
-        self.connecting = true;
+        let attempt = self.hermes.attempt();
+        self.hermes = Hermes::Connecting { attempt };
         let url = url();
         self.spawn_job(async move {
             tracing::info!(target: "hermes", "connecting to {url}");
@@ -180,7 +252,7 @@ impl App {
         if baseline_due(
             self.baseline_at,
             self.baseline_fetching,
-            self.connecting,
+            matches!(self.hermes, Hermes::Connecting { .. }),
             self.baseline_required,
             Instant::now(),
         ) {
@@ -192,7 +264,10 @@ impl App {
     /// baseline job, so reconnecting never waits on a GQL round trip that may
     /// be the very thing failing.
     pub(crate) async fn complete_connect(&mut self, outcome: ConnectOutcome) {
-        self.connecting = false;
+        let Hermes::Connecting { attempt } = self.hermes else {
+            tracing::warn!(target: "hermes", "a connect finished while no connect was running");
+            return;
+        };
         let ConnectOutcome { socket } = outcome;
         let mut socket = socket;
         if self.channels.is_empty() {
@@ -203,7 +278,7 @@ impl App {
                 target: "hermes",
                 "no channels resolved yet, waiting for the GQL baseline"
             );
-            self.schedule_reconnect(None);
+            self.schedule_reconnect(None, attempt);
             self.publish_no_channels();
             return;
         }
@@ -212,16 +287,21 @@ impl App {
             self.ensure_subs(id);
         }
         let Some(live) = socket else {
-            self.schedule_reconnect(None);
+            self.schedule_reconnect(None, attempt);
             self.publish_conn_health();
             return;
         };
-        self.socket = Some(live);
-        self.welcomed = false;
-        self.last_message = Instant::now();
-        self.connected_at = Instant::now();
-        self.frames_received = 0;
-        self.last_frame_kind = "none";
+        let now = Instant::now();
+        self.hermes = Hermes::Open(Open {
+            socket: live,
+            welcomed: false,
+            since: now,
+            last_message: now,
+            keepalive: DEFAULT_KEEPALIVE,
+            attempt,
+            frames_received: 0,
+            last_frame_kind: "none",
+        });
         self.monitor_live_channels();
     }
 
@@ -255,7 +335,7 @@ impl App {
                     self.ensure_subs(id);
                     // A baseline that lands after `welcome` must send its own
                     // subscribes, or the topics would sit Pending forever.
-                    if self.welcomed && self.socket.is_some() {
+                    if self.hermes.welcomed() {
                         self.subscribe_channel(id).await;
                     }
                 }
@@ -423,12 +503,21 @@ impl App {
     /// Drops the socket and backs off, recording why. Reconnects always start
     /// fresh and replay all subscriptions.
     pub(crate) async fn on_disconnect(&mut self, cause: &'static str) {
-        let up = self.connected_at.elapsed();
-        let since_last = self.last_message.elapsed();
-        let last_frame = self.last_frame_kind;
-        let frames = self.frames_received;
-        self.close_socket().await;
-        self.welcomed = false;
+        let (up, since_last, last_frame, frames, attempt) = match &self.hermes {
+            Hermes::Open(open) => (
+                Some(open.since.elapsed()),
+                open.last_message.elapsed(),
+                open.last_frame_kind,
+                open.frames_received,
+                open.attempt,
+            ),
+            Hermes::Connecting { attempt } | Hermes::Down { attempt, .. } => {
+                (None, Duration::ZERO, "none", 0, *attempt)
+            }
+        };
+        if let Hermes::Open(open) = &mut self.hermes {
+            let _ = open.socket.close(1000, "").await;
+        }
         // The one line that says why a socket went away: `since_last_ms` is the
         // gap to the previous frame, `last_frame` what that frame was, `frames`
         // how much arrived at all. Together they separate "never spoke" from
@@ -436,48 +525,45 @@ impl App {
         tracing::info!(
             target: "hermes",
             cause,
-            attempt = self.reconnect_attempt,
-            up_ms = u64::try_from(up.as_millis()).unwrap_or(u64::MAX),
+            attempt,
+            up_ms = up.map_or(0, |up| u64::try_from(up.as_millis()).unwrap_or(u64::MAX)),
             since_last_ms = u64::try_from(since_last.as_millis()).unwrap_or(u64::MAX),
             last_frame,
             frames,
             "hermes disconnect"
         );
+        self.schedule_reconnect(up, attempt);
         self.bus.log(
             LogLevel::Error,
             "hermes",
             "disconnected from Twitch, reconnecting",
         );
         self.publish_conn_health();
-        self.schedule_reconnect(Some(up));
     }
 
     /// `up` is how long the socket that just went away had been up, or `None`
-    /// when the connect attempt failed before there was a socket.
-    fn schedule_reconnect(&mut self, up: Option<Duration>) {
+    /// when the attempt failed before there was a socket.
+    fn schedule_reconnect(&mut self, up: Option<Duration>, attempt: u32) {
         // A connection that stayed up long enough is not a flapping one, so the
         // next failure starts from the floor again. Resetting on `welcome`
         // instead made a socket that dies just after the handshake reconnect
         // every 500 ms, forever.
-        if up.is_some_and(|up| up >= STABLE_UP) {
-            self.reconnect_attempt = 0;
-        }
-        self.reconnect_attempt += 1;
+        let attempt = if up.is_some_and(|up| up >= STABLE_UP) {
+            1
+        } else {
+            attempt.saturating_add(1)
+        };
         let delay = Duration::from_millis(500)
-            .saturating_mul(1 << (self.reconnect_attempt.min(10) - 1))
+            .saturating_mul(1 << (attempt.min(10) - 1))
             .min(MAX_RECONNECT_DELAY);
         tracing::info!(
             target: "hermes",
-            "disconnected, reconnecting in {delay:?} (attempt {})",
-            self.reconnect_attempt
+            "disconnected, reconnecting in {delay:?} (attempt {attempt})"
         );
-        self.reconnect_at = Instant::now() + delay;
-    }
-
-    async fn close_socket(&mut self) {
-        if let Some(mut socket) = self.socket.take() {
-            let _ = socket.close(1000, "").await;
-        }
+        self.hermes = Hermes::Down {
+            retry_at: Instant::now() + delay,
+            attempt,
+        };
     }
 
     /// Fires once a second: re-reads the client-trust files for the QUIC
@@ -495,41 +581,55 @@ impl App {
         // Once Hermes is welcomed the deadline stays parked, however long the
         // socket lives.
         self.maybe_baseline_refresh();
-        if self.socket.is_none() {
-            return;
-        }
-        if !self.welcomed {
-            if self.last_message.elapsed() > WELCOME_TIMEOUT {
+        let keepalive_misses = match &self.hermes {
+            Hermes::Open(open) if !open.welcomed => {
+                (open.last_message.elapsed() > WELCOME_TIMEOUT).then_some(None)
+            }
+            Hermes::Open(open) => {
+                let misses = Duration::from_secs(
+                    open.keepalive
+                        .as_secs()
+                        .saturating_mul(KEEPALIVE_MISSED_LIMIT),
+                );
+                (open.last_message.elapsed() > misses).then_some(Some(misses))
+            }
+            Hermes::Down { .. } | Hermes::Connecting { .. } => None,
+        };
+        match keepalive_misses {
+            Some(None) => {
                 tracing::info!(target: "hermes", "no welcome within 10s, dropping connection");
                 self.on_disconnect("no-welcome").await;
             }
-        } else if self.last_message.elapsed()
-            > Duration::from_secs(self.keepalive_secs * KEEPALIVE_MISSED_LIMIT)
-        {
-            tracing::info!(
-                target: "hermes",
-                "no keepalive for {}s, dropping connection",
-                self.keepalive_secs * KEEPALIVE_MISSED_LIMIT
-            );
-            self.on_disconnect("no-keepalive").await;
+            Some(Some(misses)) => {
+                tracing::info!(
+                    target: "hermes",
+                    "no keepalive for {}s, dropping connection",
+                    misses.as_secs()
+                );
+                self.on_disconnect("no-keepalive").await;
+            }
+            None => {}
         }
     }
 
     pub(crate) async fn handle_message(&mut self, text: &str) {
+        let Some(open) = self.hermes.open_mut() else {
+            return;
+        };
         // Any frame at all is proof the connection is alive, even a blank one.
-        self.last_message = Instant::now();
-        self.frames_received = self.frames_received.saturating_add(1);
+        open.last_message = Instant::now();
+        open.frames_received = open.frames_received.saturating_add(1);
         if text.trim().is_empty() {
-            self.last_frame_kind = "blank";
+            open.last_frame_kind = "blank";
             return;
         }
         let Ok(message) = sonic_rs::from_str::<Value>(text) else {
-            self.last_frame_kind = "unparseable";
+            open.last_frame_kind = "unparseable";
             tracing::info!(target: "hermes", "unparseable message: {text}");
             return;
         };
         let kind = message["type"].as_str();
-        self.last_frame_kind = match kind {
+        open.last_frame_kind = match kind {
             Some("welcome") => "welcome",
             Some("keepalive") => "keepalive",
             Some("PING") => "PING",
@@ -545,7 +645,7 @@ impl App {
             // socket closed on us. This is not RFC 6455 ping/pong, which
             // `ws.rs` answers itself and never surfaces here.
             Some("PING") => {
-                let sent = match self.socket.as_mut() {
+                let sent = match self.hermes.socket_mut() {
                     Some(socket) => socket.send_text(r#"{"type":"PONG"}"#).await,
                     None => Ok(()),
                 };
@@ -555,17 +655,23 @@ impl App {
                 }
             }
             Some("welcome") => {
-                let summary = if self.reconnect_attempt == 0 {
-                    "Hermes connected"
-                } else {
-                    "Hermes reconnected"
+                let keepalive = message["welcome"]["keepaliveSec"].as_u64().unwrap_or(15);
+                let summary = match self.hermes.open_mut() {
+                    Some(open) if open.attempt == 0 => {
+                        open.welcomed = true;
+                        open.keepalive = Duration::from_secs(keepalive);
+                        "Hermes connected"
+                    }
+                    Some(open) => {
+                        open.welcomed = true;
+                        open.keepalive = Duration::from_secs(keepalive);
+                        "Hermes reconnected"
+                    }
+                    None => "Hermes reconnected",
                 };
-                self.welcomed = true;
-                self.keepalive_secs = message["welcome"]["keepaliveSec"].as_u64().unwrap_or(15);
                 tracing::info!(
                     target: "hermes",
-                    "welcome: keepalive={}s",
-                    self.keepalive_secs
+                    "welcome: keepalive={keepalive}s"
                 );
                 self.publish_conn_health();
                 tracing::info!(
@@ -734,7 +840,7 @@ impl App {
     }
 
     pub(crate) async fn send_message(&mut self, message: &Value) {
-        let Some(socket) = self.socket.as_mut() else {
+        let Some(socket) = self.hermes.socket_mut() else {
             return;
         };
         let text = sonic_rs::to_string(message).unwrap_or_default();
@@ -746,7 +852,7 @@ impl App {
 
     /// Sends the queued unsubscribe frames now that a socket is available.
     pub(crate) async fn flush_unsubscribes(&mut self) {
-        if self.socket.is_none() || self.pending_unsubscribes.is_empty() {
+        if self.hermes.open().is_none() || self.pending_unsubscribes.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.pending_unsubscribes);

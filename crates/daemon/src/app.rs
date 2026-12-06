@@ -58,7 +58,6 @@ use crate::hermes::SubEntry;
 use crate::hermes::SubState;
 use crate::hermes::Topic;
 use crate::http::Client;
-use crate::http::ws::WsStream;
 use crate::lane::Lanes;
 use crate::lane::Start;
 use crate::registry::Job;
@@ -208,22 +207,7 @@ pub struct App {
     pub(crate) hermes_enabled: bool,
     pub(crate) error: Option<String>,
 
-    pub(crate) socket: Option<WsStream>,
-    pub(crate) welcomed: bool,
-    pub(crate) connecting: bool,
-    pub(crate) keepalive_secs: u64,
-    pub(crate) last_message: Instant,
-    /// When the current socket finished its handshake. The reconnect backoff
-    /// resets on how long a connection *stayed up*, never on `welcome`: a
-    /// socket that dies just after the handshake is a flapping one, and
-    /// resetting on welcome turned it into a 500 ms reconnect loop.
-    pub(crate) connected_at: Instant,
-    /// The `type` of the last frame seen, for disconnect diagnosis.
-    pub(crate) last_frame_kind: &'static str,
-    /// Frames decoded on the current socket.
-    pub(crate) frames_received: u32,
-    pub(crate) reconnect_at: Instant,
-    pub(crate) reconnect_attempt: u32,
+    pub(crate) hermes: crate::hermes::Hermes,
     pub(crate) sub_ids: HashMap<Topic, SubEntry>,
     pub(crate) sub_gen: u64,
     pub(crate) rng: CheapRng,
@@ -299,16 +283,10 @@ impl App {
             conn,
             hermes_enabled,
             error: None,
-            socket: None,
-            welcomed: false,
-            connecting: false,
-            keepalive_secs: 15,
-            last_message: Instant::now(),
-            connected_at: Instant::now(),
-            last_frame_kind: "none",
-            frames_received: 0,
-            reconnect_at: Instant::now(),
-            reconnect_attempt: 0,
+            hermes: crate::hermes::Hermes::Down {
+                retry_at: Instant::now(),
+                attempt: 0,
+            },
             sub_ids: HashMap::new(),
             sub_gen: 0,
             rng: CheapRng::new(
@@ -354,7 +332,7 @@ impl App {
                 // because one `WsStream` serves both directions and a send must
                 // not queue behind a read.
                 let socket_fut = async {
-                    match self.socket.as_mut() {
+                    match self.hermes.socket_mut() {
                         Some(socket) => socket.next_text().await,
                         None => std::future::pending().await,
                     }
@@ -414,10 +392,9 @@ impl App {
     /// is cheap and makes the reconnect deadline a plain deadline.
     fn maybe_reconnect(&mut self) {
         if self.hermes_enabled
-            && self.socket.is_none()
-            && !self.connecting
             && !self.config.channels.is_empty()
-            && Instant::now() >= self.reconnect_at
+            && let crate::hermes::Hermes::Down { retry_at, .. } = &self.hermes
+            && Instant::now() >= *retry_at
         {
             self.start_connect();
         }
@@ -432,22 +409,27 @@ impl App {
         {
             at = at.min(baseline_at);
         }
-        if self.hermes_enabled
-            && self.socket.is_none()
-            && !self.connecting
-            && !self.config.channels.is_empty()
-        {
-            at = at.min(self.reconnect_at);
+        match &self.hermes {
+            crate::hermes::Hermes::Down { retry_at, .. }
+                if self.hermes_enabled && !self.config.channels.is_empty() =>
+            {
+                at = at.min(*retry_at);
+            }
+            crate::hermes::Hermes::Open(open) => {
+                let alive = if open.welcomed {
+                    Duration::from_secs(
+                        open.keepalive
+                            .as_secs()
+                            .saturating_mul(crate::constants::HERMES_KEEPALIVE_MISSES),
+                    )
+                } else {
+                    crate::constants::HERMES_WELCOME_TIMEOUT
+                };
+                at = at.min(open.last_message + alive);
+            }
+            crate::hermes::Hermes::Connecting { .. } | crate::hermes::Hermes::Down { .. } => {}
         }
         at = at.min(self.update_check_at);
-        if self.socket.is_some() {
-            let alive = if self.welcomed {
-                Duration::from_secs(self.keepalive_secs * crate::constants::HERMES_KEEPALIVE_MISSES)
-            } else {
-                crate::constants::HERMES_WELCOME_TIMEOUT
-            };
-            at = at.min(self.last_message + alive);
-        }
         if conns.iter().flatten().any(|conn| conn.ready) {
             at = at.min(self.telemetry_at);
         }
@@ -849,7 +831,7 @@ impl App {
                         target: "hermes",
                         "subscription to {topic} not confirmed, reconnecting"
                     );
-                    if self.socket.is_some() {
+                    if self.hermes.open().is_some() {
                         self.on_disconnect("subscription-unconfirmed").await;
                     }
                 }
@@ -1356,7 +1338,7 @@ impl App {
     }
 
     pub fn publish_conn_health(&mut self) {
-        let conn = if self.socket.is_some() && self.welcomed {
+        let conn = if self.hermes.welcomed() {
             ConnHealth::Connected
         } else {
             ConnHealth::Connecting
@@ -1486,7 +1468,7 @@ impl App {
                 self.queue_save();
                 self.ensure_subs(id);
                 self.sync_channels();
-                if self.welcomed {
+                if self.hermes.welcomed() {
                     self.subscribe_channel(id).await;
                 }
             }
