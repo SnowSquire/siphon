@@ -80,6 +80,45 @@ fn header_round_trips_and_rejects_old_versions() {
 }
 
 #[test]
+fn the_phase_only_moves_its_live_side_inside_dvr() {
+    let mut phase = Phase::Discovering;
+    assert_eq!(phase.live(), Live::Recording);
+    assert!(!phase.dvr() && !phase.promoted());
+    phase.set_live(Live::Draining); // no-op: there is no DVR yet
+    assert_eq!(phase.live(), Live::Recording);
+
+    let mut phase = Phase::following();
+    assert!(phase.dvr());
+    phase.set_live(Live::Draining);
+    assert_eq!(phase.live(), Live::Draining);
+
+    let parked = Parked {
+        run: 3,
+        hole_start: 1_000,
+        crossing: DvrChunk {
+            meta: SegmentMeta {
+                sequence: 4,
+                start_ms: 900,
+                duration_ms: 200,
+                pdt_ms: None,
+            },
+            url: "chunk".to_owned(),
+            map: None,
+        },
+    };
+    phase.park(parked);
+    assert!(phase.parked().is_some());
+    assert!(phase.unpark().is_some());
+    assert!(phase.unpark().is_none(), "a run is parked once");
+
+    let mut promoted = Phase::Promoted;
+    assert!(promoted.promoted());
+    assert_eq!(promoted.live(), Live::Recording);
+    promoted.set_live(Live::Done);
+    assert_eq!(promoted.live(), Live::Recording);
+}
+
+#[test]
 fn prefill_and_hole_boundaries_follow_chunk_edges() {
     let timeline = DvrTimeline {
         segments: vec![

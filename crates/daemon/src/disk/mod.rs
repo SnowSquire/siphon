@@ -383,6 +383,26 @@ impl Phase {
             Self::Discovering | Self::Promoted => None,
         }
     }
+
+    /// Park the DVR cursor at a run's trailing edge.
+    fn park(&mut self, parked: Parked) {
+        if let Self::Dvr { parked: slot, .. } = self {
+            *slot = Some(parked);
+        }
+    }
+
+    const fn unpark(&mut self) -> Option<Parked> {
+        match self {
+            Self::Dvr { parked, .. } => parked.take(),
+            Self::Discovering | Self::Promoted => None,
+        }
+    }
+
+    const fn set_live(&mut self, live: Live) {
+        if let Self::Dvr { live: slot, .. } = self {
+            *slot = live;
+        }
+    }
 }
 
 type MapKey = (String, Option<(u64, u64)>);
@@ -1175,22 +1195,15 @@ impl Disk {
 
     /// Park the DVR cursor at a run's trailing edge.
     fn park(&mut self, parked: Parked) {
-        if let Phase::Dvr { parked: slot, .. } = &mut self.phase {
-            *slot = Some(parked);
-        }
+        self.phase.park(parked);
     }
 
     const fn unpark(&mut self) -> Option<Parked> {
-        match &mut self.phase {
-            Phase::Dvr { parked, .. } => parked.take(),
-            Phase::Discovering | Phase::Promoted => None,
-        }
+        self.phase.unpark()
     }
 
     const fn set_live(&mut self, live: Live) {
-        if let Phase::Dvr { live: slot, .. } = &mut self.phase {
-            *slot = live;
-        }
+        self.phase.set_live(live);
     }
 
     async fn drain_live(&mut self) -> Result<(), DiskOutputError> {

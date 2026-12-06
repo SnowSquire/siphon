@@ -295,7 +295,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Unix milliseconds, for the timestamps these files record.
-fn now_ms() -> u64 {
+#[must_use]
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -1965,6 +1966,10 @@ mod tests {
         PairingWindow::close(trust.pairing()).expect("close");
         let pairing = PairingWindow::read(trust.pairing()).expect("read");
         assert!(!pairing.is_open());
+        assert!(
+            !pairing.approved("ABC-123"),
+            "an expired window approves nothing"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

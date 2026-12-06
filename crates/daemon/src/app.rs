@@ -39,6 +39,7 @@ use siphon_shared::riffle::StreamPlayback;
 use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
 use siphon_shared::riffle::UpdateView;
+use siphon_shared::riffle::quic;
 use siphon_shared::riffle::quic::PairingWindow;
 use siphon_shared::riffle::quic::Peers;
 use siphon_shared::riffle::quic::SharedTrust;
@@ -463,7 +464,14 @@ impl App {
         // A pairing attempt has a real deadline of its own, shorter than the
         // minute the loop would otherwise sleep for.
         for provisional in conns.iter().flatten().filter_map(|conn| conn.provisional()) {
-            at = at.min(provisional.expires + Duration::from_millis(1));
+            at = at.min(
+                now + Duration::from_millis(
+                    provisional
+                        .expires_ms
+                        .saturating_sub(quic::now_ms())
+                        .saturating_add(1),
+                ),
+            );
         }
         at.saturating_duration_since(now)
             .max(Duration::from_millis(10))
@@ -672,10 +680,15 @@ impl App {
             warn!(target: "rpc", "quic: pairing is not configured on this daemon");
             return false;
         };
-        let approved = PairingWindow::read_async(trust.pairing())
-            .await
-            .is_some_and(|pairing| pairing.approved(&provisional.sas));
-        if !approved {
+        let Some(pairing) = PairingWindow::read_async(trust.pairing()).await else {
+            warn!(target: "rpc", "quic: no pairing window is open");
+            return false;
+        };
+        if !pairing.is_open() {
+            warn!(target: "rpc", "quic: the pairing window has expired");
+            return false;
+        }
+        if !pairing.approved(&provisional.sas) {
             warn!(target: "rpc", "quic: the pairing code was not approved by an operator");
             return false;
         }
@@ -718,14 +731,14 @@ impl App {
 
     /// Drops provisional connections whose window has ended.
     fn expire_provisional(&self, conns: &mut [Option<riffle::Conn>]) {
-        let now = Instant::now();
+        let now_ms = quic::now_ms();
         let expired: Vec<usize> = conns
             .iter()
             .enumerate()
             .filter(|(_, slot)| {
                 slot.as_ref()
                     .and_then(|conn| conn.provisional())
-                    .is_some_and(|provisional| provisional.expires <= now)
+                    .is_some_and(|provisional| provisional.expires_ms <= now_ms)
             })
             .map(|(id, _)| id)
             .collect();

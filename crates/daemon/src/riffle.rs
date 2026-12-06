@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
+use std::time::Duration;
 use std::time::Instant;
 
 use compio::buf::BufResult;
@@ -130,8 +131,10 @@ pub struct Provisional {
     pub sas: String,
     /// The client's key, to add on a match.
     pub spki: String,
-    /// The moment the pairing window closes and this connection is dropped.
-    pub expires: Instant,
+    /// The pairing window's expiry, in the same Unix-millisecond clock as the
+    /// file it came from. This is a wake-up deadline only: `PairingWindow` is
+    /// re-read and decides whether a confirmation is allowed.
+    pub expires_ms: u64,
 }
 
 impl AdminStream {
@@ -583,9 +586,9 @@ fn spawn_quic_listener(
                         // `PairConfirm` once a person has compared the two, so
                         // this waits for that frame and only until the window
                         // closes.
-                        let wait = provisional
-                            .expires
-                            .saturating_duration_since(Instant::now());
+                        let wait = Duration::from_millis(
+                            provisional.expires_ms.saturating_sub(quic::now_ms()),
+                        );
                         match compio::time::timeout(wait, handshake.stream()).await {
                             Ok(Ok(session)) => (session, Some(provisional)),
                             Ok(Err(error)) => {
@@ -675,7 +678,7 @@ async fn admit(handshake: &quic::Handshake, trust: &Trust) -> Option<Admission> 
     Some(Admission::Provisional(Provisional {
         sas,
         spki: pin,
-        expires: Instant::now() + pairing.remaining(),
+        expires_ms: pairing.expires_ms(),
     }))
 }
 
@@ -1071,9 +1074,9 @@ mod tests {
                             (session, None)
                         }
                         Admission::Provisional(provisional) => {
-                            let wait = provisional
-                                .expires
-                                .saturating_duration_since(Instant::now());
+                            let wait = Duration::from_millis(
+                                provisional.expires_ms.saturating_sub(quic::now_ms()),
+                            );
                             match compio::time::timeout(wait, handshake.stream()).await {
                                 Ok(Ok(session)) => (session, Some(provisional)),
                                 _ => return,
