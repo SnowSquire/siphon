@@ -52,6 +52,7 @@ use crate::config::ConfigError;
 use crate::gql;
 use crate::gql::ChannelDetail;
 use crate::gql::GqlError;
+use crate::hermes::BaselineOutcome;
 use crate::hermes::ConnectOutcome;
 use crate::hermes::SubEntry;
 use crate::hermes::SubState;
@@ -150,6 +151,9 @@ pub enum JobDone {
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
     SubscribeCheckDue(Topic, NanoId, u64),
     ConnectFinished(Box<ConnectOutcome>),
+    /// The GQL baseline finished. Unlike the socket, it is retried on a minute
+    /// clock until it succeeds.
+    BaselineRefreshed(Box<BaselineOutcome>),
     /// A picture finished caching: the channel id and the avatar's content id,
     /// or `None` when the download failed.
     AvatarCached(u64, Option<String>),
@@ -173,6 +177,15 @@ pub struct App {
     frame: Vec<u8>,
     /// When the next counter flush is due, while a UI is connected.
     telemetry_at: Instant,
+    /// The next GQL baseline attempt. `None` after a success; set a minute out
+    /// when a fetch fails. A required baseline keeps its clock even while
+    /// Hermes is connected: the retry must end in a successful fetch.
+    pub(crate) baseline_at: Option<Instant>,
+    /// A successful baseline is owed at startup and at every Hermes welcome.
+    /// Cleared only by a successful fetch, never by a failed one.
+    pub(crate) baseline_required: bool,
+    /// One baseline fetch at a time: a tick must never start a second one.
+    pub(crate) baseline_fetching: bool,
     pub(crate) client_id: Option<String>,
 
     pub(crate) channels: HashMap<u64, ChannelDetail>,
@@ -264,7 +277,12 @@ impl App {
             jobs,
             jobs_tx,
             frame: Vec::new(),
-            telemetry_at: Instant::now(),
+            telemetry_at: Instant::now() + crate::constants::TELEMETRY_INTERVAL,
+            // Due at startup: the first tick fetches the baseline before the
+            // socket has anything to subscribe to.
+            baseline_at: Some(Instant::now()),
+            baseline_required: true,
+            baseline_fetching: false,
             client_id,
             channels,
             avatars_pending: HashSet::new(),
@@ -400,6 +418,12 @@ impl App {
     fn next_deadline(&self, conns: &[Option<riffle::Conn>]) -> Duration {
         let now = Instant::now();
         let mut at = now + Duration::from_mins(1);
+        if let Some(baseline_at) = self.baseline_at
+            && !self.baseline_fetching
+            && self.baseline_required
+        {
+            at = at.min(baseline_at);
+        }
         if self.hermes_enabled
             && self.socket.is_none()
             && !self.connecting
@@ -824,6 +848,9 @@ impl App {
             JobDone::ConnectFinished(outcome) => {
                 self.complete_connect(*outcome).await;
             }
+            JobDone::BaselineRefreshed(outcome) => {
+                self.complete_baseline(*outcome).await;
+            }
             JobDone::AvatarCached(id, avatar) => {
                 self.avatars_pending.remove(&id);
                 let Some(avatar) = avatar else {
@@ -1227,6 +1254,25 @@ impl App {
         if self.error.take().is_some() {
             self.bus.publish(Update::Error(None));
         }
+        // A channel's own resolve failure is not the global banner: a failed
+        // refresh writes it on the row, and only the next success or this
+        // explicit clear takes it off. Publishing the view without clearing
+        // would leave a warning stuck on an otherwise healthy channel.
+        let stale: Vec<u64> = self
+            .channels
+            .iter()
+            .filter(|(_, detail)| detail.error.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in stale {
+            let config = self.channel_config(id);
+            if let Some(detail) = self.channels.get_mut(&id) {
+                detail.error = None;
+                self.bus.publish(Update::ChannelUpsert(Box::new(
+                    detail.view(config.as_ref()),
+                )));
+            }
+        }
     }
 
     /// Re-reads `peers.json` and `pairing.json` into the verifier's snapshot.
@@ -1264,6 +1310,7 @@ impl App {
 
     /// Publishes telemetry, so a UI showing live counters updates without polling.
     pub(crate) fn publish_telemetry(&mut self) {
+        self.telemetry_at = Instant::now() + crate::constants::TELEMETRY_INTERVAL;
         let arena = self.registry.arena_summary();
         if arena != self.last_arena {
             self.last_arena = arena;
@@ -1720,6 +1767,18 @@ mod tests {
             rate: 1.0,
             buffer_ms: 30_000,
         }
+    }
+
+    #[test]
+    fn a_failed_baseline_retries_on_a_minute_clock() {
+        let mut app = app();
+        app.schedule_baseline_retry();
+        let at = app.baseline_at.expect("a failure arms a retry");
+        assert!(at >= Instant::now() + Duration::from_secs(59));
+        assert!(at <= Instant::now() + Duration::from_secs(61));
+        // A failure does not discharge the owe: the retry must end in a
+        // successful fetch, even while a Hermes socket is up.
+        assert!(app.baseline_required);
     }
 
     /// Lanes are per connection, so the snapshot is built from the asking

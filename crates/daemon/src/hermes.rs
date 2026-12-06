@@ -84,16 +84,50 @@ pub enum SubState {
     Rejected,
 }
 
-/// Outcome of one connection attempt: the fresh baseline (with the ids that no
-/// longer resolve) plus the live socket, if the handshake succeeded.
+/// Outcome of one socket attempt. The GQL baseline is deliberately not part of
+/// it: a failed fetch must retry on its own minute clock instead of being
+/// repeated at the socket reconnect's 500 ms–15 s backoff.
 pub struct ConnectOutcome {
-    pub channels: Vec<ChannelDetail>,
-    pub missing: Vec<u64>,
     pub socket: Option<WsStream>,
 }
 
+/// Outcome of one GQL baseline attempt.
+pub struct BaselineOutcome {
+    pub ids: Vec<u64>,
+    pub result: Result<Vec<ChannelDetail>, GqlError>,
+}
+
 impl App {
+    /// Opens the Hermes socket using the channels already known. A baseline
+    /// that has not landed yet is a separate job; the socket can welcome and
+    /// subscribe as soon as the details arrive.
     pub fn start_connect(&mut self) {
+        self.connecting = true;
+        let url = url();
+        self.spawn_job(async move {
+            tracing::info!(target: "hermes", "connecting to {url}");
+            let socket = match WsStream::connect(&url).await {
+                Ok(socket) => {
+                    tracing::info!(target: "hermes", "connected, waiting for welcome");
+                    Some(socket)
+                }
+                Err(error) => {
+                    tracing::info!(target: "hermes", "connect failed: {error}");
+                    None
+                }
+            };
+            JobDone::ConnectFinished(Box::new(ConnectOutcome { socket }))
+        });
+    }
+
+    /// Starts one GQL baseline fetch, at most one at a time. A baseline is
+    /// owed at startup and at every welcome; a failed one retries every minute
+    /// until it succeeds, even across a healthy socket. Once it succeeds the
+    /// clock parks, so a stable connection is never polled.
+    pub(crate) fn start_baseline_refresh(&mut self) {
+        if self.baseline_fetching {
+            return;
+        }
         let mut ids: Vec<u64> = self
             .config
             .channels
@@ -106,108 +140,49 @@ impl App {
             }
         }
         if ids.is_empty() {
+            self.baseline_at = None;
+            self.baseline_required = false;
             return;
         }
-        self.connecting = true;
+        self.baseline_fetching = true;
+        self.baseline_at = None;
         let client = std::rc::Rc::clone(&self.client);
         let client_id = self.client_id.clone();
         self.spawn_job(async move {
-            let fetched = gql::fetch_channels(&client, client_id.as_deref(), &ids).await;
-            let ok = fetched.is_ok();
-            let (channels, missing) = match fetched {
-                Ok(fetched) => {
-                    let seen: HashSet<u64> = fetched.iter().map(|channel| channel.id).collect();
-                    let missing: Vec<u64> = ids
-                        .iter()
-                        .copied()
-                        .filter(|id| !seen.contains(id))
-                        .collect();
-                    (fetched, missing)
-                }
-                Err(error) => {
-                    tracing::info!(target: "hermes", "channel refresh failed: {error}");
-                    (Vec::new(), Vec::new())
-                }
-            };
-            // Nothing resolved and nothing stale could either: connecting
-            // would just time out waiting for a welcome with no topics.
-            if ok && channels.is_empty() {
-                return JobDone::ConnectFinished(Box::new(ConnectOutcome {
-                    channels: Vec::new(),
-                    missing,
-                    socket: None,
-                }));
-            }
-
-            let url = url();
-            tracing::info!(target: "hermes", "connecting to {url}");
-            let socket = match WsStream::connect(&url).await {
-                Ok(socket) => {
-                    tracing::info!(target: "hermes", "connected, waiting for welcome");
-                    Some(socket)
-                }
-                Err(error) => {
-                    tracing::info!(target: "hermes", "connect failed: {error}");
-                    None
-                }
-            };
-
-            JobDone::ConnectFinished(Box::new(ConnectOutcome {
-                channels,
-                missing,
-                socket,
-            }))
+            let result = gql::fetch_channels(&client, client_id.as_deref(), &ids).await;
+            JobDone::BaselineRefreshed(Box::new(BaselineOutcome { ids, result }))
         });
     }
 
-    /// Applies a finished connection attempt. Users for channels removed
-    /// mid-flight are dropped; ids that resolve to nothing are pruned from the
-    /// persisted list. An empty baseline or a failed handshake backs off; only a
-    /// live socket with something to watch is kept.
+    pub(crate) fn schedule_baseline_retry(&mut self) {
+        self.baseline_at = Some(Instant::now() + crate::constants::HERMES_BASELINE_RETRY);
+        tracing::info!(
+            target: "hermes",
+            "retrying the GQL baseline in {:?}",
+            crate::constants::HERMES_BASELINE_RETRY
+        );
+    }
+
+    /// Called from the loop's tick: a required baseline is retried on its
+    /// minute deadline until one fetch succeeds.
+    pub(crate) fn maybe_baseline_refresh(&mut self) {
+        if baseline_due(
+            self.baseline_at,
+            self.baseline_fetching,
+            self.connecting,
+            self.baseline_required,
+            Instant::now(),
+        ) {
+            self.start_baseline_refresh();
+        }
+    }
+
+    /// Applies a finished socket attempt. Channel details are owned by the
+    /// baseline job, so reconnecting never waits on a GQL round trip that may
+    /// be the very thing failing.
     pub(crate) async fn complete_connect(&mut self, outcome: ConnectOutcome) {
         self.connecting = false;
-        let ConnectOutcome {
-            channels,
-            missing,
-            socket,
-        } = outcome;
-        let wanted: HashSet<u64> = self
-            .config
-            .channels
-            .iter()
-            .map(|channel| channel.id)
-            .collect();
-        let fresh: Vec<ChannelDetail> = channels
-            .into_iter()
-            .filter(|channel| wanted.contains(&channel.id))
-            .collect();
-        for channel in &fresh {
-            let old = self.channels.get(&channel.id);
-            if should_log_stream(old, channel) {
-                tracing::info!(
-                    target: "hermes",
-                    "stream {}({}): stream_id={} started={}",
-                    channel.login,
-                    channel.id,
-                    stream_id_label(channel.stream_id),
-                    channel
-                        .stream_start
-                        .map_or_else(|| "unknown".to_owned(), crate::time::format_iso_ms),
-                );
-            }
-        }
-        for channel in fresh {
-            let id = channel.id;
-            self.track_channel(channel);
-            self.ensure_subs(id);
-        }
-        let missing: Vec<u64> = missing
-            .into_iter()
-            .filter(|id| wanted.contains(id))
-            .collect();
-        if !missing.is_empty() {
-            self.apply_prune_ids(&missing);
-        }
+        let ConnectOutcome { socket } = outcome;
         let mut socket = socket;
         if self.channels.is_empty() {
             if let Some(mut stray) = socket.take() {
@@ -215,11 +190,15 @@ impl App {
             }
             tracing::info!(
                 target: "hermes",
-                "no channels resolved, retrying (typo in a login?)"
+                "no channels resolved yet, waiting for the GQL baseline"
             );
             self.schedule_reconnect(None);
             self.publish_no_channels();
             return;
+        }
+        let ids: Vec<u64> = self.channels.keys().copied().collect();
+        for id in ids {
+            self.ensure_subs(id);
         }
         let Some(live) = socket else {
             self.schedule_reconnect(None);
@@ -232,8 +211,69 @@ impl App {
         self.connected_at = Instant::now();
         self.frames_received = 0;
         self.last_frame_kind = "none";
-        // A channel that is already live when the baseline lands starts its
-        // recording monitor now; Hermes will not replay a `stream-up` for it.
+        self.monitor_live_channels();
+    }
+
+    /// Applies a finished GQL baseline. This is the only path that replaces a
+    /// cached title/game/live wholesale, so a failed one is retried on its own
+    /// minute deadline rather than at the socket reconnect's backoff.
+    pub(crate) async fn complete_baseline(&mut self, outcome: BaselineOutcome) {
+        let BaselineOutcome { ids, result } = outcome;
+        self.baseline_fetching = false;
+        match result {
+            Ok(channels) => {
+                if channels.is_empty() {
+                    self.impossible("GQL returned no channels for the baseline", None, None);
+                    self.schedule_baseline_retry();
+                    return;
+                }
+                let wanted: HashSet<u64> = self
+                    .config
+                    .channels
+                    .iter()
+                    .map(|channel| channel.id)
+                    .collect();
+                let fresh: Vec<ChannelDetail> = channels
+                    .into_iter()
+                    .filter(|channel| wanted.contains(&channel.id))
+                    .collect();
+                let seen: HashSet<u64> = fresh.iter().map(|channel| channel.id).collect();
+                for channel in fresh {
+                    let id = channel.id;
+                    self.track_channel(channel);
+                    self.ensure_subs(id);
+                    // A baseline that lands after `welcome` must send its own
+                    // subscribes, or the topics would sit Pending forever.
+                    if self.welcomed && self.socket.is_some() {
+                        self.subscribe_channel(id).await;
+                    }
+                }
+                let missing: Vec<u64> = ids
+                    .into_iter()
+                    .filter(|id| wanted.contains(id) && !seen.contains(id))
+                    .collect();
+                if !missing.is_empty() {
+                    self.apply_prune_ids(&missing);
+                }
+                self.monitor_live_channels();
+                self.baseline_at = None;
+                self.baseline_required = false;
+            }
+            Err(error) => {
+                self.bus.log(
+                    LogLevel::Error,
+                    "hermes",
+                    format!("GQL baseline failed: {error}"),
+                );
+                tracing::error!(target: "hermes", "GQL baseline failed: {error}");
+                self.schedule_baseline_retry();
+            }
+        }
+    }
+
+    /// Hermes will not replay `stream-up` for a channel that was already live
+    /// when the baseline landed, so its recorder starts here. Idempotent.
+    fn monitor_live_channels(&self) {
         let live_logins: Vec<String> = self
             .config
             .channels
@@ -251,11 +291,21 @@ impl App {
         }
     }
 
+    /// Logs a state Twitch is not supposed to produce and that we cannot
+    /// assert on here: we have no access to its backend to verify the premise.
+    /// The log is the evidence when the row later looks impossible.
+    fn impossible(&self, what: &str, login: Option<String>, stream_id: Option<NonZeroU64>) {
+        let message = format!("impossible: {what}");
+        tracing::error!(target: "hermes", "{message}");
+        self.bus
+            .log_channel(LogLevel::Error, "hermes", message, login, stream_id);
+    }
+
     /// The persisted follow entry for one channel, if there is one.
     ///
     /// Cloned because callers hold a mutable borrow of `channels` when they
     /// build the view, and a view needs both sides.
-    fn channel_config(&self, id: u64) -> Option<siphon_shared::riffle::Channel> {
+    pub(crate) fn channel_config(&self, id: u64) -> Option<siphon_shared::riffle::Channel> {
         self.config
             .channels
             .iter()
@@ -278,12 +328,18 @@ impl App {
     /// Tracks a fresh resolve, logging stream identity when it moved.
     pub fn track_channel(&mut self, mut user: ChannelDetail) {
         let id = user.id;
+        let old = self.channels.get(&id);
+        let last_seen = old.and_then(|detail| detail.last_stream_id);
+        // A GQL fetch naming a broadcast we have not seen before is a live
+        // transition even when the row already reads live: Twitch need not send
+        // a fresh `stream-up` for a restream or one we missed while offline.
+        let announce = new_broadcast(last_seen, user.stream_id);
         // A refresh replaces the whole detail; the cached picture is still the
         // same person, so do not make the row fall back to initials for it.
         if user.avatar.is_none() {
-            user.avatar = self.channels.get(&id).and_then(|old| old.avatar.clone());
+            user.avatar = old.and_then(|old| old.avatar.clone());
         }
-        if should_log_stream(self.channels.get(&id), &user) {
+        if should_log_stream(old, &user) {
             let started = user
                 .stream_start
                 .map_or_else(|| "an unknown time".to_owned(), crate::time::format_iso_ms);
@@ -306,12 +362,19 @@ impl App {
                 user.stream_id,
             );
         }
+        // Keep the last id even when this fetch says offline: `stream-down`
+        // clears the current one, and that must not erase what we announced.
+        user.last_stream_id = user.stream_id.or(last_seen);
         let config = self.channel_config(id);
         let avatar_url = user.profile_image_url.clone();
         let needs_avatar = user.avatar.is_none();
+        let view = user.view(config.as_ref());
         self.bus
-            .publish(Update::ChannelUpsert(Box::new(user.view(config.as_ref()))));
+            .publish(Update::ChannelUpsert(Box::new(view.clone())));
         self.channels.insert(id, user);
+        if announce {
+            self.publish_event(StreamEventKind::Live, None, view);
+        }
         if needs_avatar {
             self.ensure_avatar(id, &avatar_url);
         }
@@ -417,6 +480,10 @@ impl App {
         // Once a second, and before the socket check: a UI watching recordings
         // must keep getting fresh counters even while Hermes is reconnecting.
         self.publish_telemetry();
+        // Retry the baseline while there is no good socket to carry changes.
+        // Once Hermes is welcomed the deadline stays parked, however long the
+        // socket lives.
+        self.maybe_baseline_refresh();
         if self.socket.is_none() {
             return;
         }
@@ -496,6 +563,13 @@ impl App {
                     self.channels.len()
                 );
                 self.resubscribe_all().await;
+                // Every welcome owes a successful GQL baseline: live events
+                // alone cannot refresh a title that went stale while we were
+                // away. The minute clock stays armed until one fetch succeeds,
+                // even though the socket is healthy in the meantime.
+                self.baseline_required = true;
+                self.baseline_at = Some(Instant::now());
+                self.maybe_baseline_refresh();
             }
             Some("keepalive") => {}
             Some("subscribeResponse") => {
@@ -511,6 +585,11 @@ impl App {
                     .iter()
                     .find_map(|(topic, entry)| (entry.sub_id == target).then_some(*topic))
                 else {
+                    self.impossible(
+                        "subscribeResponse named an unknown subscription id",
+                        None,
+                        None,
+                    );
                     return;
                 };
                 if let Some(entry) = self.sub_ids.get_mut(&topic) {
@@ -523,7 +602,7 @@ impl App {
                 if ok {
                     tracing::info!(target: "hermes", "subscription to {topic} accepted");
                 } else {
-                    tracing::info!(target: "hermes", "subscription to {topic} rejected");
+                    self.impossible(&format!("subscription to {topic} rejected"), None, None);
                     self.set_error(format!("subscription to {topic} rejected"));
                 }
                 self.publish_conn_health();
@@ -641,20 +720,32 @@ impl App {
             .iter()
             .find_map(|(topic, entry)| (entry.sub_id == target).then_some(*topic))
         else {
+            self.impossible("notification named an unknown subscription id", None, None);
             return;
         };
         // Only confirmed subscriptions notify: welcomes replay everything, and
-        // confirmations arrive after.
+        // confirmations arrive after. Dropping one is intentional, but silent
+        // loss is not: the log is how a missing title change is explained.
         let confirmed = matches!(
             self.sub_ids.get(&topic),
             Some(entry) if entry.state == SubState::Accepted
         );
         if !confirmed {
+            self.impossible(
+                &format!("notification on {topic} arrived before confirmation"),
+                None,
+                None,
+            );
             return;
         }
         let Ok(pubsub) =
             sonic_rs::from_str::<Value>(message["notification"]["pubsub"].as_str().unwrap_or(""))
         else {
+            self.impossible(
+                &format!("notification on {topic} carried no parseable payload"),
+                None,
+                None,
+            );
             return;
         };
         tracing::info!(
@@ -681,11 +772,34 @@ impl App {
             .map(str::to_owned);
         let old_game = pubsub["old_game"].as_str().unwrap_or_default().to_owned();
         let channel = self.channel_config(id);
-        let Some(user) = self.channels.get_mut(&id) else {
+        let Some(user) = self.channels.get(&id) else {
+            self.impossible(
+                "broadcast settings update for an untracked channel",
+                None,
+                None,
+            );
             return;
         };
         let title_changed = user.stream_title.as_deref() != Some(status.as_str());
         let game_changed = game.as_deref() != user.game.as_ref().map(|game| game.name.as_str());
+        let game_id = pubsub["game_id"].as_u64();
+        let login = user.login.clone();
+        let stream_id = user.stream_id;
+        if game_changed && game_id.is_none() {
+            self.impossible(
+                "game changed without a game_id",
+                Some(login.clone()),
+                stream_id,
+            );
+        }
+        // The notification names the new game but carries no display name.
+        // Taking the old one shows the old game under the new one's id.
+        let old_display_name = user
+            .game
+            .as_ref()
+            .map_or_else(String::new, |game| game.display_name.clone());
+        let game_display_name =
+            game_display_name(pubsub, game_changed, game.as_deref(), &old_display_name);
         let mut changes = Vec::new();
         if title_changed {
             changes.push(format!("title → {status}"));
@@ -693,17 +807,15 @@ impl App {
         if game_changed {
             changes.push(format!("game → {}", game.as_deref().unwrap_or("none")));
         }
-        let login = user.login.clone();
-        let stream_id = user.stream_id;
+        let Some(user) = self.channels.get_mut(&id) else {
+            return;
+        };
         user.stream_title = Some(status).filter(|title| !title.is_empty());
-        let game_display_name = user.game.as_ref().map(|game| game.display_name.clone());
-        user.game = game
-            .zip(pubsub["game_id"].as_u64())
-            .map(|(name, game_id)| StreamGame {
-                id: game_id,
-                name,
-                display_name: game_display_name.unwrap_or_default(),
-            });
+        user.game = game.zip(game_id).map(|(name, game_id)| StreamGame {
+            id: game_id,
+            name,
+            display_name: game_display_name,
+        });
         let view = user.view(channel.as_ref());
         self.bus
             .publish(Update::ChannelUpsert(Box::new(view.clone())));
@@ -740,6 +852,7 @@ impl App {
             Some("viewcount") => {
                 let channel = self.channel_config(id);
                 let Some(user) = self.channels.get_mut(&id) else {
+                    self.impossible("viewcount for an untracked channel", None, None);
                     return;
                 };
                 user.viewers = pubsub["viewers"]
@@ -757,14 +870,26 @@ impl App {
             Some("stream-up") => {
                 let channel = self.channel_config(id);
                 let Some(user) = self.channels.get(&id) else {
+                    self.impossible("stream-up for an untracked channel", None, None);
                     return;
                 };
                 let login = user.login.clone();
                 let stream_id = user.stream_id;
+                if user.live {
+                    self.impossible(
+                        "stream-up for a channel already marked live",
+                        Some(login.clone()),
+                        stream_id,
+                    );
+                }
                 let Some(user) = self.channels.get_mut(&id) else {
                     return;
                 };
                 user.live = true;
+                // Mark this broadcast as announced when we know its id. If a
+                // later GQL fetch names a different one, `track_channel` still
+                // publishes a Live event with the fresh title.
+                user.last_stream_id = user.stream_id.or(user.last_stream_id);
                 let view = user.view(channel.as_ref());
                 self.bus
                     .publish(Update::ChannelUpsert(Box::new(view.clone())));
@@ -790,14 +915,30 @@ impl App {
             Some("stream-down") => {
                 let channel = self.channel_config(id);
                 let Some(user) = self.channels.get(&id) else {
+                    self.impossible("stream-down for an untracked channel", None, None);
                     return;
                 };
                 let login = user.login.clone();
                 let stream_id = user.stream_id;
+                if !user.live {
+                    self.impossible(
+                        "stream-down for a channel already marked offline",
+                        Some(login.clone()),
+                        stream_id,
+                    );
+                }
                 if let Some(user) = self.channels.get_mut(&id) {
                     user.live = false;
                     user.collaboration_viewers = None;
                     user.viewers = None;
+                    // The contract says these belong to the active broadcast:
+                    // leaving the old ones behind makes an offline row claim a
+                    // stream id and an uptime for a broadcast that has ended.
+                    user.stream_id = None;
+                    user.stream_start = None;
+                    // `last_stream_id` stays: it is the last broadcast we
+                    // announced, not the active one, and is how the next GQL
+                    // fetch recognises a restream.
                     // Provisional, and within seconds of right: Twitch's
                     // `lastBroadcast.startedAt` for an offline channel is the
                     // end of the broadcast, but the detail still carries the
@@ -834,24 +975,25 @@ impl App {
         match result {
             Ok(users) => {
                 let Some(mut user) = users.into_iter().find(|user| user.id == id) else {
+                    self.impossible("stream-up refresh omitted the channel", None, None);
                     return;
                 };
+                if !user.live {
+                    self.impossible(
+                        "GQL reported a channel offline in a stream-up refresh",
+                        Some(user.login.clone()),
+                        user.stream_id,
+                    );
+                }
                 user.live = true;
-                let known = self.channels.contains_key(&id);
                 let record = self
                     .channel_config(id)
                     .is_some_and(|channel| channel.record);
                 let login = user.login.clone();
+                // `track_channel` publishes the Live event when this fetch
+                // carries a broadcast id we have not announced yet, including
+                // first sight of a channel that was already live at startup.
                 self.track_channel(user);
-                // First sight of the channel *is* the live transition when the
-                // stream was already running at startup.
-                if !known {
-                    let flags = self.channel_config(id);
-                    if let Some(detail) = self.channels.get(&id) {
-                        let view = detail.view(flags.as_ref());
-                        self.publish_event(StreamEventKind::Live, None, view);
-                    }
-                }
                 if record {
                     // StreamMetadata lags `stream-up` by seconds, so the monitor
                     // the notification started may have found the channel still
@@ -877,6 +1019,43 @@ impl App {
     }
 }
 
+/// Whether the minute clock is due. Kept pure so the decision can be tested
+/// without a reactor or a live GQL request.
+fn baseline_due(
+    baseline_at: Option<Instant>,
+    fetching: bool,
+    connecting: bool,
+    required: bool,
+    now: Instant,
+) -> bool {
+    !fetching && !connecting && required && baseline_at.is_some_and(|at| now >= at)
+}
+
+/// The display name for a game move. Twitch's notification carries the game's
+/// `name` but not its `displayName`; taking the cached one would label the new
+/// game with the old one's name. An explicit field wins, then the new name.
+/// An unchanged game keeps the localized name GQL gave us.
+fn game_display_name(
+    pubsub: &Value,
+    game_changed: bool,
+    new_game: Option<&str>,
+    old_display_name: &str,
+) -> String {
+    if !game_changed {
+        return old_display_name.to_owned();
+    }
+    pubsub["game_display_name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| new_game.unwrap_or_default().to_owned(), str::to_owned)
+}
+
+/// A GQL result carries a broadcast we have not announced before. Offline
+/// results (`None`) are never transitions; a repeated id is not either.
+fn new_broadcast(last_seen: Option<NonZeroU64>, current: Option<NonZeroU64>) -> bool {
+    current.is_some() && current != last_seen
+}
+
 /// Whether a fresh resolve deserves a stream log: first sight logs only when
 /// the request carried stream data, later resolves log only when the stream
 /// identity moved.
@@ -890,4 +1069,60 @@ fn should_log_stream(old: Option<&ChannelDetail>, new: &ChannelDetail) -> bool {
 /// Renders a broadcast id for a log line; an offline channel has none.
 fn stream_id_label(stream_id: Option<NonZeroU64>) -> String {
     stream_id.map_or_else(|| "none".to_owned(), |id| id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_baseline_clock_runs_only_for_a_required_fetch() {
+        let now = Instant::now();
+        assert!(baseline_due(Some(now), false, false, true, now));
+        assert!(!baseline_due(None, false, false, true, now));
+        assert!(!baseline_due(Some(now), true, false, true, now));
+        assert!(!baseline_due(Some(now), false, true, true, now));
+        assert!(!baseline_due(Some(now), false, false, false, now));
+        assert!(!baseline_due(
+            Some(now + Duration::from_secs(1)),
+            false,
+            false,
+            true,
+            now
+        ));
+    }
+
+    #[test]
+    fn a_gql_fetch_with_a_new_broadcast_id_announces_live_again() {
+        let first = NonZeroU64::new(11).expect("nonzero");
+        let second = NonZeroU64::new(12).expect("nonzero");
+        assert!(new_broadcast(None, Some(first)));
+        assert!(new_broadcast(Some(first), Some(second)));
+        assert!(!new_broadcast(Some(first), Some(first)));
+        // An offline fetch is not a transition, and it must not erase the id.
+        assert!(!new_broadcast(Some(first), None));
+    }
+
+    #[test]
+    fn a_game_change_does_not_inherit_the_old_display_name() {
+        let pubsub = json!({ "game": "New Game", "game_id": 42 });
+        assert_eq!(
+            game_display_name(&pubsub, true, Some("New Game"), "Old Game"),
+            "New Game"
+        );
+        let with_display = json!({ "game_display_name": "Localized Name" });
+        assert_eq!(
+            game_display_name(&with_display, true, Some("New Game"), "Old Game"),
+            "Localized Name"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_game_keeps_the_localized_display_name() {
+        let pubsub = json!({ "game_display_name": "Should Be Ignored" });
+        assert_eq!(
+            game_display_name(&pubsub, false, Some("Same Game"), "Localized Name"),
+            "Localized Name"
+        );
+    }
 }

@@ -52,6 +52,10 @@ pub struct ChannelDetail {
     pub avatar: Option<String>,
     /// Twitch's `BROADCAST-ID` from the active stream; `None` when offline.
     pub stream_id: Option<NonZeroU64>,
+    /// The broadcast id last seen on a successful GQL fetch. `stream-down`
+    /// clears `stream_id` but not this, so the next GQL fetch can still tell a
+    /// restream from the broadcast that just ended.
+    pub last_stream_id: Option<NonZeroU64>,
     pub stream_title: Option<String>,
     /// Milliseconds since the unix epoch; `None` when offline.
     pub stream_start: Option<i64>,
@@ -274,10 +278,25 @@ fn parse_twitch_color(raw: &str) -> Option<ChatColor> {
     u32::from_str_radix(hex, 16).ok().map(ChatColor::Twitch)
 }
 
+/// Twitch's GQL users are expected to carry these fields. They can be absent
+/// when an edge changes its response, and there is no backend here to assert
+/// that against: leave the evidence in the log rather than silently dropping
+/// the user.
+fn impossible_gql(field: &str, login: &str) {
+    tracing::error!(target: "gql", "impossible: GQL user without {field} ({login})");
+}
+
 impl GqlUser {
     fn into_channel(self) -> Option<ChannelDetail> {
-        let settings = self.broadcast_settings?;
-        let id = self.id?;
+        let login = self.login.clone().unwrap_or_default();
+        let Some(settings) = self.broadcast_settings else {
+            impossible_gql("broadcastSettings", &login);
+            return None;
+        };
+        let Some(id) = self.id else {
+            impossible_gql("id", &login);
+            return None;
+        };
         let chat_color = self
             .chat_color
             .as_deref()
@@ -327,14 +346,27 @@ impl GqlUser {
                 "could not parse Twitch lastBroadcast startedAt"
             );
         }
+        let Some(login) = self.login.filter(|login| !login.is_empty()) else {
+            impossible_gql("login", &login);
+            return None;
+        };
+        let Some(display_name) = self.display_name.filter(|name| !name.is_empty()) else {
+            impossible_gql("displayName", &login);
+            return None;
+        };
+        let Some(profile_image_url) = self.profile_image_url.filter(|url| !url.is_empty()) else {
+            impossible_gql("profileImageURL", &login);
+            return None;
+        };
         Some(ChannelDetail {
             id,
             chat_color,
-            login: self.login.filter(|login| !login.is_empty())?,
-            display_name: self.display_name.filter(|name| !name.is_empty())?,
-            profile_image_url: self.profile_image_url.filter(|url| !url.is_empty())?,
+            login,
+            display_name,
+            profile_image_url,
             avatar: None,
             stream_id,
+            last_stream_id: None,
             stream_title: settings.title.filter(|title| !title.is_empty()),
             stream_start,
             last_live,

@@ -293,7 +293,19 @@ pub async fn run(
         let failure = match connect(&target).await {
             Ok((client, snapshot)) => {
                 backoff = Duration::from_secs(1);
-                let _ = events.try_send(UiEvent::Snapshot(Box::new(snapshot)));
+                // This snapshot is the whole reconnect resync. A full queue
+                // (a window left in the tray draws no frames) must not silently
+                // drop it: old rows would keep rendering as if nothing happened.
+                // Waiting here is safe — only the worker parks, and the frame
+                // pump that drains the queue runs on the UI thread.
+                if events
+                    .as_async()
+                    .send(UiEvent::Snapshot(Box::new(snapshot)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 match serve_connection(client, &intents, &wake, &events).await {
                     End::UiGone => return,
                     // The window has already been told, and the file it writes
@@ -576,7 +588,35 @@ async fn serve_connection(
                 // Room again: replace whatever was dropped with one snapshot.
                 Ok(true) => {
                     if lost.replace(false) {
-                        let _ = client.send(Request::GetSnapshot);
+                        // `send` would leave no waiter, so the daemon's
+                        // `Response::Snapshot` would be discarded by the client.
+                        // A real request registers the waiter; its answer is a
+                        // snapshot event on its own task, like an avatar or a seek.
+                        let client = Rc::clone(&client);
+                        let events = events.clone();
+                        let wake = Arc::clone(wake);
+                        compio::runtime::spawn(async move {
+                            match client.request(Request::GetSnapshot).await {
+                                Ok(Response::Snapshot(snapshot)) => {
+                                    if events
+                                        .as_async()
+                                        .send(UiEvent::Snapshot(snapshot))
+                                        .await
+                                        .is_ok()
+                                    {
+                                        wake.wake();
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    let _ = events.try_send(UiEvent::Update(Box::new(
+                                        Update::Error(Some(error.to_string())),
+                                    )));
+                                    wake.wake();
+                                }
+                            }
+                        })
+                        .detach();
                     }
                 }
                 Ok(false) => lost.set(true),

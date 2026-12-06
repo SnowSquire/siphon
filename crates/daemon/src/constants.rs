@@ -212,6 +212,11 @@ pub const HERMES_MAX_RECONNECT_DELAY: Duration = Duration::from_secs(15);
 /// backoff. Shorter than this and it is treated as a flapping connection.
 pub const HERMES_STABLE_UP: Duration = Duration::from_secs(30);
 
+/// How often a failed GQL baseline is retried while Hermes is not healthy.
+pub const HERMES_BASELINE_RETRY: Duration = Duration::from_secs(60);
+/// Counter flush cadence while a UI is connected.
+pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Update check cadence, request timeout and the release feed.
 pub const UPDATE_CHECK_INTERVAL: Duration = Duration::from_hours(6);
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(15);

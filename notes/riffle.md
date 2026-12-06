@@ -562,17 +562,23 @@ ServerMessage::Update { revision, update }
 The UI is fine-grained reactive (ZGUI), so the steady state is **entity-level
 updates**, not whole snapshots and not per-field patches:
 
-- On connect: `Welcome`, then one full `Snapshot` with a monotonic `revision`.
+- On connect: `Welcome`, then one full `Snapshot`. The daemon's bus has an
+  internal revision for coalescing; it is **not** on the wire, so there is no
+  client-side gap detection.
 - Then `Update`s. Each update carries a complete entity value (a channel row, a
   pipeline row, the config, the arena summary), so it is idempotent and can be
   coalesced by entity without losing correctness.
-- On reconnect or a revision gap: `GetSnapshot` → `Snapshot` → updates. TCP is
-  ordered, so a gap only happens after the backend disconnected the UI.
-- The snapshot is the resync mechanism; it is not sent on every change.
+- On reconnect the Hello snapshot replaces every row. Mid-connection `GetSnapshot`
+  is a real request with a registered waiter: a fire-and-forget send would have
+  its `Response::Snapshot` discarded by the client's response demux. The UI uses
+  it to repair dropped events; without a wire revision the overflow is the only
+  signal that a resync is needed.
+- The snapshot is the resync mechanism; it is not sent on every change. A full
+  UI queue holds the worker's snapshot send rather than dropping it — a window
+  in the tray draws no frames, so the old rows must not survive the reconnect.
 
 ```rust
 struct Snapshot {
-    revision: u64,
     config: Config,
     conn: ConnHealth,
     channels: Vec<ChannelView>,
@@ -733,6 +739,22 @@ listeners are tasks around it.
 - Hermes `stream-up` activates the desired monitor; `stream-down` stops the
   pipeline but keeps the monitor; title/game/viewcount events update
   `ChannelView`s.
+- The GQL baseline is a **separate job from the socket connect**. A connect uses
+  the channels already cached, so a failing first HTTP request does not block
+  live notifications. A baseline is owed at startup and at every Hermes
+  `welcome`; a failed one retries every minute **until a fetch succeeds**, even
+  across a healthy socket. Success parks the clock, so a stable connection is
+  never polled — but a reconnect always owes a fresh successful baseline.
+- `ChannelDetail` carries the last broadcast id we announced, not just the
+  active one: `stream-down` clears `stream_id`, but the last-seen id survives
+  on the same detail (no side map). A GQL fetch that names a different id
+  publishes a `Live` event with the fresh title even if the row already read
+  live; repeating the same id does not.
+- States we cannot verify against Twitch's backend (a notification on an
+  unconfirmed or rejected topic, an event for an untracked channel, a malformed
+  GQL user, a `stream-up` refresh that reports the channel offline) are logged
+  as errors with an `impossible:` prefix. They are invariants, not assertions:
+  the log is the only evidence when a row looks wrong.
 - The daemon **publishes** transitions rather than deciding notifications:
   `stream-up`, `stream-down` and a title/game move each publish one
   `StreamEvent` (kind, `previous`, and the row as it stood), uncoalesced. The
