@@ -159,7 +159,7 @@ impl Client {
             return Ok(Response {
                 status: head.status,
                 headers: head.headers,
-                body: Body::new(conn, mode, head.leftover, Some(lease), reusable),
+                body: Body::new(conn, mode, head.leftover, lease, reusable),
             });
         }
 

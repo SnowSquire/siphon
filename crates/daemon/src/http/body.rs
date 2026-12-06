@@ -37,6 +37,12 @@ pub struct Lease {
     pub key: PoolKey,
 }
 
+/// An open connection and the lease that will return it to the pool.
+struct Open {
+    conn: Conn,
+    lease: Lease,
+}
+
 /// Streaming response body.
 ///
 /// Content-Length bodies read straight into the caller's destination;
@@ -44,22 +50,17 @@ pub struct Lease {
 /// payload straight into the destination, so payload bytes are copied at most once
 /// (only when a previous read over-delivered into the carry).
 pub struct Body {
-    conn: Option<Conn>,
+    /// The connection and its lease, taken together: a lease with no
+    /// connection could never be returned.
+    conn: Option<Open>,
     state: State,
     carry: Vec<u8>,
     off: usize,
-    lease: Option<Lease>,
     reusable: bool,
 }
 
 impl Body {
-    pub const fn new(
-        conn: Conn,
-        mode: Mode,
-        carry: Vec<u8>,
-        lease: Option<Lease>,
-        reusable: bool,
-    ) -> Self {
+    pub const fn new(conn: Conn, mode: Mode, carry: Vec<u8>, lease: Lease, reusable: bool) -> Self {
         let state = match mode {
             Mode::Length(0) => State::Done,
             Mode::Length(len) => State::Length(len),
@@ -67,11 +68,10 @@ impl Body {
             Mode::Eof => State::Eof,
         };
         Self {
-            conn: Some(conn),
+            conn: Some(Open { conn, lease }),
             state,
             carry,
             off: 0,
-            lease,
             reusable,
         }
     }
@@ -192,8 +192,8 @@ impl Body {
             return Ok(take);
         }
 
-        let conn = self.conn.as_mut().ok_or(Error::Closed)?;
-        conn.read_into(dst).await
+        let open = self.conn.as_mut().ok_or(Error::Closed)?;
+        open.conn.read_into(dst).await
     }
 
     async fn read_exact(&mut self, dst: &mut [u8]) -> Result<(), Error> {
@@ -240,8 +240,8 @@ impl Body {
             self.off = 0;
         }
         let mut scratch = [0u8; 4096];
-        let conn = self.conn.as_mut().ok_or(Error::Closed)?;
-        let read = conn.read_into(&mut scratch).await?;
+        let open = self.conn.as_mut().ok_or(Error::Closed)?;
+        let read = open.conn.read_into(&mut scratch).await?;
         if read == 0 {
             return Err(Error::Closed);
         }
@@ -255,10 +255,10 @@ impl Drop for Body {
         if !self.reusable || !self.is_done() {
             return;
         }
-        let (Some(conn), Some(lease)) = (self.conn.take(), self.lease.take()) else {
+        let Some(open) = self.conn.take() else {
             return;
         };
-        lease.pool.borrow_mut().put(lease.key, conn);
+        open.lease.pool.borrow_mut().put(open.lease.key, open.conn);
     }
 }
 
