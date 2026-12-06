@@ -29,8 +29,6 @@ through `recordDir`; nothing records until a directory is configured.
   and what the hardware on the dev box can and cannot do.
 - `windows-installer.md` — the per-user NSIS installer, the update hand-off and
   the FFmpeg/libplacebo payload the installer has to ship.
-- `dxgi-hell.md` — the Windows DXGI band that is still open: the share-vs-blit
-  seam, the measurements, the experiments already ruled out, and the rules.
 - `video-decode.md` — the planned UI video path: VA-API / D3D12 Video, libav.
 - `riffle.md` — the whole daemon↔UI protocol, in three parts: the media
   transport (lane, object framing and the datagram path built; the zero-copy

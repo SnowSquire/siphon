@@ -1,10 +1,10 @@
 # Linux port
 
 The port is done except video. Linux is where the UI is iterated on away from the
-Windows desktop: same ZGUI view, same daemon, same RPC. Nothing here changes what
-Windows does — the DXGI chain stays the reference implementation and every commit
-must leave it running identically. Only the tray, single-instance handover and the
-Win32 shell remain Windows-only.
+Windows desktop: same ZGUI view, same daemon, same RPC. Windows presentation is
+moving to Vulkan WSI; the DXGI chain is being removed and the Wayland chain is the
+template. Only the tray, single-instance handover and the Win32 shell remain
+Windows-only.
 
 ## Decisions
 

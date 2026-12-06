@@ -97,6 +97,10 @@ this layer.
 
 ## Open questions
 
-- Per-stream slot reservation.
 - Per-stream spans for tracing (the scheduler/media spans are currently
-  stream-agnostic).
+  stream-agnostic). Approved; the formatter must also print span context for
+  the fields to appear in `daemon.log`.
+
+Decided: no per-stream or global arena cap. Slots are bounded per spool
+(`SEGMENT_SLOTS_MAX`, `DVR_SLOTS_MAX`); adding a reservation would be accounting
+over that pool, not preallocation, and is not worth the plumbing.

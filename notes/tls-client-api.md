@@ -167,23 +167,26 @@ buffers, and none exposes `unbuffered`.
    no `futures_io`, no compat buffer, no `Rw`, no readiness polling.
 2. It drops `compio-tls`, `futures-rustls` and compio's `io-compat` feature from
    the graph; TLS becomes a transform on a byte stream we already own.
-3. The driver is the enabling investment for 0 copies: when upstream lands in-place
-   decryption, one call site changes and the arena is decrypted into directly.
+3. The cost is one copy out: rustls still owns plaintext in a `Vec`, and the
+   driver copies it (`http/tls.rs:175,277`). In-place decryption is an upstream
+   rustls TODO that has never landed; it is not a goal here.
 4. Read sizing is already solved: 64 KiB reads, same as `AsyncStream(64K)`.
 
-Testing (we must not debug handshakes against Twitch): a loopback harness running
-rustls's buffered `ServerConnection` against our client, covering handshake + ALPN,
-a small body, a body ≫ 16 KiB, a record split across socket writes, `close_notify`,
-abrupt EOF, a post-handshake ticket, and an `InsufficientSize` retry.
+Testing (we must not debug handshakes against Twitch): planned, not written —
+a loopback harness running rustls's buffered `ServerConnection` against our
+client, covering handshake + ALPN, a small body, a body ≫ 16 KiB, a record split
+across socket writes, `close_notify`, abrupt EOF, a post-handshake ticket, and an
+`InsufficientSize` retry. The existing HTTP tests are plain HTTP only.
 
 ## Triggers to reopen
 
 1. TLS record processing shows up in a `perf`/Tracy trace on the reactor.
-2. We go Windows-only and want arena-direct decryption (schannel).
-3. rustls lands in-place decryption — then we upgrade rather than strip.
-4. Payload integrity on the media path is judged not worth a third-party TLS stack
+2. Payload integrity on the media path is judged not worth a third-party TLS stack
    plus a copy (plaintext segments).
-5. `ring`/`aws-lc-rs` build friction becomes a problem.
+3. `aws-lc-rs` build friction becomes a problem in the Nix cross-build.
+
+In-place decryption (the old arena-direct items) is dropped: it never landed
+upstream and the one copy is not worth chasing.
 
 ## Receipts
 
@@ -193,13 +196,15 @@ abrupt EOF, a post-handshake ticket, and an `InsufficientSize` retry.
 - `msgs/message/mod.rs` — `MAX_PAYLOAD`, `MAX_WIRE_SIZE`.
 - `common_state.rs` — plaintext 16 KiB, outbound 64 KiB, `wants_read()`.
 - `conn.rs` — buffered API, `Reader::read` `WouldBlock`, `fill_buf`.
-- `conn/unbuffered.rs` — state machine, `discard`, plaintext still a `Vec`,
-  in-place TODO.
+- `conn/unbuffered.rs` — state machine, `discard`, plaintext still a `Vec`
+  (upstream in-place TODO, not a goal here).
 - `lib.rs` — `cfg(read_buf)` set by build.rs, nightly only; unbuffered module docs.
 
 ## Trust store: the eMudhra case (Oct 2026)
 
-Status: **open question, no decision.** We keep `webpki-roots` for now.
+Status: **decided — stop bundling roots.** The HTTP client is to use the OS
+trust store instead of `webpki-roots`; implementation pending. The daemon↔UI
+QUIC transport keeps its own SPKI pinning, which is a different trust domain.
 
 Eight eMudhra intermediates had ECDSA P-384 keys whose scalars were small integers
 (`4, 56, 66, …`), recoverable from the public certificates in under a second. Each
@@ -223,7 +228,9 @@ not touch the Sectigo cross-signs, because `AAA Certificate Services` stays
 trusted. rustls has no SPKI-distrust data channel, so the fix is code: a
 `ServerCertVerifier` wrapper that rejects the 16 presented intermediates by exact
 DER (they are public; no X.509 parsing needed), which still catches leaves minted
-under a compromised key because the intermediate appears in the chain.
+under a compromised key because the intermediate appears in the chain. The
+pattern already exists in-tree for QUIC (`shared/src/riffle/quic.rs`: custom
+verifiers + SHA-256 SPKI hashes); it has not been applied to web PKI.
 
 Options: `webpki-roots` + that DER blocklist (always a rebuild); the OS verifier
 (no rebuild, but trusts user-installed roots and drifts per platform); a narrowed
@@ -233,9 +240,30 @@ attacker-influenced); our own runtime blocklist (a security-critical distributio
 channel). SCT validation is not available in rustls.
 
 Concretely: with `--auth-token`, a forged chain over `id.twitch.tv` or
-`gql.twitch.tv` means token theft; without it, only content authenticity. The 30 s
-idle pool re-verifies on every new handshake, so a trust-store change takes effect
-on the next connection without a restart.
+`gql.twitch.tv` means token theft; without it, only content authenticity. The
+pool's idle timeout is 30 s, but default TLS 1.3 session resumption skips chain
+verification, so a trust-store change takes effect on the next *full* handshake,
+not literally every reconnection.
 
-Open: bundle vs platform verifier; whether to pin; pin CA intermediates or leaf
-SPKIs and how many backups; whether to run a runtime-updatable blocklist at all.
+Decided: no bundled roots; use the OS trust store. Twitch pinning is not planned.
+Open: `rustls-native-certs` vs `rustls-platform-verifier` (the latter runs its
+verifier synchronously on the reactor thread), and whether any runtime blocklist
+is worth owning at all.
+
+## Post-quantum
+
+Decision: move to the `aws-lc-rs` provider and the `X25519MLKEM768` hybrid key
+share for both the HTTP client and the QUIC transport; keep dependencies in
+`[workspace.dependencies]` where more than one crate uses them.
+
+Current state is ring-only (`rustls 0.23.43`, no `aws-lc-rs` in the lock), so
+there is no PQ key exchange today. The Dec 2026 CISA/NSA/CIRG assessments say the
+Anthropic result weakens *structured lattices* only asymptotically and does not
+compromise ML-KEM/ML-DSA at current parameters, while advances against P-256 and
+neutral-atom resource estimates have pulled Q-Day closer. That is the argument for
+a hybrid: X25519 hedges a lattice break, ML-KEM hedges a quantum-ECC break.
+
+PQ authentication is out of scope — the web PKI still signs with classical keys,
+and there is nothing for a client to enforce here. Main build risk is
+`aws-lc-sys` (CMake/C) in the hermetic Nix Windows cross-build; ring stays in the
+graph through `rcgen` regardless.

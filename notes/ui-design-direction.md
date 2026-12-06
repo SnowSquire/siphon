@@ -1,7 +1,8 @@
 # UI design direction
 
-Status: first pass, design only. No implementation yet. HDR is deliberately
-excluded from this pass.
+Status: implemented for the surface described here (palette and both fonts are
+in code; see `crates/ui/src/css.rs` and `app.rs`). Only the texture/pattern
+question below is still open. HDR is deliberately excluded from this pass.
 
 The current layout is broadly right; the problem is the *surface*: it reads as
 a generic dark SaaS template. The target is a dense desktop tool with 90s DNA:
@@ -284,7 +285,5 @@ a compile.
 
 ## Open
 
-- Exact palette values (semantic colors and the neutral ramp).
-- Which texture/pattern, if any, and where.
-- Whether `Chillax` needs a local asset path or Fontshare API resolution at
-  build time, given the license's redistribution terms.
+- Which texture/pattern, if any, and where. `.channels` is still a solid fill;
+  the first scanline pass was rejected.

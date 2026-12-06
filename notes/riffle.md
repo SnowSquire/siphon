@@ -992,7 +992,6 @@ renderers genuinely differ.
 - Multiple UI clients: the protocol supports it, but only one tray/window is
   expected; decide whether to enforce single-instance at the RPC layer.
 - Disk API shape: run listing, release semantics and canonical progress.
-- Per-stream slot reservation (already open in `daemon-mode.md`).
 - Video/HDR: separate note; see below.
 
 ## Gotchas
@@ -1035,7 +1034,9 @@ Hovering a row's name, title or game shows its channel id, broadcast id and
 game id; the expanded panel shows those and the stream's start time as fields.
 
 The UI is ZGUI (fine-grained `reactive_graph` signals); `Snapshot`/`Update` map
-onto the reactive state, and the protocol stays free of ZGUI types. The renderer
+onto the reactive state, and the protocol stays free of ZGUI types.
+**Decision (supersedes the DXGI description below): Windows moves to Vulkan WSI;
+the DXGI chain is removed and the Wayland chain is the template.** The renderer
 is the video spike's path without the video: ZGUI renders into a `Bgra8Unorm`
 texture, libplacebo composites it into a DXGI `FLIP_DISCARD` backbuffer
 (three buffers, frame-latency waitable object, interval 1), and DXGI presents.

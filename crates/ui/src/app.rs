@@ -111,9 +111,9 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     let theme_css = dev_text("SIPHON_THEME_CSS", THEME_CSS);
     let dark = Signal::stored_local(Theme::dark().with_css(&theme_css));
     let sheet = dev_text("SIPHON_SHEET", SHEET);
-    // Shipped fonts are registered by path in dev so typography can be tried
-    // without a rebuild: SIPHON_FONT_UI, SIPHON_FONT_BRAND. Release builds
-    // keep ZGUI's system fonts until the licensing/asset path is settled.
+    // Both shipped fonts are registered in every build. Archivo comes from a
+    // local TTF, Chillax is embedded at build time (with a local override);
+    // SIPHON_FONT_UI and SIPHON_FONT_BRAND swap in dev files at startup.
     let fonts = fonts()?;
     // The platform's emoji family, named ahead of `sans-serif` in the sheet.
     // A `sans-serif` fallback reaches the system's emoji list after several
@@ -2096,8 +2096,8 @@ fn ticker_duration(text: &str) -> String {
     format!("{seconds:.0}s")
 }
 
-/// The weight axis for one tab during a switch: the incoming tab goes 600→800
-/// while the outgoing one goes 800→600.
+/// The weight axis for one tab during a switch: the incoming tab goes 200→600
+/// while the outgoing one goes 600→200.
 fn tab_weight_value(
     tab: RwSignal<Tab, LocalStorage>,
     previous: RwSignal<Option<Tab>, LocalStorage>,

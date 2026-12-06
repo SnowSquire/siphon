@@ -6,7 +6,9 @@ per video frame into the swapchain (`notes/linux-port.md` for the Windows and
 Wayland chains).
 
 **Decision: VA-API on Linux, D3D12 Video on Windows. Vulkan Video and D3D11VA
-are not used.**
+are not used.** The Windows half needs revisiting now that the DXGI chain (and
+the D3D12 device/queue it owned) is going away; the measurements and the Linux
+path below still stand.
 
 ## Vulkan Video is out
 
