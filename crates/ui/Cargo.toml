@@ -40,7 +40,7 @@ app-single-instance = "0.1"
 # transition. `winreg` writes the per-user AUMID.
 tauri-winrt-notification = "0.8"
 winreg = { workspace = true }
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Threading",
@@ -52,6 +52,7 @@ windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }

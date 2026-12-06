@@ -34,7 +34,7 @@ cc = "1.11.1"
 # override for the Windows prefix, and the build-internal hook that runs the
 # meson build below when the caller asks for it. Keep the `build.rs` header in
 # sync with `LIBPLACEBO_SOURCE` and friends.
-system-deps = "9"
+system-deps = "10"
 
 # libplacebo is a system dependency found through pkg-config on both platforms.
 # `LIBPLACEBO_PREFIX` names a prefix explicitly, and `LIBPLACEBO_SOURCE=build`

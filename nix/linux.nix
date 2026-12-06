@@ -68,6 +68,23 @@ let
   };
 
   deps = cargoLib.mkDeps commonArgs;
+
+  # Select the same package set the dependency layer was built from. Cargo
+  # unifies features per invocation, so `-p siphon-ui` alone would resolve a
+  # smaller feature set than the workspace build did (compio's `macros` and
+  # `signal`, for instance), give those crates a new metadata hash and rebuild
+  # them instead of reusing the layer. `--bin` keeps the target filter, though:
+  # only the executable this derivation ships is compiled and linked, and crane
+  # installs just that from the build log.
+  mkBin =
+    {
+      pname,
+      exe,
+    }:
+    cargoLib.mkBin {
+      inherit commonArgs deps pname;
+      cargoExtraArgs = "--workspace --bin ${exe}";
+    };
 in
 {
   # The dependency layer on its own, so CI can cache exactly it.
@@ -80,15 +97,13 @@ in
   package = symlinkJoin {
     name = "siphon-${version}";
     paths = [
-      (cargoLib.mkBin {
-        inherit commonArgs deps;
+      (mkBin {
         pname = "siphon";
-        cargoExtraArgs = "-p siphon-ui";
+        exe = "siphon";
       })
-      (cargoLib.mkBin {
-        inherit commonArgs deps;
+      (mkBin {
         pname = "siphon-daemon";
-        cargoExtraArgs = "-p daemon";
+        exe = "siphon-daemon";
       })
     ];
     meta = {

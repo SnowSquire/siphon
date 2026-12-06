@@ -106,16 +106,23 @@ let
     cp "$pdb" $out/symbols/
   '';
 
+  # The binary derivations select the whole workspace, not one package: the
+  # dependency layer was built that way, and Cargo unifies features across the
+  # selected packages. Building `-p siphon-ui` alone would drop features the
+  # daemon asks for (on Windows, `windows-sys`' `Win32_Security_Cryptography`),
+  # change the metadata hash of every crate above them and throw away exactly
+  # the artifacts the layer was supposed to provide. `--bin` keeps the target
+  # filter, so only this derivation's executable is compiled and linked; the
+  # install hook below copies it out.
   mkBin =
     {
       name,
-      package,
       exe,
     }:
     cargoLib.mkBin {
       inherit commonArgs deps;
       pname = "${pname}-${name}";
-      cargoExtraArgs = "-p ${package}";
+      cargoExtraArgs = "--workspace --bin ${lib.removeSuffix ".exe" exe}";
       env = {
         SIPHON_COMMIT = commit;
       };
@@ -124,13 +131,11 @@ let
 
   ui = mkBin {
     name = "ui";
-    package = "siphon-ui";
     exe = "siphon.exe";
   };
 
   daemon = mkBin {
     name = "daemon";
-    package = "daemon";
     exe = "siphon-daemon.exe";
   };
 in
