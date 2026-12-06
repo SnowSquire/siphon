@@ -146,6 +146,11 @@ const DISCOVERY_WAIT: Duration = Duration::from_secs(50);
 const DVR_STALL: Duration = Duration::from_secs(60);
 /// Bytes read/written per copy block.
 const COPY_BLOCK: usize = 256 * 1024;
+
+/// Events the disk loop may have queued. Bounded so a slow index write stops
+/// the fetch tasks instead of growing the queue: the views they hold pin arena
+/// slots, and the spool's fixed slot count is the real backpressure.
+const EVENT_QUEUE: usize = 64;
 /// Cap on an `EXT-X-MAP` / live init segment. Real inits are a few KiB; this is
 /// only a guard against a wrong URL returning a whole segment or a playlist.
 const MAX_INIT_BYTES: usize = 8 * 1024 * 1024;
@@ -515,7 +520,7 @@ struct Disk {
     pub(super) client: Rc<Client>,
     pub(super) live_rx: Option<AsyncReceiver<SegmentMessage>>,
     pub(super) events_rx: AsyncReceiver<Event>,
-    pub(super) events_tx: Sender<Event>,
+    pub(super) events_tx: AsyncSender<Event>,
     pub(super) downloaders: AsyncSender<ToDownloader>,
     pub(super) live_wake: Rc<ConsumerWake>,
     pub(super) dvr: Rc<Dvr>,
@@ -576,7 +581,8 @@ async fn run_disk(
         .join(&*options.variant);
     compio::fs::create_dir_all(&dir).await?;
 
-    let (events_tx, events_rx) = kanal::unbounded();
+    let (events_tx, events_rx) = kanal::bounded(EVENT_QUEUE);
+    let events_tx = events_tx.to_async();
     let dvr = Rc::clone(&options.dvr);
     let client = Rc::clone(&options.client);
     let disk = Disk {
@@ -622,16 +628,16 @@ async fn run_disk(
     disk.run().await
 }
 
-fn spawn_stop_proxy(stop_rx: Receiver<()>, events: Sender<Event>) {
+fn spawn_stop_proxy(stop_rx: Receiver<()>, events: AsyncSender<Event>) {
     compio::runtime::spawn(async move {
         let stop_rx = stop_rx.to_async();
         let _ = stop_rx.recv().await;
-        let _ = events.send(Event::Stop);
+        let _ = events.send(Event::Stop).await;
     })
     .detach();
 }
 
-fn spawn_dvr_watcher(dvr: Rc<Dvr>, events: Sender<Event>) {
+fn spawn_dvr_watcher(dvr: Rc<Dvr>, events: AsyncSender<Event>) {
     compio::runtime::spawn(async move {
         let wake = ConsumerWake::new();
         dvr.subscribe(&wake);
@@ -644,7 +650,7 @@ fn spawn_dvr_watcher(dvr: Rc<Dvr>, events: Sender<Event>) {
             }
             .await;
             seen = dvr.generation();
-            if events.send(Event::DvrUpdate).is_err() {
+            if events.send(Event::DvrUpdate).await.is_err() {
                 return;
             }
         }
@@ -676,14 +682,14 @@ impl Future for WaitGeneration<'_> {
     }
 }
 
-fn spawn_discovery_timer(dvr: &Rc<Dvr>, events: Sender<Event>) {
+fn spawn_discovery_timer(dvr: &Rc<Dvr>, events: AsyncSender<Event>) {
     if dvr.url().is_some() {
         return;
     }
     let wait = DISCOVERY_WAIT;
     compio::runtime::spawn(async move {
         compio::time::sleep(wait).await;
-        let _ = events.send(Event::DiscoveryDeadline);
+        let _ = events.send(Event::DiscoveryDeadline).await;
     })
     .detach();
 }
@@ -694,10 +700,10 @@ fn block_take(remaining: u64) -> usize {
 
 /// Spawn a one-shot stall watchdog. The generation makes a later progress
 /// invalidate it without keeping a timer handle around.
-fn spawn_stall_timer(generation: Generation, events: Sender<Event>) {
+fn spawn_stall_timer(generation: Generation, events: AsyncSender<Event>) {
     compio::runtime::spawn(async move {
         compio::time::sleep(DVR_STALL).await;
-        let _ = events.send(Event::DvrStall(generation));
+        let _ = events.send(Event::DvrStall(generation)).await;
     })
     .detach();
 }

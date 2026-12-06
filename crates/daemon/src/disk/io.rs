@@ -11,7 +11,6 @@ use compio::fs::OpenOptions;
 use compio::io::AsyncReadAtExt;
 use compio::io::AsyncWriteAtExt;
 use kanal::AsyncSender;
-use kanal::Sender;
 use siphon_shared::riffle::FetchOutcome;
 use tracing::debug;
 use tracing::debug_span;
@@ -493,15 +492,17 @@ pub(super) fn spawn_copy(
     mut destination: File,
     destination_offset: u64,
     len: u64,
-    events: Sender<Event>,
+    events: AsyncSender<Event>,
 ) {
     compio::runtime::spawn(async move {
         let file = OpenOptions::new().read(true).open(&segs_path).await;
         let Ok(file) = file else {
-            let _ = events.send(Event::CopyFailed {
-                run,
-                error: "cannot open run segs".to_owned(),
-            });
+            let _ = events
+                .send(Event::CopyFailed {
+                    run,
+                    error: "cannot open run segs".to_owned(),
+                })
+                .await;
             return;
         };
         match copy_between(
@@ -514,13 +515,15 @@ pub(super) fn spawn_copy(
         .await
         {
             Ok(()) => {
-                let _ = events.send(Event::CopyDone { run });
+                let _ = events.send(Event::CopyDone { run }).await;
             }
             Err(error) => {
-                let _ = events.send(Event::CopyFailed {
-                    run,
-                    error: error.to_string(),
-                });
+                let _ = events
+                    .send(Event::CopyFailed {
+                        run,
+                        error: error.to_string(),
+                    })
+                    .await;
             }
         }
     })
@@ -532,14 +535,14 @@ pub(super) fn spawn_fetch(
     arena: Rc<ArenaSet>,
     wakes: Rc<WakeSet>,
     downloaders: AsyncSender<ToDownloader>,
-    events: Sender<Event>,
+    events: AsyncSender<Event>,
 ) {
     compio::runtime::spawn(async move {
         let (writer, mut reader) = match Spool::open_with_cap(&arena, &wakes, DVR_SLOTS_MAX) {
             Ok(pair) => pair,
             Err(error) => {
                 warn!(%error, "disk: DVR spool allocation failed");
-                let _ = events.send(Event::ChunkDone(FetchOutcome::Failed));
+                let _ = events.send(Event::ChunkDone(FetchOutcome::Failed)).await;
                 return;
             }
         };
@@ -555,14 +558,14 @@ pub(super) fn spawn_fetch(
             })
             .await;
         if send.is_err() {
-            let _ = events.send(Event::ChunkDone(FetchOutcome::Failed));
+            let _ = events.send(Event::ChunkDone(FetchOutcome::Failed)).await;
             return;
         }
 
         let wake = ConsumerWake::new();
         wakes.register(&wake);
         while let Some(view) = reader.next_view(&wake).await {
-            if events.send(Event::ChunkPart(view)).is_err() {
+            if events.send(Event::ChunkPart(view)).await.is_err() {
                 return;
             }
         }
@@ -574,7 +577,7 @@ pub(super) fn spawn_fetch(
             .recv()
             .await
             .unwrap_or(FetchOutcome::Failed);
-        let _ = events.send(Event::ChunkDone(outcome));
+        let _ = events.send(Event::ChunkDone(outcome)).await;
     })
     .detach();
 }
