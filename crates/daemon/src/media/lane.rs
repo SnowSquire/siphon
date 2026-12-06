@@ -749,7 +749,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 }
                 // A prefetch pointer, an ad marker and a control-plane seek
                 // carry no media this producer owns.
-                SegmentMessage::Prefetch { .. }
+                SegmentMessage::Prefetch(..)
                 | SegmentMessage::Seek(_)
                 | SegmentMessage::Ad { .. } => {}
             }

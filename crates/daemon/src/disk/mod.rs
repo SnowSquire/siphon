@@ -963,7 +963,7 @@ impl Disk {
                 }
                 Ok(())
             }
-            SegmentMessage::Prefetch { .. } | SegmentMessage::Seek(_) => Ok(()),
+            SegmentMessage::Prefetch(..) | SegmentMessage::Seek(_) => Ok(()),
         }
     }
 

@@ -98,10 +98,7 @@ pub struct Segment {
 #[allow(dead_code)] // consumed by the Riffle media lane
 pub enum SegmentMessage {
     Segment(Segment),
-    Prefetch {
-        meta: SegmentMeta,
-        reader: Reader,
-    },
+    Prefetch(Segment),
     Discontinuity(),
     /// An ad filler the live playlist never downloads. It consumes sequence
     /// numbers and time; the recorder splits its run here so the DVR can fill
@@ -187,6 +184,73 @@ async fn next_reader(
     .await
 }
 
+/// The live playlist window and its cursor.
+///
+/// `segment_tail` is the sequence after the newest live item and
+/// `prefetch_tail` after the newest prefetch. Every method that moves one keeps
+/// `prefetch_tail >= segment_tail`; nothing outside this type writes them.
+#[derive(Default)]
+struct PlaylistWindow {
+    segments: Vec<Segment>,
+    init: Option<(String, Reader)>,
+    segment_tail: u64,
+    prefetch_tail: u64,
+}
+
+impl PlaylistWindow {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Nobody is reading: drop the spools (they pin arena slots). The cursor is
+    /// kept, and the caller makes the next window start at the edge.
+    fn park(&mut self) {
+        self.segments.clear();
+        self.init = None;
+    }
+
+    /// After a park, the window before the live edge is older than any consumer
+    /// that just arrived can use.
+    fn resume_at_edge(&mut self, front: u64) {
+        self.segment_tail = self.segment_tail.max(front);
+        self.prefetch_tail = self.prefetch_tail.max(front);
+    }
+
+    fn retain_from(&mut self, front: u64) {
+        self.segments
+            .retain(|segment| segment.meta.sequence >= front);
+    }
+
+    /// Record a dispatched live segment, moving the cursor past it.
+    fn live(&mut self, segment: Segment) {
+        self.segment_tail = segment.meta.sequence + 1;
+        self.prefetch_tail = self.prefetch_tail.max(self.segment_tail);
+        self.segments.push(segment);
+    }
+
+    const fn prefetched(&mut self, sequence: u64) {
+        self.prefetch_tail = sequence + 1;
+    }
+
+    const fn wants_live(&self, sequence: u64) -> bool {
+        sequence >= self.segment_tail
+    }
+
+    const fn wants_prefetch(&self, sequence: u64) -> bool {
+        sequence >= self.prefetch_tail
+    }
+
+    fn apply_init(&mut self, uri: String, reader: Reader) {
+        self.init = Some((uri, reader));
+    }
+
+    /// Copy the window into the mirrors other tasks read.
+    fn publish(&self, live: &RefCell<Vec<Segment>>, init: &RefCell<Option<Reader>>) {
+        (*live.borrow_mut()).clone_from(&self.segments);
+        *init.borrow_mut() = self.init.as_ref().map(|(_, reader)| reader.clone());
+    }
+}
+
 pub struct StreamScheduler {
     client: Rc<Client>,
     arena: Rc<ArenaSet>,
@@ -196,9 +260,8 @@ pub struct StreamScheduler {
     receive: Receiver<ConsumerRegistration>,
     reader_wake: Rc<ConsumerWake>,
 
-    init: Option<(String, Reader)>,
-
-    segments: Vec<Segment>,
+    /// The live playlist window and its cursor.
+    window: PlaylistWindow,
     prefetches: Vec<PrefetchSegment>,
 
     /// The current `EXT-X-MAP` reader, shared with the runtime so a seek can
@@ -213,8 +276,6 @@ pub struct StreamScheduler {
 
     readers: Vec<Consumer>,
 
-    segment_tail: u64,
-    prefetch_tail: u64,
     /// The stream was parked with nobody reading, so the next reload starts at
     /// the live edge instead of replaying the playlist's window.
     resume_at_edge: bool,
@@ -241,9 +302,7 @@ impl StreamScheduler {
             receive,
             reader_wake,
 
-            init: None,
-
-            segments: Vec::new(),
+            window: PlaylistWindow::default(),
             prefetches: Vec::new(),
 
             init_window: Rc::new(RefCell::new(None)),
@@ -252,8 +311,6 @@ impl StreamScheduler {
 
             readers: Vec::new(),
 
-            segment_tail: 0,
-            prefetch_tail: 0,
             resume_at_edge: false,
             last_segment_dur: Duration::from_secs(5),
             metrics: None,
@@ -333,12 +390,9 @@ impl StreamScheduler {
         // sequence, so they have to drop that filter first. Without this a
         // connected client silently drops every segment emitted after a reset.
         self.broadcast_discontinuity();
-        self.segment_tail = 0;
-        self.prefetch_tail = 0;
+        self.window.reset();
         self.last_segment_dur = Duration::from_secs(5);
-        self.init = None;
         self.init_window.borrow_mut().take();
-        self.segments.clear();
         self.prefetches.clear();
         self.live_window.borrow_mut().clear();
     }
@@ -363,7 +417,7 @@ impl StreamScheduler {
         let ConsumerRegistration { tx, backlog, lossy } = registration;
         debug!(backlog, lossy, "new sender");
         let consumer = Consumer { tx, lossy };
-        if let Some(init) = &self.init
+        if let Some(init) = &self.window.init
             && !consumer.send(
                 SegmentMessage::Init {
                     reader: init.1.clone(),
@@ -378,8 +432,8 @@ impl StreamScheduler {
             // A late joiner gets the newest part of the window, not all of it:
             // the whole backlog has to fit in the bounded queue alongside live
             // segments, or every new client would be dropped immediately.
-            let skip = self.segments.len().saturating_sub(BACKLOG);
-            for segment in self.segments.iter().skip(skip) {
+            let skip = self.window.segments.len().saturating_sub(BACKLOG);
+            for segment in self.window.segments.iter().skip(skip) {
                 if !consumer.send(segment.clone().into(), "new reader backlog") {
                     return;
                 }
@@ -399,9 +453,8 @@ impl StreamScheduler {
             return true;
         }
         debug!("no consumers, parking");
-        self.segments.clear();
+        self.window.park();
         self.prefetches.clear();
-        self.init = None;
         self.init_window.borrow_mut().take();
         self.live_window.borrow_mut().clear();
         self.resume_at_edge = true;
@@ -442,7 +495,7 @@ impl StreamScheduler {
         let new_segments = self.reload().await?;
 
         self.prefetches
-            .retain_unordered(|p| p.expected_id >= self.segment_tail);
+            .retain_unordered(|p| p.expected_id >= self.window.segment_tail);
 
         let sleep_dur = if new_segments == 0 {
             (self.last_segment_dur / 4).clamp(MIN_EDGE_POLL, MAX_EDGE_POLL)
@@ -524,7 +577,7 @@ impl StreamScheduler {
             let (writer, reader) = Spool::open(&self.arena, &self.wakes).union()?;
             (Segment { meta, reader }, Some(writer))
         };
-        self.segments.push(segment.clone());
+        self.window.live(segment.clone());
 
         if let Some(writer) = writer {
             self.downloaders
@@ -569,7 +622,7 @@ impl StreamScheduler {
         let span = debug_span!("prefetch segment", sequence_id = expected_sequence);
         let url = Rc::<str>::from(url);
         let duration_ms = u64::try_from(self.last_segment_dur.as_millis()).unwrap_or(0);
-        let timestamp_ms = self.segments.last().map_or(0, |segment| {
+        let timestamp_ms = self.window.segments.last().map_or(0, |segment| {
             let offset = expected_sequence.saturating_sub(segment.meta.sequence + 1);
             segment
                 .meta
@@ -601,10 +654,10 @@ impl StreamScheduler {
 
         self.readers.retain_unordered(|consumer| {
             consumer.send(
-                SegmentMessage::Prefetch {
+                SegmentMessage::Prefetch(Segment {
                     meta,
                     reader: reader.clone(),
-                },
+                }),
                 "prefetch",
             )
         });
@@ -629,7 +682,7 @@ impl StreamScheduler {
     }
 
     async fn apply_init(&mut self, uri: &str) -> eros::Result<(), (ArenaFull, kanal::SendError)> {
-        if let Some((old, _)) = &self.init {
+        if let Some((old, _)) = &self.window.init {
             if old.as_str() == uri {
                 return Ok(());
             }
@@ -648,7 +701,7 @@ impl StreamScheduler {
             })
             .await
             .union()?;
-        self.init = Some((uri.into(), reader.clone()));
+        self.window.apply_init(uri.into(), reader.clone());
         *self.init_window.borrow_mut() = Some(reader.clone());
         // Media must not overtake the new map: existing consumers get it now,
         // while a consumer adopted later gets it from `adopt`.
@@ -669,7 +722,7 @@ impl StreamScheduler {
         let body = response.body.read_to_end(MAX_MANIFEST).await.union()?;
         let manifest = std::str::from_utf8(&body).map_err(|_| Utf8).union()?;
 
-        let original_prefetch_tail = self.prefetch_tail;
+        let original_prefetch_tail = self.window.prefetch_tail;
         // Dropout protection repeats the final sequence at every checkpoint, so
         // only the last annotation is a meaningful canary.
         let mut last_checkpoint = None;
@@ -684,13 +737,10 @@ impl StreamScheduler {
                 Event::MediaSequence(front) => {
                     debug!("new front {front}");
                     if self.resume_at_edge {
-                        // Resume at the live edge: the window before the park is
-                        // older than any consumer that just arrived can use.
                         self.resume_at_edge = false;
-                        self.segment_tail = self.segment_tail.max(front);
-                        self.prefetch_tail = self.prefetch_tail.max(front);
+                        self.window.resume_at_edge(front);
                     }
-                    self.segments.retain(|s| s.meta.sequence >= front);
+                    self.window.retain_from(front);
                 }
                 Event::ProgramDateTime(pdt_ms) => {
                     debug!(pdt_ms, "new program date time");
@@ -703,7 +753,7 @@ impl StreamScheduler {
                     return Err(Offline).union();
                 }
                 Event::Media(media) => {
-                    if media.meta.sequence < self.segment_tail {
+                    if !self.window.wants_live(media.meta.sequence) {
                         continue;
                     }
                     // Ads consume sequence numbers and time but are never
@@ -718,16 +768,14 @@ impl StreamScheduler {
                         debug!(sequence = media.meta.sequence, uri, "applying playlist map");
                         self.apply_init(&uri).await.widen()?;
                     }
-                    self.segment_tail = media.meta.sequence + 1;
-                    self.prefetch_tail = self.prefetch_tail.max(self.segment_tail);
                     self.dispatch_main(media.uri, media.meta).await.widen()?;
                 }
                 Event::Prefetch { uri, sequence } => {
-                    if sequence < self.prefetch_tail {
+                    if !self.window.wants_prefetch(sequence) {
                         continue;
                     }
 
-                    self.prefetch_tail = sequence + 1;
+                    self.window.prefetched(sequence);
                     self.dispatch_prefetch(uri, sequence).await.widen()?;
                 }
             }
@@ -743,22 +791,41 @@ impl StreamScheduler {
             );
         }
 
-        (*self.live_window.borrow_mut()).clone_from(&self.segments);
+        self.window.publish(&self.live_window, &self.init_window);
         if let Some(metrics) = &self.metrics {
-            metrics.segment_tail.set(self.segment_tail);
-            metrics.prefetch_tail.set(self.prefetch_tail);
+            metrics.segment_tail.set(self.window.segment_tail);
+            metrics.prefetch_tail.set(self.window.prefetch_tail);
             metrics
                 .window
-                .set(u32::try_from(self.segments.len()).unwrap_or(u32::MAX));
+                .set(u32::try_from(self.window.segments.len()).unwrap_or(u32::MAX));
             metrics.set_error(None);
         }
-        Ok(self.prefetch_tail - original_prefetch_tail)
+        Ok(self.window.prefetch_tail - original_prefetch_tail)
     }
 }
 
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_cursors_only_move_forward() {
+        let mut window = PlaylistWindow::default();
+        assert!(window.wants_live(0));
+        assert!(window.wants_prefetch(0));
+
+        window.prefetched(5);
+        assert!(!window.wants_prefetch(5));
+        assert!(window.wants_prefetch(6));
+
+        // A resume at the edge takes the front, never a value behind it.
+        window.resume_at_edge(9);
+        assert_eq!(window.segment_tail, 9);
+        assert_eq!(window.prefetch_tail, 9);
+        window.resume_at_edge(3);
+        assert_eq!(window.segment_tail, 9);
+        assert_eq!(window.prefetch_tail, 9);
+    }
 
     #[test]
     fn a_full_consumer_queue_is_dropped() {
