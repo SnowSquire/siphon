@@ -289,11 +289,19 @@ pub(super) fn parse_header(bytes: &[u8]) -> Result<u64, DiskOutputError> {
     Ok(stream_id)
 }
 
-pub(super) struct ParsedRecord {
+/// One record and where it sits in the index file.
+///
+/// Both the canonical index and a run's index are read back this way, so the
+/// location lives with the record instead of in a parallel struct per caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Located<T> {
     pub(super) offset: u64,
-    pub(super) record: Record,
-    pub(super) span: u64,
+    /// Bytes the record occupies, including a `Run`'s reserved area.
+    pub(super) len: u64,
+    pub(super) value: T,
 }
+
+pub(super) type ParsedRecord = Located<Record>;
 
 /// Structurally parse the index. A truncated tail is not an error: the caller
 /// truncates at the end of the last complete record.
@@ -331,8 +339,8 @@ pub(super) fn parse_records(bytes: &[u8]) -> Result<Vec<ParsedRecord>, DiskOutpu
         }
         records.push(ParsedRecord {
             offset: position as u64,
-            record,
-            span,
+            len: span,
+            value: record,
         });
         let Some(next) = usize::try_from(span)
             .ok()

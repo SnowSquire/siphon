@@ -91,7 +91,7 @@ pub(super) async fn read_canonical(
     // Verify the last hash-bearing record and walk back while it is torn.
     let mut valid = records.len();
     while valid > 0 {
-        let record = &records[valid - 1].record;
+        let record = &records[valid - 1].value;
         let Some((offset, len, expected)) = record.hashed_range() else {
             valid -= 1;
             continue;
@@ -113,8 +113,8 @@ pub(super) async fn read_canonical(
     let mut live_first_pdt = 0u64;
     let mut live_first_elapsed = 0u64;
     for parsed in &records {
-        valid_end = parsed.offset + parsed.span;
-        match &parsed.record {
+        valid_end = parsed.offset + parsed.len;
+        match &parsed.value {
             Record::Segment(segment) => {
                 segs_max = segs_max.max(
                     segment
@@ -168,7 +168,7 @@ pub(super) async fn read_canonical(
     // Redo pending copies. The run pair is kept until the marker is complete, so
     // the source is always still on disk.
     for position in 0..records.len() {
-        let Record::Run(run) = records[position].record.clone() else {
+        let Record::Run(run) = records[position].value.clone() else {
             continue;
         };
         if run.complete != 0 {
@@ -181,7 +181,7 @@ pub(super) async fn read_canonical(
         if !source_exists {
             // The pair is gone: abandon the hole, leaving zeros and no records.
             flip_complete(&mut index, marker_offset).await?;
-            if let Record::Run(run) = &mut records[position].record {
+            if let Record::Run(run) = &mut records[position].value {
                 run.complete = 1;
             }
             warn!(run = run.run, "disk: pending run has no source; abandoned");
@@ -199,7 +199,7 @@ pub(super) async fn read_canonical(
             let error = buffer.unwrap_err();
             warn!(run = run.run, %error, "disk: pending run index unreadable; abandoned");
             flip_complete(&mut index, marker_offset).await?;
-            if let Record::Run(run) = &mut records[position].record {
+            if let Record::Run(run) = &mut records[position].value {
                 run.complete = 1;
             }
             continue;
@@ -249,7 +249,7 @@ pub(super) async fn read_canonical(
             let _ = compio::fs::remove_file(&segs_path).await;
             let _ = compio::fs::remove_file(&index_path).await;
         }
-        if let Record::Run(run) = &mut records[position].record {
+        if let Record::Run(run) = &mut records[position].value {
             run.complete = 1;
         }
         info!(run = run.run, "disk: recovered pending run hole");
@@ -259,7 +259,7 @@ pub(super) async fn read_canonical(
     // completed run behind. It is redundant now.
     if !keep_runs {
         for parsed in &records {
-            if let Record::Run(run) = &parsed.record
+            if let Record::Run(run) = &parsed.value
                 && run.complete != 0
             {
                 let (segs_path, index_path) = run_paths(dir, run.run);
@@ -276,7 +276,7 @@ pub(super) async fn read_canonical(
     // there are few, and a torn init must not be played as garbage.
     let mut active_init = None;
     for parsed in &records {
-        if let Record::Init(init) = &parsed.record {
+        if let Record::Init(init) = &parsed.value {
             if hash_range(&segs, init.byte_offset, init.byte_length).await != Some(init.hash) {
                 return Err(DiskOutputError::Record(format!(
                     "init record at {} failed verification",
@@ -332,7 +332,7 @@ pub(super) fn canonical_init_base(records: &[ParsedRecord], marker_offset: u64) 
         if parsed.offset >= marker_offset {
             break;
         }
-        if let Record::Init(init) = &parsed.record {
+        if let Record::Init(init) = &parsed.value {
             base = base.max(init.counter.saturating_add(1));
         }
     }
@@ -443,22 +443,22 @@ pub(super) async fn rename_canonical_to_run(
     let mut init = None;
     let mut first_media_offset = None;
     for parsed in &snapshot.records {
-        if let Record::Init(record) = &parsed.record
+        if let Record::Init(record) = &parsed.value
             && first_media_offset.is_none()
         {
             // The map in effect for the first live media. Later maps inside the
             // promoted file are not split retroactively; they stay as bytes.
             init = Some(record.clone());
         }
-        if let Record::Segment(segment) = &parsed.record {
+        if let Record::Segment(segment) = &parsed.value {
             if segment.source != SOURCE_LIVE {
                 continue;
             }
             first_media_offset.get_or_insert(segment.byte_offset);
             records.push(RunRecordMeta {
-                segment: segment.clone(),
-                record_offset: parsed.offset,
-                record_len: parsed.record.encoded_len(),
+                value: segment.clone(),
+                offset: parsed.offset,
+                len: u64::from(parsed.value.encoded_len()),
             });
             first.get_or_insert_with(|| segment.clone());
             last = Some(segment.clone());

@@ -140,9 +140,9 @@ fn plan_trims_the_records_the_dvr_edges_supply() {
     ]
     .into_iter()
     .map(|(pdt, offset, duration, len)| RunRecordMeta {
-        segment: segment(SOURCE_LIVE, pdt, pdt - 1_000_000, duration, offset, len),
-        record_offset: HEADER_LEN as u64 + offset / 50,
-        record_len: 1 + SEGMENT_BODY,
+        value: segment(SOURCE_LIVE, pdt, pdt - 1_000_000, duration, offset, len),
+        offset: HEADER_LEN as u64 + offset / 50,
+        len: u64::from(1 + SEGMENT_BODY),
     })
     .collect();
 
@@ -153,15 +153,15 @@ fn plan_trims_the_records_the_dvr_edges_supply() {
     // Records at 1_004_000, 1_006_000, 1_008_000.
     assert_eq!(plan.source_segs_offset, 200);
     assert_eq!(plan.segs_len, 300);
-    assert_eq!(plan.record_len, 3 * (1 + SEGMENT_BODY));
+    assert_eq!(plan.record_len, 3 * (1 + u64::from(SEGMENT_BODY)));
 }
 
 #[test]
 fn plan_is_empty_when_the_run_fits_in_one_chunk() {
     let records = vec![RunRecordMeta {
-        segment: segment(SOURCE_LIVE, 1_000_000, 0, 2_000, 0, 100),
-        record_offset: HEADER_LEN as u64,
-        record_len: 1 + SEGMENT_BODY,
+        value: segment(SOURCE_LIVE, 1_000_000, 0, 2_000, 0, 100),
+        offset: HEADER_LEN as u64,
+        len: u64::from(1 + SEGMENT_BODY),
     }];
     assert_eq!(
         plan_hole(&records, 1_010_000, 1_010_000, Clock::Pdt, None),
@@ -211,7 +211,7 @@ fn a_torn_tail_is_ignored_by_the_parser() {
 
     let parsed = parse_records(&bytes).expect("parse");
     assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].span, u64::from(1 + SEGMENT_BODY));
+    assert_eq!(parsed[0].len, u64::from(1 + SEGMENT_BODY));
     assert!(bytes.len() > complete);
 }
 
@@ -234,8 +234,8 @@ fn a_run_marker_skips_its_reserved_area() {
 
     let parsed = parse_records(&bytes).expect("parse");
     assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed[0].span, u64::from(1 + RUN_BODY) + 20);
-    assert_eq!(parsed[1].offset, parsed[0].offset + parsed[0].span);
+    assert_eq!(parsed[0].len, u64::from(1 + RUN_BODY) + 20);
+    assert_eq!(parsed[1].offset, parsed[0].offset + parsed[0].len);
 }
 
 #[cfg(not(miri))]
@@ -326,7 +326,7 @@ fn resume_redoes_a_pending_run_hole() {
         .expect("snapshot");
 
     assert!(snapshot.has_dvr);
-    let Record::Run(run) = &snapshot.records[1].record else {
+    let Record::Run(run) = &snapshot.records[1].value else {
         panic!("second record is the run marker");
     };
     assert_eq!(run.complete, 1);
@@ -506,7 +506,7 @@ fn init_insertion_is_hash_gated_and_shifts_offsets() {
             let inits: Vec<_> = snapshot
                 .records
                 .iter()
-                .filter_map(|parsed| match &parsed.record {
+                .filter_map(|parsed| match &parsed.value {
                     Record::Init(init) => Some(init.clone()),
                     _ => None,
                 })

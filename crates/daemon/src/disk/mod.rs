@@ -1058,9 +1058,9 @@ impl Disk {
             return Ok(());
         };
         run.records.push(RunRecordMeta {
-            segment: record.clone(),
-            record_offset,
-            record_len: 1 + SEGMENT_BODY,
+            value: record.clone(),
+            offset: record_offset,
+            len: u64::from(1 + SEGMENT_BODY),
         });
         run.first_segment.get_or_insert_with(|| record.clone());
         run.last_segment = Some(record);
@@ -1232,12 +1232,12 @@ impl Disk {
             let first_offset = run
                 .records
                 .first()
-                .map_or(media_start, |meta| meta.segment.byte_offset);
+                .map_or(media_start, |meta| meta.value.byte_offset);
             let delta = i64::try_from(dst_start).unwrap_or(i64::MAX)
                 - i64::try_from(first_offset).unwrap_or(0);
             let mut buffer = Vec::new();
             for meta in &run.records {
-                let mut record = Record::Segment(meta.segment.clone());
+                let mut record = Record::Segment(meta.value.clone());
                 record.rebase(delta, &mut canonical.init_counter);
                 record.encode(&mut buffer);
             }
@@ -1246,11 +1246,7 @@ impl Disk {
                 .write_all_at(std::mem::take(&mut buffer), canonical.index_end)
                 .await
                 .0?;
-            canonical.index_end += run
-                .records
-                .iter()
-                .map(|meta| u64::from(meta.record_len))
-                .sum::<u64>();
+            canonical.index_end += run.records.iter().map(|meta| meta.len).sum::<u64>();
             canonical.segs_end += media_len;
         }
         canonical.segs.sync_all().await?;
@@ -1759,10 +1755,10 @@ impl Disk {
             - i64::try_from(plan.source_segs_offset).unwrap_or(0);
         let mut kept = 0usize;
         for meta in &run.records {
-            let time = record_time(&meta.segment, clock, self.live_origin);
-            let record_end = time.saturating_add(record_duration(&meta.segment));
+            let time = record_time(&meta.value, clock, self.live_origin);
+            let record_end = time.saturating_add(record_duration(&meta.value));
             if time >= parked.hole_start && record_end <= hole_end {
-                let mut record = Record::Segment(meta.segment.clone());
+                let mut record = Record::Segment(meta.value.clone());
                 record.rebase(delta, &mut init_counter);
                 record.encode(&mut rebased);
                 kept += 1;
@@ -1783,11 +1779,11 @@ impl Disk {
             segs_len: plan.segs_len,
             source_segs_offset: plan.source_segs_offset,
             source_index_offset: plan.source_index_offset,
-            record_len: plan.record_len,
+            record_len: u32::try_from(plan.record_len).unwrap_or(u32::MAX),
             complete: 0,
         });
         write_record(&mut canonical.index, dst_index, &marker).await?;
-        canonical.index_end += u64::from(1 + RUN_BODY) + u64::from(plan.record_len);
+        canonical.index_end += u64::from(1 + RUN_BODY) + plan.record_len;
         canonical.segs_end += plan.segs_len;
         // The marker must be durable before the DVR writes anything past it.
         canonical.index.sync_data().await?;

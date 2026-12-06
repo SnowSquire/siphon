@@ -1,5 +1,6 @@
 //! The clock the two sources are compared in, and the hole arithmetic.
 
+use super::index::Located;
 use super::index::SegmentRecord;
 use super::index::add_signed;
 use crate::media::dvr::DvrSegment;
@@ -93,7 +94,7 @@ pub(super) struct HolePlan {
     /// Index offset of the first kept record inside the run's `index`.
     pub(super) source_index_offset: u64,
     /// Bytes reserved for the rebased records.
-    pub(super) record_len: u32,
+    pub(super) record_len: u64,
     /// Number of kept records.
     pub(super) records: usize,
 }
@@ -114,15 +115,15 @@ pub(super) fn plan_hole(
     let mut first = None;
     let mut last = None;
     let mut segs_len = 0u64;
-    let mut record_len = 0u32;
+    let mut record_len = 0u64;
     for (index, meta) in records.iter().enumerate() {
-        let time = record_time(&meta.segment, clock, live_origin);
-        let end = time.saturating_add(record_duration(&meta.segment));
+        let time = record_time(&meta.value, clock, live_origin);
+        let end = time.saturating_add(record_duration(&meta.value));
         if time >= hole_start && end <= hole_end {
             first.get_or_insert(index);
             last = Some(index);
-            segs_len += u64::from(meta.segment.byte_length);
-            record_len += meta.record_len;
+            segs_len += u64::from(meta.value.byte_length);
+            record_len += meta.len;
         }
     }
 
@@ -131,8 +132,8 @@ pub(super) fn plan_hole(
     };
 
     debug_assert!(first <= last);
-    let source_segs_offset = records[first].segment.byte_offset;
-    let source_index_offset = records[first].record_offset;
+    let source_segs_offset = records[first].value.byte_offset;
+    let source_index_offset = records[first].offset;
     HolePlan {
         source_segs_offset,
         segs_len,
@@ -143,11 +144,7 @@ pub(super) fn plan_hole(
 }
 
 /// A live record plus where it sits in the run's pair.
-pub(super) struct RunRecordMeta {
-    pub(super) segment: SegmentRecord,
-    pub(super) record_offset: u64,
-    pub(super) record_len: u32,
-}
+pub(super) type RunRecordMeta = Located<SegmentRecord>;
 
 /// A `#EXT-X-DISCONTINUITY` from the live playlist, not yet placed in the
 /// canonical. Both clocks are kept so it can be ordered against a DVR chunk or a
