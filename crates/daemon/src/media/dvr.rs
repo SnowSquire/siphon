@@ -981,6 +981,10 @@ https://cdn/1080p-portrait/index-dvr.m3u8
         assert!(dvr.snapshot().is_some());
 
         dvr.set_url("http://host/b.m3u8".to_owned());
+        assert!(matches!(
+            dvr.state.borrow().source,
+            DvrSource::Discovering { .. }
+        ));
         assert!(dvr.snapshot().is_none());
         assert!(dvr.is_empty());
 
