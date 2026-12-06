@@ -59,9 +59,21 @@ pub struct WsStream {
     read_buf: Vec<u8>,
     /// Bytes received but not yet consumed as whole frames.
     buffered: Vec<u8>,
-    fragments: Vec<u8>,
-    fragment_opcode: Option<u8>,
+    /// A fragmented data message under assembly.
+    fragments: Fragments,
     closed: bool,
+}
+
+/// The fragmented-message state: either nothing is being assembled, or one
+/// message is, with the opcode of its first frame.
+#[derive(Default)]
+enum Fragments {
+    #[default]
+    None,
+    InProgress {
+        opcode: u8,
+        data: Vec<u8>,
+    },
 }
 
 impl WsStream {
@@ -113,8 +125,7 @@ impl WsStream {
             read: None,
             read_buf: Vec::new(),
             buffered: head.leftover,
-            fragments: Vec::new(),
-            fragment_opcode: None,
+            fragments: Fragments::None,
             closed: false,
         })
     }
@@ -269,27 +280,29 @@ impl WsStream {
             match opcode {
                 OP_TEXT | OP_BINARY if fin => return complete_message(opcode, payload).map(Some),
                 OP_TEXT | OP_BINARY => {
-                    if self.fragment_opcode.is_some() {
+                    if !matches!(self.fragments, Fragments::None) {
                         return Err(Error::Protocol("interleaved websocket fragments"));
                     }
-                    self.fragment_opcode = Some(opcode);
-                    self.fragments = payload;
+                    self.fragments = Fragments::InProgress {
+                        opcode,
+                        data: payload,
+                    };
                 }
                 OP_CONTINUATION => {
-                    if self.fragment_opcode.is_none() {
+                    let Fragments::InProgress { data, .. } = &mut self.fragments else {
                         return Err(Error::Protocol("unexpected websocket continuation"));
-                    }
-                    if self.fragments.len() + payload.len() > MAX_MESSAGE {
+                    };
+                    if data.len() + payload.len() > MAX_MESSAGE {
                         return Err(Error::Protocol("websocket message too large"));
                     }
-                    self.fragments.extend_from_slice(&payload);
+                    data.extend_from_slice(&payload);
                     if fin {
-                        let opcode = self
-                            .fragment_opcode
-                            .take()
-                            .expect("checked above before extending");
-                        let payload = std::mem::take(&mut self.fragments);
-                        return complete_message(opcode, payload).map(Some);
+                        let Fragments::InProgress { opcode, data } =
+                            std::mem::take(&mut self.fragments)
+                        else {
+                            unreachable!("matched InProgress above")
+                        };
+                        return complete_message(opcode, data).map(Some);
                     }
                 }
                 OP_CLOSE => {
