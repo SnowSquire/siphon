@@ -374,8 +374,7 @@ type MapKey = (String, Option<(u64, u64)>);
 type MapCache = HashMap<MapKey, (u128, Vec<u8>)>;
 
 struct Canonical {
-    pub(super) segs: File,
-    pub(super) index: File,
+    pub(super) files: OpenPair,
     pub(super) segs_end: u64,
     pub(super) index_end: u64,
     pub(super) init_counter: u64,
@@ -989,8 +988,8 @@ impl Disk {
         )
         .await?;
         let Some(_) = append_live_segment(
-            &mut canonical.segs,
-            &mut canonical.index,
+            &mut canonical.files.segs,
+            &mut canonical.files.index,
             &mut canonical.segs_end,
             &mut canonical.index_end,
             segment,
@@ -1233,7 +1232,7 @@ impl Disk {
             copy_between(
                 &source,
                 media_start,
-                &mut canonical.segs,
+                &mut canonical.files.segs,
                 dst_start,
                 media_len,
             )
@@ -1255,6 +1254,7 @@ impl Disk {
                 record.encode(&mut buffer);
             }
             canonical
+                .files
                 .index
                 .write_all_at(std::mem::take(&mut buffer), canonical.index_end)
                 .await
@@ -1262,8 +1262,8 @@ impl Disk {
             canonical.index_end += run.records.iter().map(|meta| meta.len).sum::<u64>();
             canonical.segs_end += media_len;
         }
-        canonical.segs.sync_all().await?;
-        canonical.index.sync_all().await?;
+        canonical.files.segs.sync_all().await?;
+        canonical.files.index.sync_all().await?;
         for run in &runs {
             if !self.options.keep_runs {
                 let _ = compio::fs::remove_file(&run.paths.segs).await;
@@ -1286,6 +1286,7 @@ impl Disk {
             return Ok(());
         };
         canonical
+            .files
             .segs
             .write_all_at(view, in_flight.dst_offset + in_flight.written)
             .await
@@ -1306,7 +1307,7 @@ impl Disk {
             // The bytes before the failure are not a chunk. Drop them and leave a
             // timestamp jump; a failed early/edge chunk is exactly the case the
             // run/hole model expects.
-            canonical.segs.set_len(in_flight.dst_offset).await?;
+            canonical.files.segs.set_len(in_flight.dst_offset).await?;
             self.notify_error(format!(
                 "disk: DVR chunk {} failed; leaving a gap",
                 in_flight.chunk.meta.sequence
@@ -1368,7 +1369,7 @@ impl Disk {
             flags: 0,
         };
         write_record(
-            &mut canonical.index,
+            &mut canonical.files.index,
             canonical.index_end,
             &Record::Segment(record),
         )
@@ -1399,17 +1400,19 @@ impl Disk {
         };
 
         canonical
+            .files
             .index
             .write_all_at(job.records, job.dst_index + u64::from(1 + RUN_BODY))
             .await
             .0?;
-        canonical.segs.sync_data().await?;
+        canonical.files.segs.sync_data().await?;
         canonical
+            .files
             .index
             .write_all_at(vec![1u8], job.dst_index + RUN_COMPLETE_OFFSET)
             .await
             .0?;
-        canonical.index.sync_data().await?;
+        canonical.files.index.sync_data().await?;
 
         if !self.options.keep_runs {
             let _ = compio::fs::remove_file(&job.paths.segs).await;
@@ -1757,7 +1760,7 @@ impl Disk {
         let dst_index = canonical.index_end;
         // The detached copy owns its own handle: it writes only inside the hole,
         // while the DVR keeps appending past it.
-        let segs = canonical.segs.clone();
+        let segs = canonical.files.segs.clone();
 
         // Rebase and renumber the kept records before reserving the hole, so a
         // failure here cannot leave a half-reserved index.
@@ -1795,11 +1798,11 @@ impl Disk {
             record_len: u32::try_from(plan.record_len).unwrap_or(u32::MAX),
             complete: 0,
         });
-        write_record(&mut canonical.index, dst_index, &marker).await?;
+        write_record(&mut canonical.files.index, dst_index, &marker).await?;
         canonical.index_end += u64::from(1 + RUN_BODY) + plan.record_len;
         canonical.segs_end += plan.segs_len;
         // The marker must be durable before the DVR writes anything past it.
-        canonical.index.sync_data().await?;
+        canonical.files.index.sync_data().await?;
 
         self.copies.push(CopyJob {
             run: run.number,
@@ -1881,10 +1884,10 @@ impl Disk {
             record_len: 0,
             complete: 1,
         });
-        write_record(&mut canonical.index, canonical.index_end, &marker).await?;
+        write_record(&mut canonical.files.index, canonical.index_end, &marker).await?;
         canonical.index_end += u64::from(1 + RUN_BODY);
         canonical.segs_end += plan.segs_len;
-        canonical.index.sync_data().await?;
+        canonical.files.index.sync_data().await?;
         Ok(())
     }
 
@@ -1998,8 +2001,8 @@ impl Disk {
 
     async fn finish(&mut self) -> Result<(), DiskOutputError> {
         if let Some(canonical) = &mut self.canonical {
-            canonical.segs.sync_all().await?;
-            canonical.index.sync_all().await?;
+            canonical.files.segs.sync_all().await?;
+            canonical.files.index.sync_all().await?;
         }
         if matches!(self.phase, Phase::Discovering) {
             self.promote().await?;

@@ -13,6 +13,7 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use super::Canonical;
 use super::DiskOutputError;
+use super::OpenPair;
 use super::RunData;
 use super::RunPaths;
 use super::index::HEADER_LEN;
@@ -396,8 +397,7 @@ pub(super) async fn create_canonical(
 ) -> Result<Canonical, DiskOutputError> {
     let (segs, index) = create_pair(&dir.join("segs"), &dir.join("index"), stream_id).await?;
     Ok(Canonical {
-        segs,
-        index,
+        files: OpenPair { segs, index },
         segs_end: 0,
         index_end: HEADER_LEN as u64,
         init_counter: 0,
@@ -420,8 +420,7 @@ pub(super) async fn open_canonical(
         .open(dir.join("index"))
         .await?;
     Ok(Canonical {
-        segs,
-        index,
+        files: OpenPair { segs, index },
         segs_end: snapshot.segs_end,
         index_end: snapshot.valid_end,
         init_counter: snapshot.init_counter,

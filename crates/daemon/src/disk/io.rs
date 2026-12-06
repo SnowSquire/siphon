@@ -160,8 +160,13 @@ pub(super) async fn write_init_bytes(
     }
     let start = canonical.segs_end;
     let len = bytes.len() as u64;
-    canonical.segs.write_all_at(bytes.to_vec(), start).await.0?;
-    canonical.segs.sync_data().await?;
+    canonical
+        .files
+        .segs
+        .write_all_at(bytes.to_vec(), start)
+        .await
+        .0?;
+    canonical.files.segs.sync_data().await?;
     let record = InitRecord {
         source,
         counter: canonical.init_counter,
@@ -170,7 +175,7 @@ pub(super) async fn write_init_bytes(
         hash,
     };
     write_record(
-        &mut canonical.index,
+        &mut canonical.files.index,
         canonical.index_end,
         &Record::Init(record),
     )
@@ -181,7 +186,7 @@ pub(super) async fn write_init_bytes(
     canonical.active_init = Some(hash);
     // The init record must be durable before any media record that depends on
     // it, not just before the next fsync of the whole index.
-    canonical.index.sync_data().await?;
+    canonical.files.index.sync_data().await?;
     Ok(true)
 }
 
@@ -290,7 +295,7 @@ pub(super) async fn write_discontinuities(
         .is_some_and(|mark| mark.time(clock, live_origin) <= upto)
     {
         write_record(
-            &mut canonical.index,
+            &mut canonical.files.index,
             canonical.index_end,
             &Record::Discontinuity(DiscontinuityRecord {
                 width: 0,
@@ -305,7 +310,7 @@ pub(super) async fn write_discontinuities(
         placed += 1;
     }
     if placed > 0 {
-        canonical.index.sync_data().await?;
+        canonical.files.index.sync_data().await?;
     }
     Ok(())
 }
