@@ -69,28 +69,20 @@ Both presentation choices belong to the client, so they live in
 beside the daemon's `config.json`: a display belongs to the screen a window is on,
 and a second UI must be able to differ.
 
-- **HDR.** `HdrMode::Off | Auto | On` is what `configure_hdr` asks DXGI for;
-  `SIPHON_HDR=off|auto|on` overrides it for a session. When the chain actually
-  ends up in PQ/Rec.2020, `target_color` declares BT.2020/PQ at the display's
-  reported peak, so libplacebo encodes into the container instead of writing the
-  SDR transfer into it. The interface overlay stays declared SDR with
-  `max_luma = sdr_white`: it *is* SDR content, and mapping it into the container
-  is libplacebo's job. With `Auto` the present path re-reads the display twice a
-  second (and on `WM_DISPLAYCHANGE`). The *mode* is fixed at chain creation, so a
-  different `Off`/`Auto`/`On` is a new chain: `Chain::apply_display` runs from
-  `draw`, before the frame is acquired. Default `Auto`.
-- **Tearing.** `Present1(0, DXGI_PRESENT_ALLOW_TEARING)` when the adapter reports
-  the feature, `Present1(0, …)` when it does not (still latest-frame-wins), and
-  `Present1(1, …)` when off. The feature must be queried before the chain exists:
-  the desc flag makes `CreateSwapChainForHwnd` fail outright without it, and the
-  flags are kept for `ResizeBuffers` to be given back unchanged.
+- **HDR.** `HdrMode::Off | Auto | On` is unchanged as a setting; with WSI it maps
+  to surface format/color-space selection (10-bit + `HDR10_ST2084`) instead of
+  `configure_hdr`. The mode is still fixed at chain creation, so changing it
+  rebuilds the chain before the frame is acquired. `SIPHON_HDR=off|auto|on`
+  overrides it for a session. Default `Auto`. The Windows mapping is not written
+  yet; the DXGI implementation is only useful as a statement of intent.
+- **Tearing.** No longer a present-mode control. Both platforms use
+  `VK_PRESENT_MODE_MAILBOX_KHR` (Wayland already prefers it at
+  `chain/wayland.rs:101-111`, with FIFO/RELAXED fallbacks): no queue, no tearing,
+  latest-frame-wins. The setting stays in `ui.json` so client files remain
+  portable between platforms, but it has no effect.
 
-Wayland ignores both. A `VkSwapchainKHR` takes its color space from the
-compositor's image description and has no tearing mode; mailbox, chosen at
-creation, is already the unpaced path. Both settings are still read and saved so
-one client file moves between platforms intact. The Windows half is **type-checked
-only** — it has not run on hardware, so the HDR target color, the SDR white point
-inside an HDR container and the tear behavior still want a real display.
+The SDR white point and HDR target color still want a real display to verify;
+nothing here has run on Windows hardware.
 
 ## The seam
 
