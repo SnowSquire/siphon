@@ -1409,7 +1409,7 @@ impl Registry {
             .live_window
             .borrow()
             .last()
-            .map_or(0, |segment| segment.meta.end_ms());
+            .map(|segment| segment.meta.end_ms());
         let state = if metrics.segment_tail.get() > 0 {
             PipelineState::Live
         } else if last_error.is_some() {

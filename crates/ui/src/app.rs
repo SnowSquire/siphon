@@ -1843,7 +1843,7 @@ fn LogsTab(
                             }}}
                             text(class = "pipeline__state") {{move || state_label(pipeline.get().state)}}
                             text(class = "pipeline__meta") {{move || {
-                                pipeline.with(|pipeline| format!("{} · {} viewers", format_duration_ms(pipeline.position_ms), pipeline.sessions))
+                                pipeline.with(|pipeline| format!("{} · {} viewers", pipeline.position_ms.map_or_else(String::new, format_duration_ms), pipeline.sessions))
                             }}}
                             text(class = "pipeline__rec", class:on = move || pipeline.get().recording) {"REC"}
                         }

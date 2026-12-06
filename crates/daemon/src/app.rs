@@ -997,7 +997,7 @@ impl App {
             PlaybackPosition::Live => None,
             PlaybackPosition::Absolute { .. } => self.registry.seek_point(&key, target_ms).await,
         };
-        let live_edge_ms = place.map_or(0, |place| place.position_ms);
+        let live_edge_ms = place.map(|place| place.position_ms);
         // The estimate starts where the daemon will actually serve, so a starved
         // check and the push rule agree with the first access unit.
         let position_ms = point.map_or(target_ms, |point| point.start_pts_ms);
@@ -1068,7 +1068,7 @@ impl App {
         let now = Instant::now();
         let place = self.registry.place(key);
         let position_ms = position_of(playback.position, place);
-        let live_edge_ms = place.map_or(0, |place| place.position_ms);
+        let live_edge_ms = place.map(|place| place.position_ms);
         conn.lanes.open(
             key.clone(),
             playback,
@@ -1141,7 +1141,7 @@ impl App {
             sequence: started.start_sequence,
             pts_ms: started.start_pts_ms,
         };
-        let live_edge_ms = place.map_or(0, |place| place.position_ms);
+        let live_edge_ms = place.map(|place| place.position_ms);
         if !conn.lanes.begin_at(key, start, live_edge_ms, now) {
             return Err(RpcError::NotFound);
         }
@@ -1796,7 +1796,7 @@ mod tests {
             StreamKey::new(1, None),
             playback(),
             1_000,
-            0,
+            None,
             Instant::now(),
             0,
         );
@@ -1805,7 +1805,7 @@ mod tests {
             StreamKey::new(2, None),
             playback(),
             1_000,
-            0,
+            None,
             Instant::now(),
             0,
         );

@@ -1166,7 +1166,7 @@ mod tests {
                     buffer_ms,
                 },
                 position_ms,
-                0,
+                None,
                 Instant::now(),
                 0,
             );
@@ -1223,7 +1223,7 @@ mod tests {
             self.producer.take();
             let key = StreamKey::new(1, None);
             let handle = self.handle();
-            handle.begin_at(start, 0, Instant::now());
+            handle.begin_at(start, None, Instant::now());
             let consumer = LaneConsumer {
                 slot: self.slot.clone(),
                 wake: ConsumerWake::new(),

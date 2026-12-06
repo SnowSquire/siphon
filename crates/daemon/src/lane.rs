@@ -132,9 +132,9 @@ struct Shared {
     /// Where a producer that has not started yet must begin, written by a seek
     /// or an absolute open and taken once by the producer.
     start: Cell<Option<Start>>,
-    /// End of the newest live segment, in broadcast milliseconds; `0` when the
-    /// pipeline has published nothing yet.
-    live_edge_ms: Cell<u64>,
+    /// End of the newest live segment, in broadcast milliseconds; `None` when
+    /// the pipeline has published nothing yet.
+    live_edge_ms: Cell<Option<u64>>,
     /// The media timestamp of the last access unit handed to the sender, in
     /// broadcast milliseconds, per track — indexed by [`Track`]'s slot. Per
     /// track because video and audio are timed independently and an access unit
@@ -186,9 +186,9 @@ impl LaneHandle {
             .map_or(MIN_BUFFER_MS, |playback| playback.buffer_ms())
     }
 
-    /// Where the pipeline is, in broadcast milliseconds; `0` when unknown.
+    /// Where the pipeline is, in broadcast milliseconds; `None` when unknown.
     #[must_use]
-    pub fn live_edge_ms(&self) -> u64 {
+    pub fn live_edge_ms(&self) -> Option<u64> {
         self.0.live_edge_ms.get()
     }
 
@@ -199,8 +199,10 @@ impl LaneHandle {
     /// lane on it counts as an edge lane: there is nothing to demote it below.
     #[must_use]
     pub fn at_edge(&self, now: Instant) -> bool {
-        let edge = self.0.live_edge_ms.get();
-        edge == 0 || edge.saturating_sub(self.playhead_ms(now)) <= EDGE_MARGIN_MS
+        let Some(edge) = self.0.live_edge_ms.get() else {
+            return true;
+        };
+        edge.saturating_sub(self.playhead_ms(now)) <= EDGE_MARGIN_MS
     }
 
     /// The push rule: send while the last thing sent is still inside the
@@ -306,7 +308,7 @@ impl LaneHandle {
         })
     }
 
-    fn write(&self, playback: Playback, live_edge_ms: u64) {
+    fn write(&self, playback: Playback, live_edge_ms: Option<u64>) {
         self.0.playback.set(Some(playback));
         self.0.live_edge_ms.set(live_edge_ms);
     }
@@ -328,7 +330,7 @@ impl LaneHandle {
     /// sent, because a backward seek lands before what this lane has already
     /// delivered. The producer the caller starts next takes the start from
     /// [`Self::take_start`].
-    pub fn begin_at(&self, start: Start, live_edge_ms: u64, now: Instant) {
+    pub fn begin_at(&self, start: Start, live_edge_ms: Option<u64>, now: Instant) {
         let (rate, buffer_ms) = self
             .0
             .playback
@@ -436,7 +438,7 @@ impl Lanes {
     /// Attaches a lane, or updates the one already attached: re-opening a key
     /// is idempotent. `position_ms` is the caller's resolved position, already
     /// mapped from the reported `PlaybackPosition`, and `live_edge_ms` is where
-    /// the pipeline is right now (`0` when it has published nothing).
+    /// the pipeline is right now (`None` when it has published nothing).
     ///
     /// `true` means the key was new, so the caller has to attach the pipeline
     /// and spawn the lane's producer.
@@ -445,7 +447,7 @@ impl Lanes {
         key: StreamKey,
         playback: StreamPlayback,
         position_ms: u64,
-        live_edge_ms: u64,
+        live_edge_ms: Option<u64>,
         now: Instant,
         wall_ms: u64,
     ) -> bool {
@@ -482,7 +484,13 @@ impl Lanes {
     /// producer that the caller starts next both begin at `start`.
     ///
     /// `false` means the lane is not attached, so there is nothing to place.
-    pub fn begin_at(&self, key: &StreamKey, start: Start, live_edge_ms: u64, now: Instant) -> bool {
+    pub fn begin_at(
+        &self,
+        key: &StreamKey,
+        start: Start,
+        live_edge_ms: Option<u64>,
+        now: Instant,
+    ) -> bool {
         let Some(lane) = self.lanes.get(key) else {
             return false;
         };
@@ -571,6 +579,14 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn an_unknown_live_edge_is_not_a_position() {
+        let handle = LaneHandle::default();
+        assert_eq!(handle.live_edge_ms(), None);
+        // Nothing has been published, so there is no edge to be behind.
+        assert!(handle.at_edge(Instant::now()));
+    }
+
     fn key(channel: u64) -> StreamKey {
         StreamKey::new(channel, None)
     }
@@ -592,7 +608,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 10_000 }, 1.0, 30_000),
             10_000,
-            0,
+            None,
             start,
             1_000,
         );
@@ -608,7 +624,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 10_000 }, 0.5, 30_000),
             10_000,
-            0,
+            None,
             start,
             1_000,
         );
@@ -622,7 +638,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 20_000 }, 1.0, 30_000),
             20_000,
-            0,
+            None,
             rate_two,
             1_000,
         );
@@ -642,7 +658,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Live, 1.0, 30_000),
             5_000,
-            5_000,
+            Some(5_000),
             start,
             1_000,
         ));
@@ -650,7 +666,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 1_000 }, 2.0, 60_000),
             1_000,
-            1_000,
+            Some(1_000),
             start,
             2_000,
         ));
@@ -669,7 +685,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Live, 1.0, 30_000),
             0,
-            0,
+            None,
             Instant::now(),
             1_000,
         );
@@ -691,7 +707,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 10_000 }, 1.0, 30_000),
             10_000,
-            0,
+            None,
             start,
             1_000,
         );
@@ -718,7 +734,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Live, f32::NAN, 0),
             0,
-            0,
+            None,
             start,
             1_000,
         );
@@ -730,7 +746,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Live, 1.0, u32::MAX),
             0,
-            0,
+            None,
             start,
             1_000,
         );
@@ -746,7 +762,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 0 }, 1.0, 1_000),
             0,
-            0,
+            None,
             start,
             1_000,
         );
@@ -780,7 +796,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 10_000 }, 1.0, 30_000),
             10_000,
-            0,
+            None,
             start,
             1_000,
         );
@@ -818,7 +834,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 60_000 }, 1.0, 30_000),
             60_000,
-            60_000,
+            Some(60_000),
             start,
             1_000,
         );
@@ -831,7 +847,7 @@ mod tests {
             sequence: 42,
             pts_ms: 12_000,
         };
-        assert!(lanes.begin_at(&key(7), seek, 60_000, start));
+        assert!(lanes.begin_at(&key(7), seek, Some(60_000), start));
         assert_eq!(handle.take_start(), Some(seek));
         assert_eq!(handle.take_start(), None, "the producer takes it once");
         assert_eq!(handle.playback().unwrap().position_ms(), 12_000);
@@ -841,7 +857,7 @@ mod tests {
         // The rate and the buffer belong to the client and survive the seek.
         assert_eq!(handle.buffer_ms(), 30_000);
 
-        assert!(!lanes.begin_at(&key(8), seek, 0, start), "not attached");
+        assert!(!lanes.begin_at(&key(8), seek, None, start), "not attached");
     }
 
     /// The connection's stats are the lanes' counters summed, and a lane that
@@ -857,7 +873,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Live, 1.0, 30_000),
             0,
-            0,
+            None,
             start,
             1_000,
         );
@@ -865,7 +881,7 @@ mod tests {
             key(8),
             playback(PlaybackPosition::Live, 1.0, 30_000),
             0,
-            0,
+            None,
             start,
             1_000,
         );
@@ -895,7 +911,7 @@ mod tests {
             key(7),
             playback(PlaybackPosition::Absolute { pts_ms: 0 }, 1.0, 1_000),
             0,
-            0,
+            None,
             start,
             1_000,
         );
