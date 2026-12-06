@@ -224,8 +224,8 @@ pub struct StreamRuntime {
     init: Rc<RefCell<Option<Reader>>>,
     registration: RefCell<Option<kanal::Sender<ConsumerRegistration>>>,
     reader_wake: Rc<ConsumerWake>,
-    /// The disk recorder while this pipeline is recording.
-    recording: RefCell<Option<Recorder>>,
+    /// What keeps this runtime alive: attached lanes and the disk recorder.
+    consumers: RefCell<Consumers>,
     dvr_spawned: Cell<bool>,
     broadcast_id: u64,
     /// `STABLE-VARIANT-ID` of the variant this runtime serves; names its
@@ -235,10 +235,52 @@ pub struct StreamRuntime {
     /// orientation.
     variant_kind: VariantKind,
     metrics: Rc<StreamMetrics>,
-    /// Lanes attached to this runtime across every connection. A watch-only
-    /// runtime lives until the last one detaches; a recording keeps it either
-    /// way.
-    viewers: Cell<u32>,
+}
+
+/// The consumers of one pipeline. They are one value because removal is one
+/// question: a runtime goes away exactly when both are gone and the channel is
+/// not wanted.
+#[derive(Default)]
+struct Consumers {
+    /// Lanes attached to this runtime across every connection.
+    viewers: u32,
+    /// The disk recorder while this pipeline is recording.
+    recording: Option<Recorder>,
+}
+
+impl Consumers {
+    const fn empty(&self) -> bool {
+        self.viewers == 0 && self.recording.is_none()
+    }
+
+    const fn viewers(&self) -> u32 {
+        self.viewers
+    }
+
+    const fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    const fn attach(&mut self) {
+        self.viewers = self.viewers.saturating_add(1);
+    }
+
+    const fn detach(&mut self) -> u32 {
+        self.viewers = self.viewers.saturating_sub(1);
+        self.viewers
+    }
+
+    const fn set_viewers(&mut self, viewers: u32) {
+        self.viewers = viewers;
+    }
+
+    const fn take_recording(&mut self) -> Option<Recorder> {
+        self.recording.take()
+    }
+
+    fn set_recording(&mut self, recorder: Recorder) {
+        self.recording = Some(recorder);
+    }
 }
 
 struct Recorder {
@@ -248,7 +290,7 @@ struct Recorder {
 
 impl StreamRuntime {
     fn is_recording(&self) -> bool {
-        self.recording.borrow().is_some()
+        self.consumers.borrow().is_recording()
     }
 
     /// Everything a media lane needs to read this pipeline: the registration
@@ -268,7 +310,7 @@ impl StreamRuntime {
         self.dvr.stop();
         self.reader_wake.wake();
         self.registration.borrow_mut().take();
-        if let Some(recording) = self.recording.borrow_mut().take() {
+        if let Some(recording) = self.consumers.borrow_mut().take_recording() {
             recording.disk.stop();
         }
     }
@@ -813,13 +855,12 @@ impl Registry {
             init,
             registration: RefCell::new(Some(registration)),
             reader_wake,
-            recording: RefCell::new(None),
+            consumers: RefCell::new(Consumers::default()),
             dvr_spawned: Cell::new(false),
             broadcast_id: data.broadcast_id,
             variant: variant.id.clone(),
             variant_kind: variant.kind.clone(),
             metrics,
-            viewers: Cell::new(0),
         });
 
         if record {
@@ -880,7 +921,10 @@ impl Registry {
         })
         .detach();
 
-        *runtime.recording.borrow_mut() = Some(Recorder { disk, metrics });
+        runtime
+            .consumers
+            .borrow_mut()
+            .set_recording(Recorder { disk, metrics });
         info!(
             login = %runtime.login,
             quality = runtime.key.quality.as_deref().unwrap_or("<first>"),
@@ -949,7 +993,7 @@ impl Registry {
     }
 
     fn stop_recording(&self, runtime: &Rc<StreamRuntime>) {
-        let Some(recording) = runtime.recording.borrow_mut().take() else {
+        let Some(recording) = runtime.consumers.borrow_mut().take_recording() else {
             return;
         };
         recording.disk.stop();
@@ -981,7 +1025,7 @@ impl Registry {
             self.stop_recording(&sibling);
             // The primary recording is the only owner of that quality, but a
             // lane watching it directly keeps its pipeline alive.
-            if sibling.viewers.get() == 0 {
+            if sibling.consumers.borrow().viewers() == 0 {
                 self.remove_runtime(&key);
             }
         }
@@ -1116,7 +1160,7 @@ impl Registry {
     /// this for a lane it does not already hold.
     pub async fn attach(&self, key: &StreamKey) -> Result<Rc<StreamRuntime>, RpcError> {
         if let Some(runtime) = self.runtime(key) {
-            runtime.viewers.set(runtime.viewers.get().saturating_add(1));
+            runtime.consumers.borrow_mut().attach();
             return Ok(runtime);
         }
         let Some(login) = self.login_of(key.channel) else {
@@ -1127,7 +1171,7 @@ impl Registry {
             .acquire(gate_key(&login, key.quality.as_deref()))
             .await;
         if let Some(runtime) = self.runtime(key) {
-            runtime.viewers.set(runtime.viewers.get().saturating_add(1));
+            runtime.consumers.borrow_mut().attach();
             return Ok(runtime);
         }
         // Offline is the channel's answer, not an unknown one: `login_of`
@@ -1144,7 +1188,7 @@ impl Registry {
         };
         let id = StreamId::new(data.id, key.quality.as_deref());
         let runtime = self.spawn_runtime(key, &data, variant, false);
-        runtime.viewers.set(1);
+        runtime.consumers.borrow_mut().set_viewers(1);
         self.streams.borrow_mut().insert(id, Rc::clone(&runtime));
         self.publish_pipeline(&runtime);
         info!(
@@ -1165,9 +1209,12 @@ impl Registry {
         let Some(runtime) = self.runtime(key) else {
             return;
         };
-        let viewers = runtime.viewers.get().saturating_sub(1);
-        runtime.viewers.set(viewers);
-        if viewers > 0 || runtime.is_recording() || self.wanted(&runtime.login) {
+        let released = {
+            let mut consumers = runtime.consumers.borrow_mut();
+            consumers.detach();
+            consumers.empty()
+        };
+        if !released || self.wanted(&runtime.login) {
             return;
         }
         info!(
@@ -1203,7 +1250,7 @@ impl Registry {
             self.stop_recording(&runtime);
             // The recording is what a monitor owns; a lane is another consumer
             // and keeps the runtime until it detaches.
-            if runtime.viewers.get() > 0 {
+            if !runtime.consumers.borrow().empty() {
                 continue;
             }
             self.remove_runtime_id(&id, &runtime.key);
@@ -1227,12 +1274,9 @@ impl Registry {
             .map(|(id, runtime)| (id.clone(), Rc::clone(runtime)))
             .collect();
         for (id, runtime) in entries {
-            if runtime.is_recording() {
-                continue;
-            }
-            // A lane is the consumer that keeps a watch-only runtime alive; the
-            // broadcast ending is the client's cue to close it.
-            if runtime.viewers.get() > 0 {
+            // A recording is stopped through the scheduler's ENDLIST, and a
+            // lane is the client's cue to close; either keeps the runtime.
+            if !runtime.consumers.borrow().empty() {
                 continue;
             }
             self.remove_runtime_id(&id, &runtime.key);
@@ -1253,7 +1297,7 @@ impl Registry {
             return;
         };
         self.stop_recording(&runtime);
-        if !force && runtime.viewers.get() > 0 {
+        if !force && runtime.consumers.borrow().viewers() > 0 {
             // A lane is watching: `force` is what disconnects viewers, so
             // without it the pipeline outlives its recording.
             return;
@@ -1285,15 +1329,19 @@ impl Registry {
         let Some(runtime) = self.runtime(key) else {
             return;
         };
-        runtime.recording.borrow_mut().take();
+        runtime.consumers.borrow_mut().take_recording();
+        let (released, viewers) = {
+            let consumers = runtime.consumers.borrow();
+            (consumers.empty(), consumers.viewers())
+        };
         info!(
             login = %runtime.login,
             quality = key.quality.as_deref().unwrap_or("<first>"),
-            viewers = runtime.viewers.get(),
+            viewers,
             "daemon: recording finished"
         );
         // The recording was one consumer; a lane is another.
-        if runtime.viewers.get() > 0 {
+        if !released {
             self.publish_pipeline(&runtime);
             return;
         }
@@ -1366,10 +1414,9 @@ impl Registry {
         } else {
             PipelineState::Starting
         };
-        let recording = runtime.recording.borrow();
-        let disk = recording
-            .as_ref()
-            .map(|recording| DiskView::from(&*recording.metrics));
+        let consumers = runtime.consumers.borrow();
+        let recording = consumers.recording.as_ref();
+        let disk = recording.map(|recording| DiskView::from(&*recording.metrics));
         PipelineView {
             key: runtime.key.clone(),
             title: runtime.title.clone(),
@@ -1377,7 +1424,7 @@ impl Registry {
             state,
             pinned: recording.is_some() || self.wanted(&runtime.login),
             recording: recording.is_some(),
-            sessions: runtime.viewers.get(),
+            sessions: consumers.viewers(),
             position_ms: live_edge_ms,
             live_edge_ms,
             segment_tail: metrics.segment_tail.get(),
@@ -1422,8 +1469,11 @@ impl Registry {
     #[must_use]
     pub fn disk_view(&self, key: &StreamKey) -> Option<DiskView> {
         let runtime = self.runtime(key)?;
-        let recording = runtime.recording.borrow();
-        let metrics = recording.as_ref().map(|recording| &recording.metrics)?;
+        let consumers = runtime.consumers.borrow();
+        let metrics = consumers
+            .recording
+            .as_ref()
+            .map(|recording| &recording.metrics)?;
         Some(DiskView::from(&**metrics))
     }
 
@@ -1780,15 +1830,15 @@ mod tests {
 
             let key = StreamKey::new(7, None);
             let first = registry.attach(&key).await.expect("attach");
-            assert_eq!(first.viewers.get(), 1);
+            assert_eq!(first.consumers.borrow().viewers(), 1);
             // A second lane takes a second claim on the same runtime.
             let second = registry.attach(&key).await.expect("attach");
             assert!(Rc::ptr_eq(&first, &second));
-            assert_eq!(second.viewers.get(), 2);
+            assert_eq!(second.consumers.borrow().viewers(), 2);
             assert_eq!(registry.views().len(), 1);
 
             registry.detach(&key);
-            assert_eq!(first.viewers.get(), 1);
+            assert_eq!(first.consumers.borrow().viewers(), 1);
             assert_eq!(registry.views().len(), 1);
             registry.detach(&key);
             assert!(registry.views().is_empty(), "the last lane releases it");
