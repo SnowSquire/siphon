@@ -145,6 +145,9 @@ after the tag, so the rest of the layout is unchanged.
   skip it.  Detecting it is a TODO; the bit is clear until then).
 - No `Gap` record: a successful run/hole leaves no gap, and an unfilled hole is
   visible as a timestamp jump in the index (no records) with zeros in `segs`.
+  Ads are announced by the scheduler as an internal `SegmentMessage::Ad` (from
+  the `EXTINF` title) and force a run split even when the timestamp jump is
+  ambiguous; nothing about the ad is written to the index.
 - A run that lies entirely inside one DVR chunk, or one that is abandoned, still
   gets a `Run` marker: zero bytes and zero reserved records in the first case, the
   abandoned run's planned length in the second.  It is `complete`, so it is final,
@@ -358,7 +361,8 @@ hash-verified (there are few), so a torn map is detected rather than played.
 - **A `Gap` record**: no gaps are produced; an unfilled hole is a timestamp jump.
 - **Mapping DVR sequence numbers to live ones**: the numbering is inconsistent;
   store each source's own number and never convert.
-- **An `Ad` message**: the timestamp jump already identifies the gap, and the DVR
-  supplies its content.
+- **An `Ad` record in the index**: the timestamp jump still identifies the gap,
+  and the DVR supplies its content. The internal `SegmentMessage::Ad` is only a
+  run-split signal, not a persisted record.
 - **Waiting for DVR discovery before recording**: the live recording must start
   immediately in case no URL ever arrives.

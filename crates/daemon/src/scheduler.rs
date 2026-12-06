@@ -114,6 +114,13 @@ pub enum SegmentMessage {
         reader: Reader,
     },
     Discontinuity(),
+    /// An ad filler the live playlist never downloads. It consumes sequence
+    /// numbers and time; the recorder splits its run here so the DVR can fill
+    /// the span with the content the live path skipped.
+    Ad {
+        start_ms: u64,
+        end_ms: u64,
+    },
     /// The stream's `#EXT-X-MAP` segment, which every consumer must see before
     /// media. The disk output records it; the media lane reads its codec
     /// configuration.
@@ -638,6 +645,11 @@ impl StreamScheduler {
         });
     }
 
+    fn broadcast_ad(&mut self, start_ms: u64, end_ms: u64) {
+        self.readers
+            .retain_unordered(|reader| reader.send(SegmentMessage::Ad { start_ms, end_ms }, "ad"));
+    }
+
     async fn apply_init(&mut self, uri: &str) -> eros::Result<(), (ArenaFull, kanal::SendError)> {
         if let Some((old, _)) = &self.init {
             if old.as_str() == uri {
@@ -713,8 +725,17 @@ impl StreamScheduler {
                     return Err(Offline).union();
                 }
                 Event::Media(media) => {
-                    // Ads consume sequence numbers but are never downloaded.
-                    if media.is_ad || media.sequence < self.segment_tail {
+                    if media.sequence < self.segment_tail {
+                        continue;
+                    }
+                    // Ads consume sequence numbers and time but are never
+                    // downloaded. Announce the span before skipping it: the
+                    // recorder closes its run here, so the DVR fills the hole.
+                    if media.is_ad {
+                        self.broadcast_ad(
+                            media.timestamp_ms,
+                            media.timestamp_ms.saturating_add(media.duration_ms),
+                        );
                         continue;
                     }
 

@@ -765,9 +765,11 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     self.source = None;
                     self.anchor = [None, None];
                 }
-                // A prefetch pointer and a control-plane seek carry no media
-                // this producer owns.
-                SegmentMessage::Prefetch { .. } | SegmentMessage::Seek(_) => {}
+                // A prefetch pointer, an ad marker and a control-plane seek
+                // carry no media this producer owns.
+                SegmentMessage::Prefetch { .. }
+                | SegmentMessage::Seek(_)
+                | SegmentMessage::Ad { .. } => {}
             }
         }
         debug!(channel = self.key.channel, "media: lane producer stopped");

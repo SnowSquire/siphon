@@ -892,6 +892,21 @@ impl Disk {
                 self.pending_discontinuity = true;
                 Ok(())
             }
+            SegmentMessage::Ad { .. } => {
+                // An ad is a hole in the live timeline, not a segment. Closing
+                // the run here makes the DVR pump fetch the skipped span as
+                // content the live path never had. Keep an empty run that was
+                // just opened for a new map: its init is what the next run needs.
+                if !self.phase.promoted()
+                    && self
+                        .current_run
+                        .as_ref()
+                        .is_some_and(|run| run.first_segment.is_some())
+                {
+                    self.close_current_run().await?;
+                }
+                Ok(())
+            }
             SegmentMessage::Prefetch { .. } | SegmentMessage::Seek(_) => Ok(()),
         }
     }
