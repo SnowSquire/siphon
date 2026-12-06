@@ -991,7 +991,7 @@ impl App {
         let live_edge_ms = place.map_or(0, |place| place.position_ms);
         // The estimate starts where the daemon will actually serve, so a starved
         // check and the push rule agree with the first access unit.
-        let position_ms = point.map_or(target_ms, |point| point.pts_ms);
+        let position_ms = point.map_or(target_ms, |point| point.start_pts_ms);
         conn.lanes.open(
             key.clone(),
             playback,
@@ -1004,8 +1004,8 @@ impl App {
             conn.lanes.begin_at(
                 &key,
                 Start {
-                    sequence: point.sequence,
-                    pts_ms: point.pts_ms,
+                    sequence: point.start_sequence,
+                    pts_ms: point.start_pts_ms,
                 },
                 live_edge_ms,
                 now,
@@ -1119,16 +1119,18 @@ impl App {
         // A pipeline that retains nothing yet has no keyframe to name. The
         // answer is where it will start, and it is a clamp: the target was not
         // honored as asked.
-        let Some(point) = self.registry.seek_point(key, target_ms).await else {
-            return Ok(Response::StreamStarted(StreamStarted {
+        let started = self
+            .registry
+            .seek_point(key, target_ms)
+            .await
+            .unwrap_or_else(|| StreamStarted {
                 start_pts_ms: target_ms,
                 start_sequence: place.map_or(0, |place| place.sequence),
                 trimmed: true,
-            }));
-        };
+            });
         let start = Start {
-            sequence: point.sequence,
-            pts_ms: point.pts_ms,
+            sequence: started.start_sequence,
+            pts_ms: started.start_pts_ms,
         };
         let live_edge_ms = place.map_or(0, |place| place.position_ms);
         if !conn.lanes.begin_at(key, start, live_edge_ms, now) {
@@ -1155,11 +1157,7 @@ impl App {
         if !Self::push_lane(conn, key, now, place) {
             return Err(RpcError::Disconnected);
         }
-        Ok(Response::StreamStarted(StreamStarted {
-            start_pts_ms: point.pts_ms,
-            start_sequence: point.sequence,
-            trimmed: point.trimmed,
-        }))
+        Ok(Response::StreamStarted(started))
     }
 
     /// Writes one lane row straight to the owning connection's queue.

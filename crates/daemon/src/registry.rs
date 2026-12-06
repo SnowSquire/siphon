@@ -34,6 +34,7 @@ use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::StreamDetail;
 use siphon_shared::riffle::StreamKey;
+use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
 use tracing::Instrument;
 use tracing::debug;
@@ -203,21 +204,13 @@ pub struct LanePlace {
     pub sequence: u64,
 }
 
-/// Where a seek will actually begin.
+/// Where a seek will actually begin: the daemon's answer, in the wire type it
+/// is sent as.
 ///
 /// The daemon is GOP-accurate and the client is precise: a start is the last
 /// keyframe at or before the target, never the target itself, because trimming
 /// back to the target would remove the keyframe the target needs to decode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SeekPoint {
-    /// The keyframe's presentation time, in broadcast milliseconds.
-    pub pts_ms: u64,
-    /// The playlist sequence of the segment that holds it.
-    pub sequence: u64,
-    /// The request fell before the retained window, so the start is a clamp
-    /// forward and the client has to expect a jump.
-    pub trimmed: bool,
-}
+pub type SeekPoint = StreamStarted;
 
 impl StreamId {
     fn new(channel: u64, quality: Option<&str>) -> Self {
@@ -409,9 +402,9 @@ pub async fn seek_point(
             continue;
         };
         if let Some(pts_ms) = source.seek_keyframe(segment.meta.start_ms, target_ms) {
-            return Some(SeekPoint {
-                pts_ms,
-                sequence: segment.meta.sequence,
+            return Some(StreamStarted {
+                start_pts_ms: pts_ms,
+                start_sequence: segment.meta.sequence,
                 trimmed,
             });
         }
@@ -420,9 +413,9 @@ pub async fn seek_point(
     // Nothing retained could be demuxed: the window is a single segment that is
     // still arriving, or its bytes are unusable. Its start is the best answer,
     // and it is a clamp, so the client expects to jump.
-    Some(SeekPoint {
-        pts_ms: target_ms,
-        sequence: oldest.meta.sequence,
+    Some(StreamStarted {
+        start_pts_ms: target_ms,
+        start_sequence: oldest.meta.sequence,
         trimmed: true,
     })
 }
@@ -1639,11 +1632,14 @@ mod tests {
         ];
 
         let point = run(seek_point(&window, None, 2_000, &wakes)).expect("the window answers");
-        assert_eq!(point.sequence, 2);
+        assert_eq!(point.start_sequence, 2);
         assert!(!point.trimmed);
         // Both fixtures open with an IDR, and the segment's first video access
         // unit is where the playlist says the segment starts.
-        assert_eq!(point.pts_ms, 2_000, "the second segment's first keyframe");
+        assert_eq!(
+            point.start_pts_ms, 2_000,
+            "the second segment's first keyframe"
+        );
     }
 
     /// A target older than the retained window is clamped forward to its oldest
@@ -1664,14 +1660,14 @@ mod tests {
 
         let point = run(seek_point(&window, None, 500, &wakes)).expect("the window answers");
         assert!(point.trimmed, "the request was not honored as asked");
-        assert_eq!(point.sequence, 7, "the oldest retained segment");
-        assert_eq!(point.pts_ms, 10_000, "its first keyframe");
+        assert_eq!(point.start_sequence, 7, "the oldest retained segment");
+        assert_eq!(point.start_pts_ms, 10_000, "its first keyframe");
 
         // The window's front itself is inside the window: no clamp.
         let point = run(seek_point(&window, None, 10_000, &wakes)).expect("the window answers");
         assert!(!point.trimmed);
-        assert_eq!(point.sequence, 7);
-        assert_eq!(point.pts_ms, 10_000);
+        assert_eq!(point.start_sequence, 7);
+        assert_eq!(point.start_pts_ms, 10_000);
     }
 
     /// An fMP4 seek reads the map and the segment through the demuxer, so the
@@ -1697,8 +1693,8 @@ mod tests {
         let window = [retained(spooled(&arena, &wakes, &bytes), 1, 0, 10_000)];
         let point =
             run(seek_point(&window, Some(&map), 3_000, &wakes)).expect("the window answers");
-        assert_eq!(point.sequence, 1);
-        assert_eq!(point.pts_ms, expected);
+        assert_eq!(point.start_sequence, 1);
+        assert_eq!(point.start_pts_ms, expected);
         assert!(!point.trimmed);
     }
 
