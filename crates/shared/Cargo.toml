@@ -10,14 +10,15 @@ license.workspace = true
 publish = false
 
 [dependencies]
+aws-lc-rs = { workspace = true }
 compio = { workspace = true, features = ["fs", "net", "time"] }
 compio-quic = "0.8.2"
 dirs = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 kanal = { workspace = true }
 postcard = { version = "1", features = ["use-std"] }
-rcgen = "0.14"
-rustls = { workspace = true, features = ["ring", "std"] }
+rcgen = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs", "std", "prefer-post-quantum"] }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 thiserror = { workspace = true }

@@ -257,7 +257,7 @@ fn pin_of(cert: &CertificateDer<'_>) -> Result<String, Error> {
 /// SHA-256 of the SPKI. The hash comes from the TLS provider already in use,
 /// so there is no second digest implementation to keep right.
 fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+    let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
         .expect("the static suite is TLS 1.3");
     let digest = suite.common.hash_provider.hash(bytes);
@@ -966,7 +966,7 @@ fn server_config(
     identity: &Identity,
     trust: SharedTrust,
 ) -> Result<compio_quic::ServerConfig, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(Allowlisted {
         trust,
         algorithms: provider.signature_verification_algorithms,
@@ -1080,7 +1080,7 @@ fn client_config(
     pin: [u8; 32],
     identity: &Identity,
 ) -> Result<(compio_quic::ClientConfig, Arc<Refusal>), Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let refusal = Arc::new(Refusal::default());
     let verifier = Arc::new(Pinned {
         pin,
@@ -1569,7 +1569,8 @@ mod tests {
     fn verifier(trust: SharedTrust) -> Allowlisted {
         Allowlisted {
             trust,
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
         }
     }
 

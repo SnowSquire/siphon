@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 
 [dependencies]
+aws-lc-rs = { workspace = true }
 clap = { version = "4.6.6", features = ["derive"] }
 compio = { workspace = true, features = ["macros", "net", "fs", "time", "signal"] }
 dirs = { workspace = true }
@@ -25,7 +26,13 @@ kanal = { workspace = true }
 memchr = "2.8"
 mimalloc = "0.1.52"
 rand = "0.10.2"
-rustls = { workspace = true, features = ["ring", "logging", "std", "tls12"] }
+rustls = { workspace = true, features = [
+    "aws-lc-rs",
+    "logging",
+    "std",
+    "tls12",
+    "prefer-post-quantum",
+] }
 semver = "1"
 serde = { workspace = true }
 siphon-shared = { path = "../shared" }
@@ -34,8 +41,11 @@ sonic-rs = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json"] }
-webpki-roots = "1"
+rustls-platform-verifier = "0.7"
 xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
+
+[dev-dependencies]
+rcgen = { workspace = true }
 
 # `fcntl(F_SETPIPE_SZ)` sizes the copy pipe; the crate is already in the tree
 # through compio, so this only unlocks the feature.

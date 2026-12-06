@@ -172,11 +172,12 @@ buffers, and none exposes `unbuffered`.
    rustls TODO that has never landed; it is not a goal here.
 4. Read sizing is already solved: 64 KiB reads, same as `AsyncStream(64K)`.
 
-Testing (we must not debug handshakes against Twitch): planned, not written —
-a loopback harness running rustls's buffered `ServerConnection` against our
-client, covering handshake + ALPN, a small body, a body ≫ 16 KiB, a record split
-across socket writes, `close_notify`, abrupt EOF, a post-handshake ticket, and an
-`InsufficientSize` retry. The existing HTTP tests are plain HTTP only.
+Testing (we must not debug handshakes against Twitch): a config assertion now
+checks that `X25519MLKEM768` is the first key-exchange group, and the QUIC
+integration tests exercise a real hybrid handshake. The full loopback harness
+against our unbuffered client — handshake + ALPN, a small body, a body ≫ 16 KiB,
+a record split across socket writes, `close_notify`, abrupt EOF, a post-handshake
+ticket, and an `InsufficientSize` retry — is still planned.
 
 ## Triggers to reopen
 
@@ -190,7 +191,9 @@ upstream and the one copy is not worth chasing.
 
 ## Receipts
 
-`rustls 0.23.43` (lockfile), `ring` provider; `compio 0.19.x`.
+`rustls 0.23.43` (lockfile), `aws-lc-rs` provider with `prefer-post-quantum`
+(`X25519MLKEM768` first); `compio 0.19.x`. `ring` is still in the graph only
+through `rcgen`.
 
 - `msgs/deframer/buffers.rs` — `READ_SIZE = 4096`, resize/shrink.
 - `msgs/message/mod.rs` — `MAX_PAYLOAD`, `MAX_WIRE_SIZE`.
@@ -202,9 +205,9 @@ upstream and the one copy is not worth chasing.
 
 ## Trust store: the eMudhra case (Oct 2026)
 
-Status: **decided — stop bundling roots.** The HTTP client is to use the OS
-trust store instead of `webpki-roots`; implementation pending. The daemon↔UI
-QUIC transport keeps its own SPKI pinning, which is a different trust domain.
+Status: **implemented.** The HTTP client uses `rustls-platform-verifier` with
+the OS trust store; `webpki-roots` is gone from the daemon. The daemon↔UI QUIC
+transport keeps its own SPKI pinning, which is a different trust domain.
 
 Eight eMudhra intermediates had ECDSA P-384 keys whose scalars were small integers
 (`4, 56, 66, …`), recoverable from the public certificates in under a second. Each
@@ -245,10 +248,11 @@ pool's idle timeout is 30 s, but default TLS 1.3 session resumption skips chain
 verification, so a trust-store change takes effect on the next *full* handshake,
 not literally every reconnection.
 
-Decided: no bundled roots; use the OS trust store. Twitch pinning is not planned.
-Open: `rustls-native-certs` vs `rustls-platform-verifier` (the latter runs its
-verifier synchronously on the reactor thread), and whether any runtime blocklist
-is worth owning at all.
+Decided and implemented: `rustls-platform-verifier`, not `webpki-roots` or
+bare `rustls-native-certs`. Windows gets OS trust plus OCSP/CRL revocation;
+Linux loads the system bundle at startup and has no revocation check. Twitch
+pinning is not planned. Still open: whether any runtime blocklist is worth
+owning at all.
 
 ## Post-quantum
 
@@ -256,8 +260,9 @@ Decision: move to the `aws-lc-rs` provider and the `X25519MLKEM768` hybrid key
 share for both the HTTP client and the QUIC transport; keep dependencies in
 `[workspace.dependencies]` where more than one crate uses them.
 
-Current state is ring-only (`rustls 0.23.43`, no `aws-lc-rs` in the lock), so
-there is no PQ key exchange today. The Dec 2026 CISA/NSA/CIRG assessments say the
+Implemented for both the HTTP client and the QUIC transport: they share the
+`aws-lc-rs` provider and `X25519MLKEM768` is its first key-exchange group. The
+Dec 2026 CISA/NSA/CIRG assessments say the
 Anthropic result weakens *structured lattices* only asymptotically and does not
 compromise ML-KEM/ML-DSA at current parameters, while advances against P-256 and
 neutral-atom resource estimates have pulled Q-Day closer. That is the argument for

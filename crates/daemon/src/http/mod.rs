@@ -32,7 +32,7 @@ use http::header::CONTENT_LENGTH;
 use http::header::LOCATION;
 use http::header::TRANSFER_ENCODING;
 use rustls::ClientConfig;
-use rustls::RootCertStore;
+use rustls_platform_verifier::BuilderVerifierExt;
 use tracing::debug;
 
 use crate::constants::MAX_HEAD_BYTES as MAX_HEAD;
@@ -376,12 +376,16 @@ fn resolve(base: &Uri, location: &http::HeaderValue) -> Result<Uri, Error> {
 }
 
 fn tls_config() -> Arc<ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
+    // The OS store is the trust decision: a CA can be added or distrusted
+    // without shipping a new binary. AWS-LC is the only rustls provider with a
+    // post-quantum hybrid key share; `prefer-post-quantum` puts it first.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let _ = provider.as_ref().clone().install_default();
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("supported TLS versions")
+        .with_platform_verifier()
+        .expect("platform certificate verifier")
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)
@@ -459,6 +463,20 @@ mod tests {
         compio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(future)
+    }
+
+    #[test]
+    fn tls_config_prefers_the_hybrid_key_share() {
+        let config = tls_config();
+        let provider = config.crypto_provider();
+        assert_eq!(
+            provider
+                .kx_groups
+                .first()
+                .expect("key exchange groups")
+                .name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 
     #[test]
