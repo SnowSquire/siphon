@@ -12,18 +12,21 @@ const NAL_STAP_A: u8 = 24;
 /// Fragmentation Unit A (RFC 6184 §5.8).
 const NAL_FU_A: u8 = 28;
 
+use siphon_shared::riffle::VideoCodec;
+use siphon_shared::riffle::VideoConfig;
+
 /// The H.264 parameter sets as they arrive in the Annex B stream.
 ///
 /// This is the accumulator for `VideoConfig.extradata` (the `avcC` record is
 /// built from these), not a second video config: it keeps the raw SPS/PPS the
 /// TS demuxer sees, which fMP4 gets pre-built in its init segment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct H264Config {
+pub struct H264Params {
     pub sps: Vec<Vec<u8>>,
     pub pps: Vec<Vec<u8>>,
 }
 
-impl H264Config {
+impl H264Params {
     pub fn push(&mut self, nal: &[u8]) {
         let Some(&header) = nal.first() else {
             return;
@@ -35,17 +38,35 @@ impl H264Config {
         }
     }
 
-    /// Whether the SDP has everything it needs.
+    /// The shared codec config implied by the newest parameter sets, or `None`
+    /// while there is not yet one of each.
+    ///
+    /// `extradata` is the `avcC` record a decoder takes: version, the SPS's
+    /// profile/compatibility/level, a four-byte NAL length, then the SPS and
+    /// PPS with their lengths.
     #[must_use]
-    pub const fn is_ready(&self) -> bool {
-        !self.sps.is_empty() && !self.pps.is_empty()
-    }
-
-    /// `profile-level-id` value of the newest SPS.
-    #[must_use]
-    pub fn profile_level_id(&self) -> Option<[u8; 3]> {
+    pub fn video_config(&self, timescale: u32) -> Option<VideoConfig> {
         let sps = self.sps.last()?;
-        (sps.len() >= 4).then(|| [sps[1], sps[2], sps[3]])
+        let pps = self.pps.last()?;
+        if sps.len() < 4 {
+            return None;
+        }
+        let mut extradata = Vec::with_capacity(11 + sps.len() + pps.len());
+        extradata.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
+        extradata.extend_from_slice(&u16::try_from(sps.len()).ok()?.to_be_bytes());
+        extradata.extend_from_slice(sps);
+        extradata.push(1);
+        extradata.extend_from_slice(&u16::try_from(pps.len()).ok()?.to_be_bytes());
+        extradata.extend_from_slice(pps);
+        Some(VideoConfig {
+            codec: VideoCodec::H264,
+            extradata,
+            timescale,
+            // The decoder derives the size from the SPS; the playlist does not
+            // carry it here.
+            width: 0,
+            height: 0,
+        })
     }
 }
 
@@ -287,14 +308,20 @@ mod tests {
 
     #[test]
     fn tracks_sps_and_pps() {
-        let mut config = H264Config::default();
+        let mut config = H264Params::default();
         config.push(&[0x67, 0x64, 0x00, 0x2A, 0xAC]);
         config.push(&[0x68, 0xEE, 0x3C]);
         config.push(&[0x68, 0xEE, 0x3C]); // duplicate is ignored
-        assert!(config.is_ready());
         assert_eq!(config.sps.len(), 1);
         assert_eq!(config.pps.len(), 1);
-        assert_eq!(config.profile_level_id(), Some([0x64, 0x00, 0x2A]));
+        let video = config.video_config(90_000).expect("both parameter sets");
+        assert_eq!(
+            video.extradata,
+            [
+                1, 0x64, 0x00, 0x2A, 0xFF, 0xE1, 0x00, 0x05, 0x67, 0x64, 0x00, 0x2A, 0xAC, 1, 0x00,
+                0x03, 0x68, 0xEE, 0x3C
+            ]
+        );
     }
 
     #[test]

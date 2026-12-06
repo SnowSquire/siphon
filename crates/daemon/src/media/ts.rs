@@ -6,10 +6,11 @@
 //! one [`Sample`] per PES access unit.
 
 use siphon_shared::riffle::AudioConfig;
+use siphon_shared::riffle::VideoConfig;
 
 use crate::media::aac;
 use crate::media::h264;
-use crate::media::h264::H264Config;
+use crate::media::h264::H264Params;
 use crate::media::sample::Sample;
 use crate::media::sample::SampleStore;
 use crate::media::sample::TS_TIMESCALE;
@@ -108,7 +109,7 @@ pub struct TsDemuxer {
     video_au: Option<VideoAu>,
     /// Bytes of a TS packet split across two feed calls.
     carry: Vec<u8>,
-    video_config: H264Config,
+    h264: H264Params,
     audio_config: Option<AudioConfig>,
 }
 
@@ -129,14 +130,14 @@ impl TsDemuxer {
             audio: PesBuffer::default(),
             video_au: None,
             carry: Vec::with_capacity(TS_PACKET),
-            video_config: H264Config::default(),
+            h264: H264Params::default(),
             audio_config: None,
         }
     }
 
     #[must_use]
-    pub const fn video_config(&self) -> &H264Config {
-        &self.video_config
+    pub fn video_config(&self) -> Option<VideoConfig> {
+        self.h264.video_config(TS_TIMESCALE)
     }
 
     /// AAC configuration implied by the first ADTS header.
@@ -353,7 +354,7 @@ impl TsDemuxer {
         let nals_end = store.nals.len();
         let keyframe = h264::is_keyframe(&store.video[start..], &store.nals[nals_start..nals_end]);
         for &(nal_start, nal_end) in &store.nals[nals_start..nals_end] {
-            self.video_config
+            self.h264
                 .push(&store.video[start + nal_start..start + nal_end]);
         }
 
