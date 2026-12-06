@@ -428,7 +428,7 @@ impl RunData {
     fn origin(&self) -> Option<i64> {
         self.first_segment
             .as_ref()
-            .and_then(|record| origin_of(record.pdt_ms, u64::from(record.elapsed_ms)))
+            .and_then(|record| origin_of(record.pdt(), u64::from(record.elapsed_ms)))
     }
 }
 
@@ -500,6 +500,14 @@ struct CopyJob {
     pub(super) paths: RunPaths,
 }
 
+/// The newest live timestamp pair, and which clock its values are in.
+#[derive(Clone, Copy, Debug)]
+struct LiveEdge {
+    start_ms: u64,
+    end_ms: u64,
+    clock: Clock,
+}
+
 #[allow(clippy::struct_excessive_bools)] // a state machine, not flags of a data type
 struct Disk {
     pub(super) options: DiskOptions,
@@ -524,7 +532,7 @@ struct Disk {
     pub(super) current_run: Option<RunData>,
     pub(super) closed_runs: VecDeque<RunData>,
     pub(super) next_run: u32,
-    pub(super) live_edge: Option<(u64, u64, bool)>, // (start, end, pdt domain)
+    pub(super) live_edge: Option<LiveEdge>,
     pub(super) live_origin: Option<i64>,
     pub(super) live_open: bool,
     /// Live-playlist discontinuities waiting for the archive to reach them.
@@ -892,7 +900,7 @@ impl Disk {
                     // segment's timestamp is where the new domain starts.
                     self.pending_discontinuity = false;
                     self.discontinuities.push(DiscontinuityMark {
-                        pdt_ms: segment.meta.pdt_ms.unwrap_or(0),
+                        pdt_ms: segment.meta.pdt_ms,
                         elapsed_ms: segment.meta.start_ms,
                     });
                 }
@@ -973,17 +981,21 @@ impl Disk {
             sequence = segment.meta.sequence,
             "disk: writing live segment"
         );
-        let (pdt, elapsed) = (segment.meta.pdt_ms.unwrap_or(0), segment.meta.start_ms);
+        let (pdt, elapsed) = (segment.meta.pdt_ms, segment.meta.start_ms);
         let Some(canonical) = &mut self.canonical else {
             return Ok(());
         };
         // A promoted archive is written in playlist order, so this segment's own
         // time is the exact position of any discontinuity announced before it.
-        let clock = if pdt != 0 { Clock::Pdt } else { Clock::Elapsed };
+        let clock = if pdt.is_some() {
+            Clock::Pdt
+        } else {
+            Clock::Elapsed
+        };
         write_discontinuities(
             canonical,
             &mut self.discontinuities,
-            if pdt != 0 { pdt } else { elapsed },
+            pdt.unwrap_or(elapsed),
             clock,
             self.live_origin,
         )
@@ -1009,17 +1021,20 @@ impl Disk {
 
     /// A jump in the live timestamps means content the live playlist never
     /// carried: an ad break or a reconnect. It closes the run.
-    const fn is_gap(&self, pdt: u64, elapsed: u64) -> bool {
-        let Some((last_start, last_end, pdt_domain)) = self.live_edge else {
+    const fn is_gap(&self, pdt: Option<u64>, elapsed: u64) -> bool {
+        let Some(edge) = self.live_edge else {
             return false;
         };
-        let start = if pdt != 0 && pdt_domain { pdt } else { elapsed };
-        start > last_end.saturating_add(GAP_TOLERANCE_MS)
-            || start.saturating_add(GAP_TOLERANCE_MS) < last_start
+        let start = match (edge.clock, pdt) {
+            (Clock::Pdt, Some(pdt)) => pdt,
+            (Clock::Pdt | Clock::Elapsed, _) => elapsed,
+        };
+        start > edge.end_ms.saturating_add(GAP_TOLERANCE_MS)
+            || start.saturating_add(GAP_TOLERANCE_MS) < edge.start_ms
     }
 
     async fn write_live(&mut self, segment: Segment) -> Result<(), DiskOutputError> {
-        let pdt = segment.meta.pdt_ms.unwrap_or(0);
+        let pdt = segment.meta.pdt_ms;
         let elapsed = segment.meta.start_ms;
         let duration = segment.meta.duration_ms;
 
@@ -1079,8 +1094,16 @@ impl Disk {
         if let Some(origin) = origin_of(pdt, elapsed) {
             self.live_origin = Some(origin);
         }
-        let start = if pdt != 0 { pdt } else { elapsed };
-        self.live_edge = Some((start, start.saturating_add(duration), pdt != 0));
+        let start = pdt.unwrap_or(elapsed);
+        self.live_edge = Some(LiveEdge {
+            start_ms: start,
+            end_ms: start.saturating_add(duration),
+            clock: if pdt.is_some() {
+                Clock::Pdt
+            } else {
+                Clock::Elapsed
+            },
+        });
         Ok(())
     }
 
@@ -1693,7 +1716,7 @@ impl Disk {
         let live_has_pdt = self
             .next_unprocessed_run()
             .and_then(|run| run.first_segment.as_ref())
-            .is_some_and(|record| record.pdt_ms != 0);
+            .is_some_and(|record| record.pdt().is_some());
         if dvr_origin.is_none() || !live_has_pdt {
             if self.next_unprocessed_run().is_none() {
                 return;
@@ -1906,10 +1929,8 @@ impl Disk {
         let Some(live) = run.origin() else {
             return false;
         };
-        let Some(start_dvr) = origin_of(
-            parked.crossing.meta.pdt_ms.unwrap_or(0),
-            parked.crossing.meta.start_ms,
-        ) else {
+        let Some(start_dvr) = origin_of(parked.crossing.meta.pdt_ms, parked.crossing.meta.start_ms)
+        else {
             return false;
         };
         if (live - start_dvr).abs() > ORIGIN_TOLERANCE_MS {
@@ -1921,7 +1942,7 @@ impl Disk {
             .rev()
             .find(|chunk| chunk_time_of(chunk, clock, self.dvr_origin) <= hole_end_time);
         end_chunk
-            .and_then(|chunk| origin_of(chunk.meta.pdt_ms.unwrap_or(0), chunk.meta.start_ms))
+            .and_then(|chunk| origin_of(chunk.meta.pdt_ms, chunk.meta.start_ms))
             .is_some_and(|end_dvr| (live - end_dvr).abs() > ORIGIN_TOLERANCE_MS)
     }
 

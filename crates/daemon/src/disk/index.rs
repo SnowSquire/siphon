@@ -43,6 +43,18 @@ pub(super) struct SegmentRecord {
     pub(super) flags: u8,
 }
 
+impl SegmentRecord {
+    /// The program date time, if the playlist published one. Zero is the
+    /// record's "absent" encoding; everything above the format sees an Option.
+    pub(super) const fn pdt(&self) -> Option<u64> {
+        if self.pdt_ms == 0 {
+            None
+        } else {
+            Some(self.pdt_ms)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct InitRecord {
     pub(super) source: u8,

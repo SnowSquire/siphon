@@ -542,11 +542,11 @@ fn discontinuity_markers_are_written_when_the_archive_reaches_them() {
             let mut canonical = create_canonical(&dir, 0).await.expect("canonical");
             let mut marks = vec![
                 DiscontinuityMark {
-                    pdt_ms: 1_000,
+                    pdt_ms: Some(1_000),
                     elapsed_ms: 500,
                 },
                 DiscontinuityMark {
-                    pdt_ms: 9_000,
+                    pdt_ms: Some(9_000),
                     elapsed_ms: 8_500,
                 },
             ];

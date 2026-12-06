@@ -26,15 +26,12 @@ pub(super) struct Resume {
 /// The `time` of a live record in the selected clock.
 pub(super) fn record_time(record: &SegmentRecord, clock: Clock, live_origin: Option<i64>) -> u64 {
     match clock {
-        Clock::Pdt => {
-            if record.pdt_ms != 0 {
-                record.pdt_ms
-            } else if let Some(origin) = live_origin {
-                add_signed_signed(record.elapsed_ms.into(), origin)
-            } else {
-                record.elapsed_ms.into()
-            }
-        }
+        Clock::Pdt => record.pdt().unwrap_or_else(|| {
+            live_origin.map_or_else(
+                || record.elapsed_ms.into(),
+                |origin| add_signed_signed(record.elapsed_ms.into(), origin),
+            )
+        }),
         Clock::Elapsed => record.elapsed_ms.into(),
     }
 }
@@ -47,12 +44,8 @@ pub(super) fn record_duration(record: &SegmentRecord) -> u64 {
     u64::from(record.duration_ms)
 }
 
-pub(super) fn origin_of(pdt: u64, elapsed: u64) -> Option<i64> {
-    if pdt == 0 {
-        None
-    } else {
-        Some(i64::try_from(pdt).ok()? - i64::try_from(elapsed).ok()?)
-    }
+pub(super) fn origin_of(pdt: Option<u64>, elapsed: u64) -> Option<i64> {
+    Some(i64::try_from(pdt?).ok()? - i64::try_from(elapsed).ok()?)
 }
 
 /// Start of the DVR chunk containing `time`, i.e. where the DVR resumes after a
@@ -151,22 +144,18 @@ pub(super) type RunRecordMeta = Located<SegmentRecord>;
 /// live record whichever clock the recording settled on.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DiscontinuityMark {
-    pub(super) pdt_ms: u64,
+    pub(super) pdt_ms: Option<u64>,
     pub(super) elapsed_ms: u64,
 }
 
 impl DiscontinuityMark {
     pub(super) fn time(self, clock: Clock, live_origin: Option<i64>) -> u64 {
         match clock {
-            Clock::Pdt => {
-                if self.pdt_ms != 0 {
-                    self.pdt_ms
-                } else {
-                    live_origin.map_or(self.elapsed_ms, |origin| {
-                        add_signed(self.elapsed_ms, origin)
-                    })
-                }
-            }
+            Clock::Pdt => self.pdt_ms.unwrap_or_else(|| {
+                live_origin.map_or(self.elapsed_ms, |origin| {
+                    add_signed(self.elapsed_ms, origin)
+                })
+            }),
             Clock::Elapsed => self.elapsed_ms,
         }
     }

@@ -126,15 +126,14 @@ pub(super) async fn read_canonical(
                 match segment.source {
                     SOURCE_DVR => {
                         has_dvr = true;
-                        let end = if segment.pdt_ms != 0 {
-                            segment
-                                .pdt_ms
-                                .saturating_add(u64::from(segment.duration_ms))
-                        } else {
-                            u64::from(segment.elapsed_ms)
-                                .saturating_add(u64::from(segment.duration_ms))
-                        };
-                        if segment.pdt_ms != 0 {
+                        let end = segment.pdt().map_or_else(
+                            || {
+                                u64::from(segment.elapsed_ms)
+                                    .saturating_add(u64::from(segment.duration_ms))
+                            },
+                            |pdt| pdt.saturating_add(u64::from(segment.duration_ms)),
+                        );
+                        if segment.pdt().is_some() {
                             resume_pdt = resume_pdt.max(end);
                         } else {
                             resume_elapsed = resume_elapsed.max(end);
@@ -142,7 +141,7 @@ pub(super) async fn read_canonical(
                     }
                     SOURCE_LIVE => {
                         if live_first_pdt == 0
-                            && let Some(pdt) = (segment.pdt_ms != 0).then_some(segment.pdt_ms)
+                            && let Some(pdt) = segment.pdt()
                         {
                             live_first_pdt = pdt;
                             live_first_elapsed = segment.elapsed_ms.into();
@@ -271,8 +270,8 @@ pub(super) async fn read_canonical(
         }
     }
 
-    let live_origin =
-        (live_first_pdt != 0).then(|| origin_of(live_first_pdt, live_first_elapsed).unwrap_or(0));
+    let live_origin = (live_first_pdt != 0)
+        .then(|| origin_of(Some(live_first_pdt), live_first_elapsed).unwrap_or(0));
     // Every `Init` is top-level (a run's leading map is inserted before its
     // marker), so the last one is the map in effect at the tail. Verify them all:
     // there are few, and a torn init must not be played as garbage.
