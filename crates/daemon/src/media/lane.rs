@@ -36,7 +36,6 @@ use std::cell::RefCell;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::Poll;
-use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -69,6 +68,7 @@ use crate::scheduler::Segment;
 use crate::scheduler::SegmentMessage;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
+use crate::wake::WakeList;
 
 /// One datagram's queue priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,28 +133,6 @@ const POOL_DEPTH: usize = 64;
 /// keeps two lanes on one connection from ever sharing an id.
 pub const LANE_ID_SPAN: u64 = 1 << 40;
 
-/// One wake, like the spool's: tasks park here and the other side wakes them.
-///
-/// A list rather than one slot because several lanes' producers may be waiting
-/// for queue space on the same connection; waking only the last one to park
-/// would starve the others.
-#[derive(Default)]
-struct Wakes {
-    wakers: RefCell<Vec<Waker>>,
-}
-
-impl Wakes {
-    fn park(&self, context: &std::task::Context<'_>) {
-        self.wakers.borrow_mut().push(context.waker().clone());
-    }
-
-    fn wake_all(&self) {
-        for waker in self.wakers.borrow_mut().drain(..) {
-            waker.wake();
-        }
-    }
-}
-
 /// Buffers a sent datagram hands back, so a steady stream allocates nothing.
 #[derive(Clone, Default)]
 struct DatagramPool(Rc<RefCell<Vec<Vec<u8>>>>);
@@ -215,39 +193,7 @@ pub const PIPE_MEDIA_OUT: usize = crate::riffle::MAX_OUT / 2;
 /// The loop owns the writer, so it is the only thing that can arm a write; a
 /// bucket of media that arrived while it was parked must not wait for the next
 /// deadline. One waiter, like the client's wake, so an idle loop cannot grow it.
-#[derive(Default)]
-pub struct PipeSignal {
-    queued: Cell<bool>,
-    waker: Cell<Option<Waker>>,
-}
-
-impl PipeSignal {
-    /// A frame is queued: the loop has something to write.
-    fn signal(&self) {
-        self.queued.set(true);
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-    }
-
-    /// Resolves once a frame has been queued since the last call.
-    pub async fn wait(&self) {
-        poll_fn(|context| {
-            if self.queued.replace(false) {
-                return Poll::Ready(());
-            }
-            self.waker.set(Some(context.waker().clone()));
-            // A signal between the check above and the park would otherwise be
-            // lost; the flag is the latch, and the waker only saves a poll.
-            if self.queued.replace(false) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-    }
-}
+pub use crate::wake::CellWake as PipeSignal;
 
 /// What a datagram handed to the carrier became.
 enum Carried {
@@ -329,9 +275,9 @@ pub struct MediaSender {
     high: kanal::Sender<Vec<u8>>,
     low: kanal::Sender<Vec<u8>>,
     /// A datagram was queued: wake the sender task.
-    queued: Rc<Wakes>,
+    queued: Rc<WakeList>,
     /// The sender drained: wake the producers waiting for space.
-    space: Rc<Wakes>,
+    space: Rc<WakeList>,
     pool: DatagramPool,
     carrier: Carrier,
     stats: Rc<MediaStats>,
@@ -360,8 +306,8 @@ impl MediaSender {
     fn spawn(carrier: Carrier) -> Self {
         let (high_tx, high_rx) = kanal::bounded(QUEUE_DEPTH);
         let (low_tx, low_rx) = kanal::bounded(QUEUE_DEPTH);
-        let queued = Rc::new(Wakes::default());
-        let space = Rc::new(Wakes::default());
+        let queued = Rc::new(WakeList::default());
+        let space = Rc::new(WakeList::default());
         let pool = DatagramPool::default();
         let stats = Rc::new(MediaStats::default());
         compio::runtime::spawn(run(
@@ -482,8 +428,8 @@ fn send_priority(
 async fn run(
     high: kanal::Receiver<Vec<u8>>,
     low: kanal::Receiver<Vec<u8>>,
-    queued: Rc<Wakes>,
-    space: Rc<Wakes>,
+    queued: Rc<WakeList>,
+    space: Rc<WakeList>,
     carrier: Carrier,
     pool: DatagramPool,
     stats: Rc<MediaStats>,

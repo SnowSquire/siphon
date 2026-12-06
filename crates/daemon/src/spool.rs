@@ -37,29 +37,8 @@ use crate::arena::SlotMut;
 pub use crate::arena::SlotRef;
 pub use crate::arena::SlotView;
 use crate::constants::SEGMENT_SLOTS_MAX;
+pub use crate::wake::CellWake as ConsumerWake;
 
-pub struct ConsumerWake {
-    waker: Cell<Option<Waker>>,
-}
-
-impl ConsumerWake {
-    #[must_use]
-    pub fn new() -> Rc<Self> {
-        Rc::new(Self {
-            waker: Cell::new(None),
-        })
-    }
-
-    pub(crate) fn park(&self, context: &Context<'_>) {
-        self.waker.set(Some(context.waker().clone()));
-    }
-
-    pub(crate) fn wake(&self) {
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-    }
-}
 /// The consumers a publish must wake.
 ///
 /// One list per scheduler, allocated once; entries are weak so a consumer that
