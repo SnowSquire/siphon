@@ -760,10 +760,10 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
         };
         // Another `pair` replaced the window: this one is no longer the window
         // the daemon is looking at.
-        if current.expires_ms != opened.expires_ms {
+        if current.expires_ms() != opened.expires_ms() {
             return Err("another pairing window replaced this one".into());
         }
-        let Some(attempt) = current.attempt.as_ref() else {
+        let Some(attempt) = current.attempt().cloned() else {
             if std::time::Instant::now() >= deadline {
                 let _ = PairingWindow::close(trust.pairing());
                 println!("no client connected before the window closed");
@@ -771,11 +771,7 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         };
-        if current
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.decision.is_some())
-        {
+        if attempt.decision.is_some() {
             // Already answered (this process wrote it and is about to exit).
             return Ok(());
         }

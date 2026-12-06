@@ -606,8 +606,7 @@ async fn admit(handshake: &quic::Handshake, trust: &Trust) -> Option<Admission> 
         .filter(|window| {
             window.is_open()
                 && window
-                    .attempt
-                    .as_ref()
+                    .attempt()
                     .is_none_or(|attempt| attempt.decision.is_none())
         })?;
     match PairingWindow::record_attempt_async(trust.pairing(), &sas, &pin).await {
@@ -1074,7 +1073,9 @@ mod tests {
     /// Waits for the daemon to publish a pairing attempt, as `pair` does.
     async fn published_attempt(trust: &Trust) -> quic::PairingAttempt {
         for _ in 0..100 {
-            if let Some(attempt) = PairingWindow::read(trust.pairing()).and_then(|w| w.attempt) {
+            if let Some(attempt) =
+                PairingWindow::read(trust.pairing()).and_then(|w| w.attempt().cloned())
+            {
                 return attempt;
             }
             compio::time::sleep(Duration::from_millis(20)).await;
@@ -1659,7 +1660,7 @@ mod tests {
             assert!(
                 PairingWindow::read(daemon.trust.pairing())
                     .unwrap()
-                    .attempt
+                    .attempt()
                     .is_none_or(|attempt| attempt.decision.is_none()),
                 "nothing approved this attempt"
             );

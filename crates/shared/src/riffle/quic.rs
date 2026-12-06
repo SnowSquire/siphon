@@ -500,7 +500,7 @@ pub struct PairingAttempt {
     pub decision: Option<bool>,
 }
 
-/// A pairing window: open until `expires_ms`, for one attempt.
+/// A pairing window: open until `expires_ms`, for one attempt, or closed.
 ///
 /// This is a file rather than daemon state because the two halves are two
 /// processes. `siphon-daemon pair` creates it, the daemon's refresh reads it
@@ -510,19 +510,48 @@ pub struct PairingAttempt {
 /// get as far as a provisional connection, so an expired window is the same as
 /// no window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairingWindow {
-    /// Unix milliseconds. The window is open while this is in the future.
-    pub expires_ms: u64,
-    /// The attempt the daemon saw, once one has connected.
-    pub attempt: Option<PairingAttempt>,
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum PairingWindow {
+    /// Unix milliseconds in `expires_ms`; open while it is in the future.
+    Open {
+        expires_ms: u64,
+        /// The attempt the daemon saw, once one has connected.
+        attempt: Option<PairingAttempt>,
+    },
+    /// Closed by the operator or the daemon. The record of the attempt is kept.
+    Closed {
+        expires_ms: u64,
+        attempt: Option<PairingAttempt>,
+    },
 }
 
 impl PairingWindow {
+    #[must_use]
+    pub const fn expires_ms(&self) -> u64 {
+        match self {
+            Self::Open { expires_ms, .. } | Self::Closed { expires_ms, .. } => *expires_ms,
+        }
+    }
+
+    #[must_use]
+    pub const fn attempt(&self) -> Option<&PairingAttempt> {
+        match self {
+            Self::Open { attempt, .. } | Self::Closed { attempt, .. } => attempt.as_ref(),
+        }
+    }
+
+    const fn attempt_mut(&mut self) -> Option<&mut PairingAttempt> {
+        match self {
+            Self::Open { attempt, .. } => attempt.as_mut(),
+            Self::Closed { .. } => None,
+        }
+    }
+
     /// Opens a fresh window, replacing any previous one.
     pub fn open(path: impl Into<PathBuf>, window: Duration) -> Result<Self, Error> {
         let path = path.into();
         let expires_ms = now_ms().saturating_add(u64::try_from(window.as_millis()).unwrap_or(0));
-        let pairing = Self {
+        let pairing = Self::Open {
             expires_ms,
             attempt: None,
         };
@@ -552,7 +581,7 @@ impl PairingWindow {
         let Some(mut pairing) = Self::read(path) else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
-        pairing.set_attempt(sas, spki);
+        pairing.set_attempt(sas, spki)?;
         pairing.save(path)?;
         Ok(pairing)
     }
@@ -562,18 +591,24 @@ impl PairingWindow {
         let Some(mut pairing) = Self::read_async(path).await else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
-        pairing.set_attempt(sas, spki);
+        pairing.set_attempt(sas, spki)?;
         pairing.save_async(path).await?;
         Ok(pairing)
     }
 
-    fn set_attempt(&mut self, sas: &str, spki: &str) {
-        self.attempt = Some(PairingAttempt {
-            sas: sas.to_owned(),
-            spki: spki.to_owned(),
-            at_ms: now_ms(),
-            decision: None,
-        });
+    fn set_attempt(&mut self, sas: &str, spki: &str) -> Result<(), Error> {
+        match self {
+            Self::Open { attempt, .. } => {
+                *attempt = Some(PairingAttempt {
+                    sas: sas.to_owned(),
+                    spki: spki.to_owned(),
+                    at_ms: now_ms(),
+                    decision: None,
+                });
+                Ok(())
+            }
+            Self::Closed { .. } => Err(Error::Pairing("the pairing window is closed".to_owned())),
+        }
     }
 
     /// Records the operator's answer for one attempt.
@@ -584,7 +619,7 @@ impl PairingWindow {
         if !pairing.is_open() {
             return Err(Error::Pairing("the pairing window has expired".to_owned()));
         }
-        let Some(attempt) = pairing.attempt.as_mut() else {
+        let Some(attempt) = pairing.attempt_mut() else {
             return Err(Error::Pairing("no pairing attempt to answer".to_owned()));
         };
         if attempt.sas != sas {
@@ -597,10 +632,19 @@ impl PairingWindow {
         Ok(pairing)
     }
 
+    fn close_now(&mut self) {
+        let expires_ms = now_ms();
+        let attempt = self.attempt().cloned();
+        *self = Self::Closed {
+            expires_ms,
+            attempt,
+        };
+    }
+
     /// Ends the window now, keeping the record of what happened in it.
     pub fn close(path: &Path) -> Result<(), Error> {
         if let Some(mut pairing) = Self::read(path) {
-            pairing.expires_ms = now_ms();
+            pairing.close_now();
             pairing.save(path)?;
         }
         Ok(())
@@ -609,7 +653,7 @@ impl PairingWindow {
     /// [`Self::close`] with `compio::fs`.
     pub async fn close_async(path: &Path) -> Result<(), Error> {
         if let Some(mut pairing) = Self::read_async(path).await {
-            pairing.expires_ms = now_ms();
+            pairing.close_now();
             pairing.save_async(path).await?;
         }
         Ok(())
@@ -618,13 +662,17 @@ impl PairingWindow {
     /// Whether the window still admits an unknown key.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.expires_ms > now_ms()
+        matches!(self, Self::Open { expires_ms, .. } if *expires_ms > now_ms())
     }
 
     /// How long the window has left; zero once it has expired.
     #[must_use]
     pub fn remaining(&self) -> Duration {
-        Duration::from_millis(self.expires_ms.saturating_sub(now_ms()))
+        if self.is_open() {
+            Duration::from_millis(self.expires_ms().saturating_sub(now_ms()))
+        } else {
+            Duration::ZERO
+        }
     }
 
     /// Whether the operator approved exactly this code, while the window is
@@ -633,8 +681,7 @@ impl PairingWindow {
     pub fn approved(&self, sas: &str) -> bool {
         self.is_open()
             && self
-                .attempt
-                .as_ref()
+                .attempt()
                 .is_some_and(|attempt| attempt.decision == Some(true) && attempt.sas == sas)
     }
 
@@ -740,11 +787,10 @@ impl TrustSnapshot {
                 .filter(|window| {
                     window.is_open()
                         && window
-                            .attempt
-                            .as_ref()
+                            .attempt()
                             .is_none_or(|attempt| attempt.decision.is_none())
                 })
-                .map(|window| window.expires_ms),
+                .map(PairingWindow::expires_ms),
         }
     }
 
@@ -1894,7 +1940,10 @@ mod tests {
 
         PairingWindow::record_attempt(trust.pairing(), "ABC-123", &"ee".repeat(32))
             .expect("attempt");
-        let attempt = PairingWindow::read(trust.pairing()).expect("read").attempt;
+        let attempt = PairingWindow::read(trust.pairing())
+            .expect("read")
+            .attempt()
+            .cloned();
         assert_eq!(attempt.expect("attempt").sas, "ABC-123");
 
         PairingWindow::decide(trust.pairing(), "ABC-123", true).expect("decide");
