@@ -2,8 +2,8 @@
 //!
 //! Ported from `mediacommon/pkg/codecs/mpeg4audio` and
 //! `gortsplib/pkg/format/rtpmpeg4audio` (both MIT). The TS source carries AAC as
-//! ADTS frames; the header is stripped and the implied
-//! `AudioSpecificConfig` goes into the SDP.
+//! ADTS frames; the header is stripped and the implied `AudioSpecificConfig`
+//! becomes the shared [`AudioConfig`](siphon_shared::riffle::AudioConfig).
 
 use siphon_shared::riffle::AudioConfig;
 
@@ -164,7 +164,7 @@ pub fn packetize(raw: &[u8]) -> Vec<u8> {
     packet
 }
 
-/// Lowercase hex for the SDP `config=` value.
+/// Lowercase hex of an `AudioSpecificConfig`.
 #[must_use]
 pub fn config_hex(asc: &[u8]) -> String {
     use std::fmt::Write as _;

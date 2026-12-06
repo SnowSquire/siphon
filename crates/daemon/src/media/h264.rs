@@ -12,7 +12,11 @@ const NAL_STAP_A: u8 = 24;
 /// Fragmentation Unit A (RFC 6184 §5.8).
 const NAL_FU_A: u8 = 28;
 
-/// The parameter sets needed to build an SDP and decode from a keyframe.
+/// The H.264 parameter sets as they arrive in the Annex B stream.
+///
+/// This is the accumulator for `VideoConfig.extradata` (the `avcC` record is
+/// built from these), not a second video config: it keeps the raw SPS/PPS the
+/// TS demuxer sees, which fMP4 gets pre-built in its init segment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct H264Config {
     pub sps: Vec<Vec<u8>>,

@@ -78,7 +78,11 @@ pub enum Error {
     Unsupported(&'static str),
 }
 
-/// A track's codec record, as the Riffle `StreamConfig` wants it.
+/// A track's codec record: the sum of the two shared configs.
+///
+/// This is the one place they are combined, so "a track is both video and
+/// audio" is not representable. It is the Riffle `StreamConfig` shape, not a
+/// parallel model of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrackConfig {
     /// Video: the raw `avcC`/`hvcC` record — bit for bit what `extradata` means
@@ -615,6 +619,11 @@ fn is_keyframe(codec: VideoCodec, nal: &[u8]) -> bool {
 }
 
 /// What the demuxer needs to know about a track, copied out of its `TrackInfo`.
+///
+/// A projection, not a second model: the segment loop writes to the store while
+/// it reads the sample tables, so holding a borrow of the init segment would
+/// fight the borrow checker for no benefit. `VideoParams` is the two facts
+/// Annex B conversion needs, and nothing here outlives one `traf`.
 #[derive(Clone, Copy)]
 struct TrackParams {
     track: u32,
