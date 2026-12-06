@@ -93,7 +93,11 @@ the parser never consumes a partial frame: canceling only stops waiting, and
 the next call resumes both. Without this, a dropped TLS read discards its
 in-flight chunk (and a consumed header), the next frame is garbage, and the
 socket reconnects; a lost `subscribeResponse` also trips the 10 s confirmation
-deadline. HTTP reads keep `IO_TIMEOUT`; the upgraded WebSocket clears it and
+deadline. A non-`ok` response carries an `errorCode`: retryable ones (ERR001,
+ERR002, SUB006) stay Pending so that deadline replays the socket, SUB004 adopts
+the surviving subscription id instead of dropping its notifications, and the
+rest are marked Rejected and surfaced. HTTP reads keep `IO_TIMEOUT`; the
+upgraded WebSocket clears it and
 relies on the two-keepalive deadline above. The one-shot `record` welcome wait
 arms its own 10 s timeout, since it has no loop ticking.
 

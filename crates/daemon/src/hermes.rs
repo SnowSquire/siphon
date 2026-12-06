@@ -77,6 +77,17 @@ pub struct SubEntry {
     pub state: SubState,
 }
 
+/// `SUB004`: the topic already has a subscription, named in
+/// `existingSubscriptionId`. Adopting that id keeps its notifications mapped.
+const SUBSCRIPTION_EXISTS: &str = "SUB004";
+
+/// Server-side subscription failures worth retrying. `SUB007` is auth, and the
+/// other `SUB00x` codes are client bugs, so replaying the socket would only
+/// repeat them.
+fn retryable_subscription_error(code: &str) -> bool {
+    matches!(code, "ERR001" | "ERR002" | "SUB006")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SubState {
     Pending,
@@ -573,13 +584,13 @@ impl App {
             }
             Some("keepalive") => {}
             Some("subscribeResponse") => {
-                let Some(target) = message["subscribeResponse"]["subscription"]["id"]
+                let response = &message["subscribeResponse"];
+                let Some(target) = response["subscription"]["id"]
                     .as_str()
                     .and_then(NanoId::parse)
                 else {
                     return;
                 };
-                let ok = message["subscribeResponse"]["result"].as_str() == Some("ok");
                 let Some(topic) = self
                     .sub_ids
                     .iter()
@@ -592,18 +603,56 @@ impl App {
                     );
                     return;
                 };
-                if let Some(entry) = self.sub_ids.get_mut(&topic) {
-                    entry.state = if ok {
-                        SubState::Accepted
-                    } else {
-                        SubState::Rejected
-                    };
-                }
-                if ok {
+                let code = response["errorCode"].as_str();
+                if response["result"].as_str() == Some("ok") {
+                    if let Some(entry) = self.sub_ids.get_mut(&topic) {
+                        entry.state = SubState::Accepted;
+                    }
                     tracing::info!(target: "hermes", "subscription to {topic} accepted");
+                    self.publish_conn_health();
+                    return;
+                }
+                let detail = code.unwrap_or("no errorCode");
+                if code.is_some_and(retryable_subscription_error) {
+                    // Keep it Pending: the confirmation deadline armed when it
+                    // was sent reconnects the socket, and the welcome replay
+                    // resubscribes every topic.
+                    tracing::info!(
+                        target: "hermes",
+                        "subscription to {topic} rejected ({detail}), retrying"
+                    );
+                    self.bus.log(
+                        LogLevel::Info,
+                        "hermes",
+                        format!("subscription to {topic} rejected ({detail}), retrying"),
+                    );
+                } else if code == Some(SUBSCRIPTION_EXISTS) {
+                    // Already subscribed: adopt the surviving subscription so
+                    // its notifications keep mapping to this topic.
+                    if let Some(existing) = response["SUB004"]["existingSubscriptionId"]
+                        .as_str()
+                        .and_then(NanoId::parse)
+                        && let Some(entry) = self.sub_ids.get_mut(&topic)
+                    {
+                        entry.sub_id = existing;
+                    }
+                    if let Some(entry) = self.sub_ids.get_mut(&topic) {
+                        entry.state = SubState::Accepted;
+                    }
+                    tracing::info!(
+                        target: "hermes",
+                        "subscription to {topic} already existed ({detail}), adopted it"
+                    );
                 } else {
-                    self.impossible(&format!("subscription to {topic} rejected"), None, None);
-                    self.set_error(format!("subscription to {topic} rejected"));
+                    if let Some(entry) = self.sub_ids.get_mut(&topic) {
+                        entry.state = SubState::Rejected;
+                    }
+                    self.impossible(
+                        &format!("subscription to {topic} rejected ({detail})"),
+                        None,
+                        None,
+                    );
+                    self.set_error(format!("subscription to {topic} rejected ({detail})"));
                 }
                 self.publish_conn_health();
             }
@@ -625,11 +674,18 @@ impl App {
     }
 
     /// Subscribes a single channel's topics; used when a channel is added to an
-    /// already-live session.
+    /// already-live session. Topics already sent on this socket are skipped: a
+    /// baseline landing after `welcome` must not duplicate the replay's
+    /// subscribes (the server answers the duplicate with `SUB004`).
     pub(crate) async fn subscribe_channel(&mut self, id: u64) {
         let pairs: Vec<(NanoId, Topic)> = Topic::for_channel(id)
             .into_iter()
-            .filter_map(|topic| self.sub_ids.get(&topic).map(|entry| (entry.sub_id, topic)))
+            .filter_map(|topic| {
+                self.sub_ids
+                    .get(&topic)
+                    .filter(|entry| entry.attempt == 0)
+                    .map(|entry| (entry.sub_id, topic))
+            })
             .collect();
         self.subscribe(&pairs).await;
     }
@@ -1115,6 +1171,18 @@ mod tests {
             game_display_name(&with_display, true, Some("New Game"), "Old Game"),
             "Localized Name"
         );
+    }
+
+    #[test]
+    fn only_server_side_subscription_errors_are_retried() {
+        for code in ["ERR001", "ERR002", "SUB006"] {
+            assert!(retryable_subscription_error(code), "{code}");
+        }
+        for code in [
+            "SUB001", "SUB002", "SUB003", "SUB004", "SUB007", "UNSUB001", "REV003",
+        ] {
+            assert!(!retryable_subscription_error(code), "{code}");
+        }
     }
 
     #[test]
