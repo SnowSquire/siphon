@@ -826,6 +826,14 @@ impl TrustSnapshot {
 /// reactor resource — the verifier and the refresh both run on the one compio
 /// thread, the lock is uncontended, and it is never held across an `.await`.
 #[derive(Debug, Clone, Default)]
+/// The trust snapshot the QUIC verifier reads while the daemon replaces it.
+///
+/// This is deliberately a mutex-guarded snapshot rather than the daemon's
+/// `Watch`: the verifier is called from the QUIC handshake, which may run off
+/// the daemon thread, so the shared value must be `Sync`. The protocol is
+/// pull-based: the daemon refreshes the files on its one-second tick and calls
+/// [`replace`](Self::replace), which only publishes when the parsed snapshot
+/// actually changed. The verifier then re-reads it per handshake.
 pub struct SharedTrust(Arc<Mutex<TrustSnapshot>>);
 
 impl SharedTrust {
@@ -1971,6 +1979,20 @@ mod tests {
             "an expired window approves nothing"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The snapshot is only republished when its value changed: the tick may
+    /// re-read the same files any number of times.
+    #[test]
+    fn an_unchanged_snapshot_is_not_republished() {
+        let snapshot = TrustSnapshot::new(&[], None);
+        let shared = SharedTrust::new(snapshot.clone());
+        assert!(!shared.replace(snapshot.clone()), "same value is a no-op");
+
+        let mut changed = snapshot;
+        changed.pairing_open_until_ms = Some(now_ms() + 1_000);
+        assert!(shared.replace(changed.clone()), "a changed value publishes");
+        assert!(!shared.replace(changed), "and only once");
     }
 
     /// The verifier answers from the snapshot and the snapshot follows the
