@@ -29,21 +29,28 @@ struct VideoAu {
     dts: i64,
 }
 
+/// One PES packet being assembled, and the allocation the last one handed back.
+///
+/// `open` is the whole "is a packet active" state: a packet is either there or
+/// it is not, so there is no separate flag that could disagree with it.
 #[derive(Default)]
 struct PesBuffer {
-    active: bool,
-    data: Vec<u8>,
+    open: Option<Vec<u8>>,
+    spare: Vec<u8>,
 }
 
 impl PesBuffer {
     fn start(&mut self, data: &[u8]) {
-        self.active = true;
-        self.data.clear();
-        self.data.extend_from_slice(data);
+        let mut buffer = std::mem::take(&mut self.spare);
+        buffer.clear();
+        buffer.extend_from_slice(data);
+        self.open = Some(buffer);
     }
 
     fn append(&mut self, data: &[u8]) {
-        self.data.extend_from_slice(data);
+        if let Some(buffer) = &mut self.open {
+            buffer.extend_from_slice(data);
+        }
     }
 
     /// Take the completed PES payload as `(pts, dts, payload_start, bytes)`.
@@ -52,12 +59,7 @@ impl PesBuffer {
     /// memmove of every payload byte, and [`PesBuffer::recycle`] puts the
     /// allocation back so a stream allocates once instead of once per PES.
     fn flush(&mut self) -> Option<(i64, i64, usize, Vec<u8>)> {
-        if !self.active {
-            return None;
-        }
-        self.active = false;
-
-        let mut data = std::mem::take(&mut self.data);
+        let mut data = self.open.take()?;
         let Some((pts, dts, header_end, declared)) = parse_pes_header(&data) else {
             self.recycle(data);
             return None;
@@ -79,12 +81,13 @@ impl PesBuffer {
     /// Return a flushed buffer so the next PES reuses its allocation.
     fn recycle(&mut self, mut data: Vec<u8>) {
         data.clear();
-        self.data = data;
+        self.spare = data;
     }
 
     fn reset(&mut self) {
-        self.active = false;
-        self.data.clear();
+        if let Some(data) = self.open.take() {
+            self.recycle(data);
+        }
     }
 }
 
@@ -239,9 +242,7 @@ impl TsDemuxer {
                 Kind::Video => &mut self.video,
                 Kind::Audio => &mut self.audio,
             };
-            if buffer.active {
-                buffer.append(payload);
-            }
+            buffer.append(payload);
         }
     }
 
