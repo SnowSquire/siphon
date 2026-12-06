@@ -24,6 +24,11 @@ pub const DEFAULT_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 // release binary has no such mode, and the addresses are the flag's, not these.
 // Only the names the mock pretends to serve live here.
 
+/// Admin connections the app loop may have queued before the listener drops
+/// one. A connection that cannot be served promptly is better refused than
+/// queued; the listener logs and drops on overflow.
+pub const ACCEPT_QUEUE: usize = 64;
+
 /// The mock's segments were captured from this channel.
 #[cfg(debug_assertions)]
 pub const DEBUG_CHANNEL_TITLE: &str = "sunnys";

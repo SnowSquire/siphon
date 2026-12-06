@@ -151,6 +151,15 @@ const COPY_BLOCK: usize = 256 * 1024;
 /// the fetch tasks instead of growing the queue: the views they hold pin arena
 /// slots, and the spool's fixed slot count is the real backpressure.
 const EVENT_QUEUE: usize = 64;
+
+/// How far the disk consumer may fall behind the live playlist before it is
+/// dropped.
+///
+/// Every queued segment pins a spool, so this is the most memory a stalled
+/// recording can hold. 256 segments is minutes of broadcast: a queue that deep
+/// means the disk is gone, not slow, and ending the recording with a logged
+/// error is better than growing until the process is killed.
+const LIVE_QUEUE: usize = 256;
 /// Cap on an `EXT-X-MAP` / live init segment. Real inits are a few KiB; this is
 /// only a guard against a wrong URL returning a whole segment or a playlist.
 const MAX_INIT_BYTES: usize = 8 * 1024 * 1024;
@@ -238,7 +247,7 @@ pub fn spawn_disk_output(
     downloaders: &AsyncSender<ToDownloader>,
     add_output: Option<&Sender<ConsumerRegistration>>,
 ) -> DiskOutput {
-    let (live_tx, live_rx) = kanal::unbounded();
+    let (live_tx, live_rx) = kanal::bounded(LIVE_QUEUE);
     let (stop_tx, stop_rx) = kanal::bounded(1);
     let (done_tx, done_rx) = kanal::bounded(1);
 

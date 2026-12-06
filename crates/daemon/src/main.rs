@@ -608,6 +608,11 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
             Err(error) => tracing::info!(target: "auth", "could not resolve the account: {error}"),
         }
     }
+    // Unbounded by design: every producer is a job already in flight (one
+    // connect, one baseline, one save or update at a time, one timeout per
+    // subscription, one avatar per channel), and the app loop drains this on
+    // every pass. A bound would have to drop completions, which loses state; a
+    // few boxes queued is the lesser cost.
     let (jobs_tx, jobs_rx) = kanal::unbounded();
     let registry = Registry::new(
         Rc::clone(&client),
@@ -637,7 +642,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         error!(%error, "failed to write the daemon pid file");
     }
 
-    let (accept_tx, accept_rx) = kanal::unbounded();
+    let (accept_tx, accept_rx) = kanal::bounded(constants::ACCEPT_QUEUE);
     let mut trust = None;
     let mut trust_shared = siphon_shared::riffle::quic::SharedTrust::default();
     if !args.no_admin {

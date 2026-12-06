@@ -18,6 +18,7 @@ use compio::io::AsyncRead;
 use compio::io::AsyncWrite;
 use futures_util::FutureExt as _;
 use kanal::AsyncReceiver;
+use kanal::AsyncSender;
 use kanal::Sender;
 use thiserror::Error;
 
@@ -69,6 +70,18 @@ pub enum ClientEvent {
 }
 
 type Pending = Rc<RefCell<HashMap<u64, Sender<Result<Response, RpcError>>>>>;
+
+/// Updates the connection task may queue for its consumer.
+///
+/// Bounded so a slow consumer stops the socket read instead of growing the
+/// queue. Sends wait rather than drop: a lost `Update` desynchronizes the UI,
+/// and a lost `Snapshot` is the resync itself.
+const EVENT_QUEUE: usize = 512;
+
+/// Decoded media frames waiting for the assembler. Media is lossy by design:
+/// a full queue drops the frame and the receiver expires the incomplete
+/// object.
+const MEDIA_QUEUE: usize = 64;
 
 /// What the UI writes and the connection task drains.
 struct Outbox {
@@ -168,7 +181,7 @@ impl Client {
         };
         let snapshot = *snapshot;
 
-        let (events_tx, events_rx) = kanal::unbounded();
+        let (events_tx, events_rx) = kanal::bounded(EVENT_QUEUE);
         let pending: Pending = Rc::new(RefCell::new(HashMap::new()));
         let out = Rc::new(Outbox {
             queue: RefCell::new(VecDeque::new()),
@@ -180,7 +193,7 @@ impl Client {
         // The assembler is its own task, and a media burst must never hold up
         // a control event behind it.
         let (frames_tx, frames) = if datagrams.is_none() {
-            let (tx, rx) = kanal::unbounded();
+            let (tx, rx) = kanal::bounded(MEDIA_QUEUE);
             (Some(tx), Some(rx.to_async()))
         } else {
             (None, None)
@@ -188,7 +201,15 @@ impl Client {
         let task_pending = Rc::clone(&pending);
         let task_out = Rc::clone(&out);
         compio::runtime::spawn(async move {
-            drive(stream, reader, task_out, task_pending, events_tx, frames_tx).await;
+            drive(
+                stream,
+                reader,
+                task_out,
+                task_pending,
+                events_tx.to_async(),
+                frames_tx,
+            )
+            .await;
         })
         .detach();
 
@@ -345,7 +366,7 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
     mut reader: FrameReader,
     out: Rc<Outbox>,
     pending: Pending,
-    events: Sender<ClientEvent>,
+    events: AsyncSender<ClientEvent>,
     frames: Option<Sender<Frame>>,
 ) {
     loop {
@@ -381,10 +402,18 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
             }
             FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
                 Ok(ServerMessage::Update(update)) => {
-                    let _ = events.try_send(ClientEvent::Update(Box::new(update)));
+                    if events
+                        .send(ClientEvent::Update(Box::new(update)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 Ok(ServerMessage::Snapshot(snapshot)) => {
-                    let _ = events.try_send(ClientEvent::Snapshot(snapshot));
+                    if events.send(ClientEvent::Snapshot(snapshot)).await.is_err() {
+                        break;
+                    }
                 }
                 Ok(ServerMessage::Response { id, result }) => {
                     if let Some(waiter) = pending.borrow_mut().remove(&id) {

@@ -71,11 +71,7 @@ impl Consumer {
                 true
             }
             Ok(false) => {
-                warn!(
-                    reason,
-                    queued = crate::constants::MAX_CONSUMER_LAG,
-                    "dropping consumer: lagging behind"
-                );
+                warn!(reason, "dropping consumer: lagging behind");
                 let _ = self.tx.close();
                 false
             }
