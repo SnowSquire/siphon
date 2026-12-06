@@ -22,7 +22,6 @@
 #![allow(dead_code)]
 
 use std::cell::Cell;
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
@@ -49,6 +48,7 @@ use crate::utils::parse_iso8601_millis;
 use crate::utils::query_string;
 use crate::utils::random_id;
 use crate::variant::Variant;
+use crate::watch::Watch;
 
 const STREAM_METADATA_HASH: &str =
     "b57f9b910f8cd1a4659d894fe7550ccc81ec9052c01e438b290fd66a040b9b93";
@@ -243,14 +243,10 @@ impl DvrSource {
 /// The discovered DVR playlist shared by the refresh task, the media lane and
 /// the disk output.
 pub struct Dvr {
-    state: RefCell<DvrState>,
+    state: Watch<DvrState>,
     /// Set when the daemon drops the stream: the refresh task exits instead of
     /// polling a playlist nobody consumes.
     stop: Cell<bool>,
-    /// Bumped on every URL/timeline change; a watcher parks on `wake` and
-    /// compares the generation.
-    generation: Cell<Generation>,
-    wake: RefCell<Option<Rc<ConsumerWake>>>,
 }
 
 impl Dvr {
@@ -259,15 +255,13 @@ impl Dvr {
     #[must_use]
     pub fn new(url: Option<String>) -> Rc<Self> {
         Rc::new(Self {
-            state: RefCell::new(DvrState {
+            state: Watch::new(DvrState {
                 source: url.map_or(DvrSource::Undiscovered, |url| DvrSource::Discovering {
                     url,
                 }),
                 live_variant: None,
             }),
             stop: Cell::new(false),
-            generation: Cell::new(Generation::default()),
-            wake: RefCell::new(None),
         })
     }
 
@@ -284,22 +278,17 @@ impl Dvr {
     /// Subscribe to URL/timeline changes. Only the disk output needs this; the
     /// media lane's seek path reads the current snapshot on demand.
     pub fn subscribe(&self, wake: &Rc<ConsumerWake>) {
-        *self.wake.borrow_mut() = Some(Rc::clone(wake));
+        self.state.subscribe(wake);
     }
 
     /// Current change counter, for a watcher that does not need the value.
     #[must_use]
     pub const fn generation(&self) -> Generation {
-        self.generation.get()
+        self.state.generation()
     }
 
     fn changed(&self) {
-        let mut generation = self.generation.get();
-        generation.bump();
-        self.generation.set(generation);
-        if let Some(wake) = self.wake.borrow().as_ref() {
-            wake.wake();
-        }
+        self.state.changed();
     }
 
     /// Record the live variant selected by the scheduler.
