@@ -20,6 +20,15 @@ const STREAM_TYPE_H264: u8 = 0x1B;
 const STREAM_TYPE_AAC: u8 = 0x0F;
 const PTS_WRAP: i64 = 1 << 33;
 
+/// The access unit being assembled: where its bytes start in the store, and
+/// the PES timing that opened it.
+#[derive(Clone, Copy)]
+struct VideoAu {
+    start: usize,
+    pts: i64,
+    dts: i64,
+}
+
 #[derive(Default)]
 struct PesBuffer {
     active: bool,
@@ -82,16 +91,14 @@ pub struct TsDemuxer {
     audio_pid: Option<u16>,
     video: PesBuffer,
     audio: PesBuffer,
-    /// Offset in the store where the access unit under assembly starts.
+    /// The video access unit under assembly, if one is open.
     ///
-    /// Twitch's muxer does not align PES boundaries with access-unit boundaries:
-    /// a PES can begin with the tail of the previous access unit, followed by
-    /// the next access unit's AUD. The elementary stream is therefore a
-    /// continuous Annex B byte stream, split at access-unit delimiters.
-    au_start: usize,
-    video_au_active: bool,
-    video_au_pts: i64,
-    video_au_dts: i64,
+    /// Twitch's muxer does not align PES boundaries with access-unit
+    /// boundaries: a PES can begin with the tail of the previous access unit,
+    /// followed by the next access unit's AUD. The elementary stream is
+    /// therefore a continuous Annex B byte stream, split at access-unit
+    /// delimiters.
+    video_au: Option<VideoAu>,
     /// Bytes of a TS packet split across two feed calls.
     carry: Vec<u8>,
     video_config: H264Config,
@@ -113,10 +120,7 @@ impl TsDemuxer {
             audio_pid: None,
             video: PesBuffer::default(),
             audio: PesBuffer::default(),
-            au_start: 0,
-            video_au_active: false,
-            video_au_pts: 0,
-            video_au_dts: 0,
+            video_au: None,
             carry: Vec::with_capacity(TS_PACKET),
             video_config: H264Config::default(),
             audio_config: None,
@@ -140,8 +144,7 @@ impl TsDemuxer {
         self.video.reset();
         self.audio.reset();
         store.clear();
-        self.au_start = 0;
-        self.video_au_active = false;
+        self.video_au = None;
         self.carry.clear();
     }
 
@@ -305,22 +308,22 @@ impl TsDemuxer {
 
         if let Some(offset) = find_aud(payload) {
             // Bytes before the AUD finish the previous access unit.
-            if self.video_au_active {
+            if self.video_au.is_some() {
                 store.video.extend_from_slice(&payload[..offset]);
                 self.flush_video_au(store);
             }
-            self.au_start = store.video.len();
+            self.video_au = Some(VideoAu {
+                start: store.video.len(),
+                pts,
+                dts,
+            });
             store.video.extend_from_slice(&payload[offset..]);
-            self.video_au_pts = pts;
-            self.video_au_dts = dts;
-            self.video_au_active = true;
         } else {
-            if !self.video_au_active {
-                self.au_start = store.video.len();
-                self.video_au_pts = pts;
-                self.video_au_dts = dts;
-                self.video_au_active = true;
-            }
+            self.video_au.get_or_insert(VideoAu {
+                start: store.video.len(),
+                pts,
+                dts,
+            });
             store.video.extend_from_slice(payload);
         }
 
@@ -328,12 +331,11 @@ impl TsDemuxer {
     }
 
     fn flush_video_au(&mut self, store: &mut SampleStore) {
-        if !self.video_au_active {
+        let Some(au) = self.video_au.take() else {
             return;
-        }
-        self.video_au_active = false;
+        };
 
-        let start = self.au_start;
+        let start = au.start;
         if start >= store.video.len() {
             store.video.truncate(start);
             return;
@@ -366,8 +368,8 @@ impl TsDemuxer {
             video: true,
             track: 0,
             timescale: TS_TIMESCALE,
-            pts: self.video_au_pts,
-            dts: self.video_au_dts,
+            pts: au.pts,
+            dts: au.dts,
             duration: 0,
             keyframe,
             sync: true,
@@ -376,7 +378,6 @@ impl TsDemuxer {
             nals_start: first,
             nals_end,
         });
-        self.au_start = store.video.len();
     }
 
     fn flush_audio(&mut self, store: &mut SampleStore) {
