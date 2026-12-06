@@ -6,6 +6,10 @@ only setting `play` has); `recordDualFormat` asks for the second orientation.
 `index.hexpat` mirrors the format.  `mod.rs` is the
 state machine, `index.rs` the format, `plan.rs` the clock and hole arithmetic,
 `io.rs` the writers and copies, `resume.rs` the open and repair path.
+The control state is `Phase` (`Discovering` / `Dvr` / `Promoted`) crossed with
+`Live`; the DVR fetch, its stall generation and the resume cursor are grouped in
+`DvrWork` and `Resume`, so a stale timer or a half-applied resume cannot be
+represented.
 
 Goal: with a recording directory set, produce one **contiguous, ad-free archive** of a
 broadcast at `<dir>/<stream_id>/<variant>/segs` + `.../index` (debug uses stream

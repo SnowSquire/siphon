@@ -13,12 +13,7 @@ The elementary stream leaves through Riffle (`notes/riffle.md`).
   concatenates PES payloads and splits at AUD NALs; the PTS/DTS of the PES
   containing the AUD is assigned to that AU. Assuming one AU per PES drops frames
   and corrupts every later reference.
-- H.264 arrives Annex B. One segment's samples live in a `SampleStore`: one
-  growing byte buffer for every access unit and AAC frame, one flat list of NAL
-  ranges, and one list of `Sample` records into both. The demuxer appends; a
-  `Sample` is `Copy` and carries `(pts, dts, video, keyframe, byte range, nal
-  range)`. NAL ranges are relative to the sample's bytes, so packetization takes
-  `(data, nals)` unchanged.
+- H.264 arrives Annex B. One segment's samples live in `media::sample::SampleStore`, shared by the TS and fMP4 demuxers: separate video and audio byte buffers, one flat list of NAL ranges, and one list of `Sample` records into both. The demuxer appends; a `Sample` is `Copy` and carries `(track, timescale, pts, dts, duration, keyframe, sync, byte range, nal range)`. NAL ranges are relative to the sample's bytes, so packetization takes `(data, nals)` unchanged.
 - That is one allocation per segment, reused, instead of one `Vec` per access
   unit, one `Vec` per NAL list and one `Vec` per AAC frame. Allocating the access
   unit with `mem::take` also leaked a buffer per AU; the store has no such path.
