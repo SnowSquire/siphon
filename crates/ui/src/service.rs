@@ -462,4 +462,19 @@ mod tests {
             (Phase::Failed, Step::Done)
         );
     }
+
+    #[test]
+    fn a_restart_always_terminates() {
+        // An endpoint that answers forever still runs out of waits and attempts.
+        let mut phase = Phase::Stopping { waits: STOP_WAITS };
+        for _ in 0..10_000 {
+            let (next, step) = phase.step(Probe::Reachable);
+            phase = next;
+            if matches!(step, Step::Done | Step::GiveUp) {
+                assert!(matches!(phase, Phase::Running | Phase::Failed));
+                return;
+            }
+        }
+        panic!("the restart phase did not terminate");
+    }
 }
