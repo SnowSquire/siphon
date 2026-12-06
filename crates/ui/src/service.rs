@@ -55,34 +55,118 @@ pub fn ensure_running() {
 pub fn restart() {
     tracing::info!(target: "service", "restarting the daemon");
     terminate();
-    wait_closed(40);
-    if reachable() {
-        tracing::warn!(target: "service", "daemon still listening, killing by name");
-        kill_by_name();
-        wait_closed(20);
-    }
-    // A listening endpoint can linger after the process is killed, so retry the
-    // spawn until it answers.
-    for attempt in 1..=3 {
-        start();
-        for _ in 0..40 {
-            if reachable() {
+    let mut phase = Phase::Stopping { waits: STOP_WAITS };
+    loop {
+        let probe = if reachable() {
+            Probe::Reachable
+        } else {
+            Probe::Closed
+        };
+        let (next, step) = phase.step(probe);
+        phase = next;
+        match step {
+            Step::Wait => std::thread::sleep(RETRY),
+            Step::Kill => {
+                tracing::warn!(target: "service", "daemon still listening, killing by name");
+                kill_by_name();
+            }
+            Step::Start => start(),
+            Step::Done => {
                 tracing::info!(target: "service", "daemon is up");
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            Step::GiveUp => {
+                tracing::error!(target: "service", "daemon did not come up after restart");
+                return;
+            }
         }
-        tracing::warn!(target: "service", "daemon did not come up (attempt {attempt})");
     }
-    tracing::error!(target: "service", "daemon did not come up after restart");
 }
 
-fn wait_closed(iterations: usize) {
-    for _ in 0..iterations {
-        if !reachable() {
-            return;
+/// How long between probes of the daemon endpoint.
+const RETRY: Duration = Duration::from_millis(100);
+/// Probes before concluding the terminated daemon is still up.
+const STOP_WAITS: u32 = 40;
+/// Probes after the forced kill before trying to start anyway.
+const KILL_WAITS: u32 = 20;
+/// Probes per start attempt.
+const START_WAITS: u32 = 40;
+/// Start attempts before giving up.
+const START_ATTEMPTS: u32 = 3;
+
+/// One probe of the daemon's admin endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    Reachable,
+    Closed,
+}
+
+/// What the driver does after a transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Wait,
+    Kill,
+    Start,
+    Done,
+    GiveUp,
+}
+
+/// Where a daemon restart is.
+///
+/// The transitions are pure (`step`), so the retry policy is tested without
+/// spawning a process; `restart` is only the driver that performs the I/O each
+/// `Step` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The daemon answered after a start.
+    Running,
+    /// Terminated, waiting for the endpoint to close.
+    Stopping { waits: u32 },
+    /// Still up after the wait, force-killed, waiting again.
+    Killing { waits: u32 },
+    /// Spawned, waiting for the endpoint.
+    Starting { attempt: u32, waits: u32 },
+    /// Every attempt was spent.
+    Failed,
+}
+
+impl Phase {
+    /// Consume one probe and return the next phase and what to do.
+    const fn step(self, probe: Probe) -> (Self, Step) {
+        match (self, probe) {
+            (Self::Stopping { .. }, Probe::Closed) | (Self::Killing { waits: 0 }, _) => (
+                Self::Starting {
+                    attempt: 1,
+                    waits: 0,
+                },
+                Step::Start,
+            ),
+            (Self::Stopping { waits: 0 }, Probe::Reachable) => {
+                (Self::Killing { waits: KILL_WAITS }, Step::Kill)
+            }
+            (Self::Stopping { waits }, Probe::Reachable) => {
+                (Self::Stopping { waits: waits - 1 }, Step::Wait)
+            }
+            (Self::Killing { waits }, _) => (Self::Killing { waits: waits - 1 }, Step::Wait),
+            (Self::Starting { .. }, Probe::Reachable) => (Self::Running, Step::Done),
+            (Self::Starting { attempt, waits }, Probe::Closed) if waits < START_WAITS => (
+                Self::Starting {
+                    attempt,
+                    waits: waits + 1,
+                },
+                Step::Wait,
+            ),
+            (Self::Starting { attempt, .. }, Probe::Closed) if attempt < START_ATTEMPTS => (
+                Self::Starting {
+                    attempt: attempt + 1,
+                    waits: 0,
+                },
+                Step::Start,
+            ),
+            (Self::Starting { .. }, Probe::Closed) => (Self::Failed, Step::GiveUp),
+            // Running and Failed are terminal.
+            (phase, _) => (phase, Step::Done),
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -285,4 +369,97 @@ fn daemon_path() -> PathBuf {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
         .unwrap_or_else(|| PathBuf::from(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_endpoint_starts_the_daemon() {
+        assert_eq!(
+            Phase::Stopping { waits: 5 }.step(Probe::Closed),
+            (
+                Phase::Starting {
+                    attempt: 1,
+                    waits: 0
+                },
+                Step::Start
+            )
+        );
+    }
+
+    #[test]
+    fn a_live_endpoint_is_waited_out_then_killed() {
+        let (phase, step) = Phase::Stopping { waits: 1 }.step(Probe::Reachable);
+        assert_eq!((phase, step), (Phase::Stopping { waits: 0 }, Step::Wait));
+
+        let (phase, step) = phase.step(Probe::Reachable);
+        assert_eq!(
+            (phase, step),
+            (Phase::Killing { waits: KILL_WAITS }, Step::Kill)
+        );
+
+        // After the forced kill the start is tried even if the endpoint still
+        // answers: the spawn loop is what decides whether it comes up.
+        let (phase, step) = Phase::Killing { waits: 0 }.step(Probe::Reachable);
+        assert_eq!(
+            (phase, step),
+            (
+                Phase::Starting {
+                    attempt: 1,
+                    waits: 0
+                },
+                Step::Start
+            )
+        );
+    }
+
+    #[test]
+    fn a_start_succeeds_on_the_first_answer() {
+        assert_eq!(
+            Phase::Starting {
+                attempt: 2,
+                waits: 7
+            }
+            .step(Probe::Reachable),
+            (Phase::Running, Step::Done)
+        );
+    }
+
+    #[test]
+    fn a_start_retries_three_attempts_then_fails() {
+        let mut phase = Phase::Starting {
+            attempt: 1,
+            waits: 0,
+        };
+        for _ in 0..START_WAITS {
+            let (next, step) = phase.step(Probe::Closed);
+            assert_eq!(step, Step::Wait);
+            phase = next;
+        }
+        assert_eq!(
+            phase.step(Probe::Closed),
+            (
+                Phase::Starting {
+                    attempt: 2,
+                    waits: 0
+                },
+                Step::Start
+            )
+        );
+
+        assert_eq!(
+            Phase::Starting {
+                attempt: START_ATTEMPTS,
+                waits: START_WAITS
+            }
+            .step(Probe::Closed),
+            (Phase::Failed, Step::GiveUp)
+        );
+        assert_eq!(
+            Phase::Failed.step(Probe::Reachable),
+            (Phase::Failed, Step::Done)
+        );
+    }
 }
