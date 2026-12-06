@@ -593,6 +593,51 @@ enum Outcome {
     Closed,
 }
 
+/// The demuxer for the current container, the init segment it was built from,
+/// and the per-track clock offsets.
+///
+/// They change together: a new init or a container change is a new clock, so the
+/// anchors reset in the same operation that replaces the source. Keeping them in
+/// one value means a caller cannot replace one and forget the others.
+#[derive(Default)]
+struct Demux {
+    source: Option<SegmentSource>,
+    init: Option<Vec<u8>>,
+    /// Per track, the offset from the container's clock to the broadcast's.
+    anchor: [Option<i64>; 2],
+}
+
+impl Demux {
+    /// Forget the source and its clock, keeping the init.
+    fn reset(&mut self) {
+        self.source = None;
+        self.anchor = [None; 2];
+    }
+
+    /// A new init segment: the container's framing changed, so everything
+    /// derived from it is stale.
+    fn set_init(&mut self, init: Vec<u8>) {
+        self.init = Some(init);
+        self.reset();
+    }
+
+    /// A source for a different container: its clock has nothing to do with
+    /// the previous one's.
+    fn set_source(&mut self, source: SegmentSource) {
+        self.anchor = [None; 2];
+        self.source = Some(source);
+    }
+
+    const fn take_source(&mut self) -> Option<SegmentSource> {
+        self.source.take()
+    }
+
+    /// Put a source back after a feed without touching the clock.
+    fn restore(&mut self, source: SegmentSource) {
+        self.source = Some(source);
+    }
+}
+
 /// One lane's media producer.
 pub struct LaneProducer<S: Sink> {
     key: StreamKey,
@@ -601,11 +646,7 @@ pub struct LaneProducer<S: Sink> {
     sink: Rc<S>,
     stop: kanal::AsyncReceiver<()>,
 
-    /// The demuxer, which carries state across segments. Rebuilt when the
-    /// container changes or a new init segment arrives.
-    source: Option<SegmentSource>,
-    /// The fMP4 init segment, kept because a rebuild needs it.
-    init: Option<Vec<u8>>,
+    demux: Demux,
     /// A seek's start, until the segment that holds its keyframe arrives.
     start: Option<Start>,
 
@@ -621,8 +662,6 @@ pub struct LaneProducer<S: Sink> {
     /// broadcast's millisecond timeline. Taken from the first access unit of
     /// each track and kept for the life of the producer, because a track's
     /// clock runs continuously.
-    anchor: [Option<i64>; 2],
-
     wake: Rc<ConsumerWake>,
 }
 
@@ -660,14 +699,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
             stream,
             sink,
             stop: stop_rx.to_async(),
-            source: None,
-            init: None,
+            demux: Demux::default(),
             start,
             packer: Packer::for_lane(lane_id, lane.wrapping_mul(LANE_ID_SPAN), budget),
             segment: Vec::new(),
             scratch: Vec::new(),
             datagram: vec![0; budget],
-            anchor: [None, None],
             wake: consumer.wake,
         };
         compio::runtime::spawn(producer.run()).detach();
@@ -708,8 +745,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 }
                 SegmentMessage::Discontinuity() => {
                     // The timelines restart, so the anchors are stale.
-                    self.source = None;
-                    self.anchor = [None, None];
+                    self.demux.reset();
                 }
                 // A prefetch pointer, an ad marker and a control-plane seek
                 // carry no media this producer owns.
@@ -747,11 +783,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
         }
         let bytes = std::mem::take(&mut self.segment);
         debug!(bytes = bytes.len(), "media: init segment");
-        self.init = Some(bytes);
         // The sample-entry framing and the codec records are in the init
         // segment, so any source built before it is stale.
-        self.source = None;
-        self.anchor = [None, None];
+        self.demux.set_init(bytes);
     }
 
     /// Demuxes one segment and feeds its access units. `false` ends the lane.
@@ -770,22 +804,22 @@ impl<S: Sink + 'static> LaneProducer<S> {
             );
             return true;
         };
-        if self.source.as_ref().map(SegmentSource::container) != Some(container) {
-            let init = self.init.as_deref();
+        if self.demux.source.as_ref().map(SegmentSource::container) != Some(container) {
+            let init = self.demux.init.as_deref();
             match SegmentSource::new(container, init) {
-                Ok(source) => self.source = Some(source),
+                Ok(source) => self.demux.set_source(source),
                 Err(error) => {
                     warn!(%error, "media: cannot demux this segment");
                     return true;
                 }
             }
         }
-        let Some(mut source) = self.source.take() else {
+        let Some(mut source) = self.demux.take_source() else {
             return true;
         };
         if let Err(error) = source.feed(&self.segment) {
             warn!(%error, "media: segment refused");
-            self.source = Some(source);
+            self.demux.restore(source);
             return true;
         }
         // The carrier's budget is per path and moves with PMTU discovery, so it
@@ -801,7 +835,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         let outcome = self
             .feed_units(source.access_units(), meta.start_ms, align)
             .await;
-        self.source = Some(source);
+        self.demux.restore(source);
         match outcome {
             Outcome::Done => true,
             Outcome::Closed => false,
@@ -893,12 +927,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
             Track::Audio => 1,
         };
         let container_ms = unit.pts_ms();
-        let offset = if let Some(offset) = self.anchor[slot] {
+        let offset = if let Some(offset) = self.demux.anchor[slot] {
             offset
         } else {
             let offset =
                 i64::try_from(segment_ms).unwrap_or(0) - i64::try_from(container_ms).unwrap_or(0);
-            self.anchor[slot] = Some(offset);
+            self.demux.anchor[slot] = Some(offset);
             offset
         };
         let media = i64::try_from(container_ms).unwrap_or(0) + offset;
