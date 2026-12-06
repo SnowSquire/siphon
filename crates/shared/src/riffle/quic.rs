@@ -2205,4 +2205,19 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn a_closed_window_refuses_the_next_attempt() {
+        let dir = scratch("closed");
+        let trust = Trust::new(&dir);
+        PairingWindow::open(trust.pairing(), Duration::from_secs(60)).expect("open");
+        PairingWindow::close(trust.pairing()).expect("close");
+
+        assert!(
+            PairingWindow::record_attempt(trust.pairing(), "ABC-123", &"ee".repeat(32)).is_err(),
+            "a closed window takes no attempt"
+        );
+        assert!(PairingWindow::decide(trust.pairing(), "ABC-123", true).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
