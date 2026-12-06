@@ -58,7 +58,10 @@ impl PesBuffer {
         self.active = false;
 
         let mut data = std::mem::take(&mut self.data);
-        let (pts, dts, header_end, declared) = parse_pes_header(&data)?;
+        let Some((pts, dts, header_end, declared)) = parse_pes_header(&data) else {
+            self.recycle(data);
+            return None;
+        };
 
         // PES_packet_length counts everything after the length field, so the
         // whole packet ends at `6 + declared`; zero means unbounded (video).
