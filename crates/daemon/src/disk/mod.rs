@@ -419,11 +419,73 @@ impl RunData {
     }
 }
 
+/// Where a resumed recording continues: an absolute time and, when the index
+/// said which clock it is in, that clock. They are one value because applying
+/// half a resume cursor is meaningless.
+#[derive(Clone, Copy, Debug)]
+struct Resume {
+    at: u64,
+    clock: Option<Clock>,
+}
+
 struct InFlightChunk {
     pub(super) chunk: DvrSegment,
     pub(super) dst_offset: u64,
     pub(super) written: u64,
     pub(super) hasher: Xxh3,
+}
+
+/// The DVR fetch and its stall guard.
+///
+/// At most one chunk is in flight, and every progress step bumps a generation
+/// that a stall timer carries back. Keeping the three together means a stale
+/// timer can never be compared against a counter that belongs to a different
+/// fetch.
+#[derive(Default)]
+struct DvrWork {
+    in_flight: Option<InFlightChunk>,
+    generation: u64,
+    /// The generation a stall timer is armed for.
+    armed: Option<u64>,
+}
+
+impl DvrWork {
+    /// Something moved the DVR forward: the next stall timer is a new one.
+    fn progress(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.armed = None;
+    }
+
+    /// Arm a stall timer for the current generation, unless one already is.
+    /// Returns the generation to hand the timer.
+    fn arm(&mut self) -> Option<u64> {
+        if self.armed == Some(self.generation) {
+            return None;
+        }
+        self.armed = Some(self.generation);
+        Some(self.generation)
+    }
+
+    const fn is_current(&self, generation: u64) -> bool {
+        generation == self.generation
+    }
+
+    fn in_flight(&self) -> Option<&InFlightChunk> {
+        self.in_flight.as_ref()
+    }
+
+    fn in_flight_mut(&mut self) -> Option<&mut InFlightChunk> {
+        self.in_flight.as_mut()
+    }
+
+    fn take(&mut self) -> Option<InFlightChunk> {
+        self.in_flight.take()
+    }
+
+    fn start(&mut self, chunk: InFlightChunk) {
+        self.in_flight = Some(chunk);
+        self.progress();
+    }
 }
 
 struct CopyJob {
@@ -470,12 +532,9 @@ struct Disk {
     pub(super) clock: Option<Clock>,
     pub(super) dvr_origin: Option<i64>,
     pub(super) dvr_next_start_ms: u64,
-    pub(super) resume_abs: Option<u64>,
-    pub(super) resume_clock: Option<Clock>,
-    pub(super) in_flight: Option<InFlightChunk>,
+    pub(super) work: DvrWork,
+    pub(super) resume: Option<Resume>,
     pub(super) copies: Vec<CopyJob>,
-    pub(super) dvr_stall: u64,
-    pub(super) stall_armed: Option<u64>,
     pub(super) dvr_seen_url: bool,
 
     pub(super) stop: bool,
@@ -535,12 +594,9 @@ async fn run_disk(
         clock: None,
         dvr_origin: None,
         dvr_next_start_ms: 0,
-        resume_abs: None,
-        resume_clock: None,
-        in_flight: None,
+        resume: None,
         copies: Vec::new(),
-        dvr_stall: 0,
-        stall_armed: None,
+        work: DvrWork::default(),
         dvr_seen_url: false,
         stop: false,
         finished: false,
@@ -676,8 +732,10 @@ impl Disk {
         if snapshot.has_dvr {
             // DVR records: the canonical is the DVR file. Without a URL the
             // discovery deadline decides; DVR -> live is not automatic.
-            self.resume_abs = Some(snapshot.resume_abs);
-            self.resume_clock = snapshot.resume_clock;
+            self.resume = Some(Resume {
+                at: snapshot.resume_abs,
+                clock: snapshot.resume_clock,
+            });
             let canonical = open_canonical(&self.dir, &snapshot).await?;
             self.enter_dvr(canonical);
             self.dvr_seen_url = has_url;
@@ -777,7 +835,7 @@ impl Disk {
             Event::DvrUpdate => self.on_dvr_update().await?,
             Event::DiscoveryDeadline => self.on_discovery_deadline().await?,
             Event::DvrStall(generation) => {
-                if generation == self.dvr_stall {
+                if self.work.is_current(generation) {
                     self.notify_error("disk: DVR made no progress; recording stopped");
                     return Err(DiskOutputError::Io(std::io::Error::other("DVR stalled")));
                 }
@@ -788,8 +846,7 @@ impl Disk {
     }
 
     async fn on_dvr_update(&mut self) -> Result<(), DiskOutputError> {
-        self.dvr_stall = self.dvr_stall.wrapping_add(1);
-        self.stall_armed = None;
+        self.work.progress();
         if self.dvr.url().is_none() || self.dvr_seen_url {
             return Ok(());
         }
@@ -1222,7 +1279,7 @@ impl Disk {
     }
 
     async fn on_chunk_part(&mut self, view: SlotView) -> Result<(), DiskOutputError> {
-        let Some(in_flight) = &mut self.in_flight else {
+        let Some(in_flight) = self.work.in_flight_mut() else {
             return Ok(());
         };
         let len = view.as_init().len() as u64;
@@ -1240,7 +1297,7 @@ impl Disk {
     }
 
     async fn on_chunk_done(&mut self, outcome: FetchOutcome) -> Result<(), DiskOutputError> {
-        let Some(in_flight) = self.in_flight.take() else {
+        let Some(in_flight) = self.work.take() else {
             return Ok(());
         };
         let Some(canonical) = &mut self.canonical else {
@@ -1256,8 +1313,7 @@ impl Disk {
                 "disk: DVR chunk {} failed; leaving a gap",
                 in_flight.chunk.meta.sequence
             ));
-            self.dvr_stall = self.dvr_stall.wrapping_add(1);
-            self.stall_armed = None;
+            self.work.progress();
             if let Some(parked) = self.unpark()
                 && let Some(run) = self.take_run(parked.run)
             {
@@ -1326,8 +1382,7 @@ impl Disk {
             .meta
             .start_ms
             .saturating_add(in_flight.chunk.meta.duration_ms);
-        self.dvr_stall = self.dvr_stall.wrapping_add(1);
-        self.stall_armed = None;
+        self.work.progress();
         debug!(
             sequence = in_flight.chunk.meta.sequence,
             bytes = in_flight.written,
@@ -1377,7 +1432,7 @@ impl Disk {
             if !self.phase.dvr() || self.stop || self.finished {
                 return Ok(());
             }
-            if self.in_flight.is_some() {
+            if self.work.in_flight().is_some() {
                 return Ok(());
             }
             let Some(timeline) = self.dvr.snapshot() else {
@@ -1423,7 +1478,7 @@ impl Disk {
 
             // On resume the DVR continues from the last recorded chunk before the
             // new live run is considered.
-            if self.resume_abs.is_some() {
+            if self.resume.is_some() {
                 let Some(chunk) = self.next_chunk(&timeline) else {
                     self.arm_stall();
                     return Ok(());
@@ -1515,24 +1570,22 @@ impl Disk {
     }
 
     fn arm_stall(&mut self) {
-        if self.stall_armed == Some(self.dvr_stall) {
-            return;
-        }
         if !self.dvr_seen_url {
             return;
         }
-        self.stall_armed = Some(self.dvr_stall);
-        spawn_stall_timer(self.dvr_stall, self.events_tx.clone());
+        if let Some(generation) = self.work.arm() {
+            spawn_stall_timer(generation, self.events_tx.clone());
+        }
     }
 
     fn next_chunk(&self, timeline: &DvrTimeline) -> Option<DvrSegment> {
-        if let Some(resume) = self.resume_abs {
+        if let Some(resume) = self.resume {
             // Match by absolute time on resume, which survives re-chunking.
-            let clock = self.resume_clock.or(self.clock).unwrap_or(Clock::Elapsed);
+            let clock = resume.clock.or(self.clock).unwrap_or(Clock::Elapsed);
             return timeline
                 .segments
                 .iter()
-                .find(|chunk| chunk_time_of(chunk, clock, self.dvr_origin) >= resume)
+                .find(|chunk| chunk_time_of(chunk, clock, self.dvr_origin) >= resume.at)
                 .cloned();
         }
         let index = timeline
@@ -1551,10 +1604,9 @@ impl Disk {
         let Some(canonical) = &self.canonical else {
             return Ok(());
         };
-        if self.resume_abs.is_some() {
+        if let Some(resume) = self.resume.take() {
             // Only apply the resume cursor once.
-            self.resume_abs = None;
-            self.clock = self.resume_clock.or(self.clock);
+            self.clock = resume.clock.or(self.clock);
             self.dvr_next_start_ms = chunk.meta.start_ms;
         }
         if crossing {
@@ -1574,7 +1626,7 @@ impl Disk {
             }
         }
         let dst_offset = canonical.segs_end;
-        self.in_flight = Some(InFlightChunk {
+        self.work.start(InFlightChunk {
             chunk: chunk.clone(),
             dst_offset,
             written: 0,
@@ -1587,8 +1639,6 @@ impl Disk {
             self.downloaders.clone(),
             self.events_tx.clone(),
         );
-        self.dvr_stall = self.dvr_stall.wrapping_add(1);
-        self.stall_armed = None;
         Ok(())
     }
 
@@ -1633,7 +1683,7 @@ impl Disk {
             return;
         }
         let dvr_origin = (0..timeline.segments.len()).find_map(|index| timeline.origin_ms(index));
-        if let Some(clock) = self.resume_clock {
+        if let Some(clock) = self.resume.and_then(|resume| resume.clock) {
             self.clock = Some(clock);
             self.dvr_origin = dvr_origin;
             return;
@@ -1936,7 +1986,7 @@ impl Disk {
         if !self.live_open
             && self.phase.live() != Live::Draining
             && self.phase.parked().is_none()
-            && self.in_flight.is_none()
+            && self.work.in_flight().is_none()
             && self.copies.is_empty()
             && self.closed_runs.is_empty()
             && self.current_run.is_none()
