@@ -4,8 +4,6 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use eros::IntoUnion;
 use eros::ReshapeUnion;
@@ -16,11 +14,9 @@ use kanal::AsyncSender;
 use kanal::Receiver;
 use kanal::Sender;
 use thiserror::Error;
-use tracing::Level;
 use tracing::debug;
 use tracing::debug_span;
 use tracing::info;
-use tracing::span;
 use tracing::warn;
 
 use crate::arena::ArenaSet;
@@ -295,8 +291,6 @@ impl StreamScheduler {
         use crate::constants::SCHEDULER_BACKOFF_MAX as MAX_BACKOFF;
         use crate::constants::SCHEDULER_BACKOFF_MIN as MIN_BACKOFF;
 
-        let span = span!(Level::INFO, "scheduler");
-        let _ = &span;
         info!("{}", self.stream_url);
 
         let mut backoff = MIN_BACKOFF;
@@ -434,12 +428,6 @@ impl StreamScheduler {
         use crate::constants::EDGE_POLL_MIN as MIN_EDGE_POLL;
 
         let start = Instant::now();
-        let now: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let span = span!(Level::INFO, "mainloop", time = now);
-        let _ = &span;
         if let Some(metrics) = &self.metrics {
             metrics.polls.set(metrics.polls.get().saturating_add(1));
         }

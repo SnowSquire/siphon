@@ -35,9 +35,11 @@ use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::StreamDetail;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::Update;
+use tracing::Instrument;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
+use tracing::info_span;
 use tracing::warn;
 
 use crate::app::JobDone;
@@ -778,6 +780,16 @@ impl Registry {
         .with_live_window(Rc::clone(&live_window))
         .with_init_window(Rc::clone(&init))
         .with_metrics(Rc::clone(&metrics));
+        // The scheduler's own messages, and the fetch spans it creates, all
+        // carry the stream identity in the JSON log without each site having
+        // to repeat it. `.instrument`, never `enter()` held across an await.
+        let span = info_span!(
+            "stream",
+            login = %data.login,
+            channel = key.channel,
+            stream_id = key.stream_id,
+            quality = %key.quality.as_deref().unwrap_or("-"),
+        );
         // A test can serve this pipeline's consumers from fixture segments
         // instead of the playlist, so the media lane is exercised end to end
         // without an HTTP edge.
@@ -795,10 +807,10 @@ impl Registry {
                     Rc::clone(&live_window),
                 );
             }
-            None => compio::runtime::spawn(scheduler.main()).detach(),
+            None => compio::runtime::spawn(scheduler.main().instrument(span)).detach(),
         }
         #[cfg(not(all(test, not(miri))))]
-        compio::runtime::spawn(scheduler.main()).detach();
+        compio::runtime::spawn(scheduler.main().instrument(span)).detach();
 
         let runtime = Rc::new(StreamRuntime {
             key: key.clone(),

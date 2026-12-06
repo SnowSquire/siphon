@@ -5,9 +5,11 @@
 //! log lives in [`siphon_shared::riffle::state_dir`], next to nothing the user edits, and
 //! is rotated at startup so a daemon left running for weeks cannot fill a disk.
 //!
-//! A console is still a console: when stdout is a terminal the same lines are
-//! printed there too, which is what makes `cargo run -p daemon -- play` read
-//! like a normal program.
+//! The file is JSONL: one object per event, with fields flattened and the
+//! current span attached, so a stream's logs can be pulled out with `jq`.
+//! A console is still a console: when stdout is a terminal the same events are
+//! printed in the normal multi-line format, which is what makes
+//! `cargo run -p daemon -- play` read like a normal program.
 
 use std::fs::File;
 use std::io::IsTerminal as _;
@@ -18,31 +20,45 @@ use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt;
+use tracing_subscriber::prelude::*;
 
 /// A log this large is rotated to `daemon.log.old` at the next start. One
 /// generation is enough to debug a crash that came with a restart.
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Installs the subscriber: every event is appended to the log, and also
-/// printed when stdout is a terminal.
+/// Installs the subscriber: JSON events are appended to the log, and the same
+/// events are printed in full when stdout is a terminal.
 pub fn init(app_id: &str) {
     let console = std::io::stdout().is_terminal();
     let path = siphon_shared::riffle::log_path(app_id);
     let file = open(&path);
     let failed = file.is_none();
 
-    let writer = Writer {
-        file: Arc::new(Mutex::new(file)),
-        console,
-    };
     // The default is `error` only, which would make the file useless: it exists
-    // to be read back after something went wrong. Color is for a terminal; the
-    // file gets plain text so it can be grepped.
+    // to be read back after something went wrong. One filter per layer, so a
+    // `RUST_LOG` directive means the same thing in both places.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(console)
-        .with_writer(writer)
+    let file_layer = fmt::layer()
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_ansi(false)
+        .with_writer(FileWriter {
+            file: Arc::new(Mutex::new(file)),
+        })
+        .with_filter(filter.clone());
+    let console_layer = console.then(|| {
+        fmt::layer()
+            .with_ansi(true)
+            .with_writer(std::io::stdout)
+            .with_filter(filter)
+    });
+
+    tracing_subscriber::registry()
+        .with(file_layer)
+        .with(console_layer)
         .init();
 
     if failed {
@@ -63,24 +79,18 @@ fn open(path: &Path) -> Option<File> {
     File::options().create(true).append(true).open(path).ok()
 }
 
-/// Writes one line to the file, and to the console when there is one.
-struct Writer {
+/// One file per event line. The lock is held for the duration of a write, which
+/// is fine on a single-threaded reactor and keeps the file append-only.
+struct FileWriter {
     file: Arc<Mutex<Option<File>>>,
-    console: bool,
 }
 
 struct Sink<'a> {
     file: MutexGuard<'a, Option<File>>,
-    console: bool,
 }
 
 impl std::io::Write for Sink<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.console {
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(buf);
-            let _ = stdout.flush();
-        }
         // The log is best-effort: a full disk must not stop playback.
         self.file
             .as_mut()
@@ -92,13 +102,12 @@ impl std::io::Write for Sink<'_> {
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Writer {
+impl<'a> fmt::MakeWriter<'a> for FileWriter {
     type Writer = Sink<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
         Sink {
             file: self.file.lock().unwrap_or_else(PoisonError::into_inner),
-            console: self.console,
         }
     }
 }
