@@ -1221,6 +1221,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_socket_phase_carries_one_attempt_and_no_socket_until_open() {
+        let mut hermes = Hermes::Down {
+            retry_at: Instant::now(),
+            attempt: 3,
+        };
+        assert_eq!(hermes.attempt(), 3);
+        assert!(!hermes.welcomed());
+        assert!(hermes.open().is_none());
+
+        hermes = Hermes::Connecting { attempt: 4 };
+        assert_eq!(hermes.attempt(), 4);
+        assert!(hermes.open().is_none());
+    }
+
+    #[test]
     fn the_baseline_clock_runs_only_for_a_required_fetch() {
         let now = Instant::now();
         let due = Baseline::Due { at: now };
