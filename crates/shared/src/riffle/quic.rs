@@ -494,15 +494,10 @@ pub struct PairingAttempt {
     /// The client's key, waiting to be added.
     pub spki: String,
     pub at_ms: u64,
-}
-
-/// The operator's answer from `siphon-daemon pair`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairingDecision {
-    /// The attempt this answers. A decision for a different code is stale and
-    /// is ignored, so an old `y` cannot admit a later attempt.
-    pub sas: String,
-    pub approve: bool,
+    /// The operator's answer for this attempt. It lives with the attempt so an
+    /// answer can never outlive the code it answered.
+    #[serde(default)]
+    pub decision: Option<bool>,
 }
 
 /// A pairing window: open until `expires_ms`, for one attempt.
@@ -520,8 +515,6 @@ pub struct PairingWindow {
     pub expires_ms: u64,
     /// The attempt the daemon saw, once one has connected.
     pub attempt: Option<PairingAttempt>,
-    /// The operator's answer, once `pair` has asked.
-    pub decision: Option<PairingDecision>,
 }
 
 impl PairingWindow {
@@ -532,7 +525,6 @@ impl PairingWindow {
         let pairing = Self {
             expires_ms,
             attempt: None,
-            decision: None,
         };
         pairing.save(&path)?;
         Ok(pairing)
@@ -580,8 +572,8 @@ impl PairingWindow {
             sas: sas.to_owned(),
             spki: spki.to_owned(),
             at_ms: now_ms(),
+            decision: None,
         });
-        self.decision = None;
     }
 
     /// Records the operator's answer for one attempt.
@@ -589,10 +581,18 @@ impl PairingWindow {
         let Some(mut pairing) = Self::read(path) else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
-        pairing.decision = Some(PairingDecision {
-            sas: sas.to_owned(),
-            approve,
-        });
+        if !pairing.is_open() {
+            return Err(Error::Pairing("the pairing window has expired".to_owned()));
+        }
+        let Some(attempt) = pairing.attempt.as_mut() else {
+            return Err(Error::Pairing("no pairing attempt to answer".to_owned()));
+        };
+        if attempt.sas != sas {
+            return Err(Error::Pairing(
+                "the pairing attempt changed while asking".to_owned(),
+            ));
+        }
+        attempt.decision = Some(approve);
         pairing.save(path)?;
         Ok(pairing)
     }
@@ -627,12 +627,15 @@ impl PairingWindow {
         Duration::from_millis(self.expires_ms.saturating_sub(now_ms()))
     }
 
-    /// Whether the operator approved exactly this code.
+    /// Whether the operator approved exactly this code, while the window is
+    /// still open. An expired window approves nothing.
     #[must_use]
     pub fn approved(&self, sas: &str) -> bool {
-        self.decision
-            .as_ref()
-            .is_some_and(|decision| decision.approve && decision.sas == sas)
+        self.is_open()
+            && self
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.decision == Some(true) && attempt.sas == sas)
     }
 
     fn save(&self, path: &Path) -> Result<(), Error> {
@@ -734,7 +737,13 @@ impl TrustSnapshot {
         Self {
             peers: peers.iter().map(|peer| peer.spki.clone()).collect(),
             pairing_open_until_ms: window
-                .filter(|window| window.is_open() && window.decision.is_none())
+                .filter(|window| {
+                    window.is_open()
+                        && window
+                            .attempt
+                            .as_ref()
+                            .is_none_or(|attempt| attempt.decision.is_none())
+                })
                 .map(|window| window.expires_ms),
         }
     }

@@ -606,7 +606,13 @@ async fn admit(handshake: &quic::Handshake, trust: &Trust) -> Option<Admission> 
 
     let pairing = PairingWindow::read_async(trust.pairing())
         .await
-        .filter(|window| window.is_open() && window.decision.is_none())?;
+        .filter(|window| {
+            window.is_open()
+                && window
+                    .attempt
+                    .as_ref()
+                    .is_none_or(|attempt| attempt.decision.is_none())
+        })?;
     match PairingWindow::record_attempt_async(trust.pairing(), &sas, &pin).await {
         Ok(_) => info!(
             target: "rpc",
@@ -1653,8 +1659,8 @@ mod tests {
             assert!(
                 PairingWindow::read(daemon.trust.pairing())
                     .unwrap()
-                    .decision
-                    .is_none(),
+                    .attempt
+                    .is_none_or(|attempt| attempt.decision.is_none()),
                 "nothing approved this attempt"
             );
             let peers = Peers::load(daemon.trust.peers()).unwrap();
