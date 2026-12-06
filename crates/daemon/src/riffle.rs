@@ -1547,7 +1547,7 @@ mod tests {
         bytes: &[u8],
         sequence_num: u64,
         timestamp_ms: u64,
-    ) -> crate::scheduler::Segment {
+    ) -> crate::scheduler::LiveSegment {
         let wakes = crate::spool::WakeSet::new();
         let (mut writer, reader) = crate::spool::Spool::open(arena, &wakes).expect("spool");
         let mut offset = 0;
@@ -1559,7 +1559,7 @@ mod tests {
             offset += len;
         }
         drop(writer);
-        crate::scheduler::Segment {
+        crate::scheduler::LiveSegment {
             meta: SegmentMeta {
                 sequence: sequence_num,
                 start_ms: timestamp_ms,

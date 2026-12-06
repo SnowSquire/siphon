@@ -85,7 +85,7 @@ impl Consumer {
 }
 
 #[derive(Clone, Debug)]
-pub struct Segment {
+pub struct LiveSegment {
     pub meta: SegmentMeta,
     pub reader: Reader,
 }
@@ -93,8 +93,8 @@ pub struct Segment {
 #[derive(Debug)]
 #[allow(dead_code)] // consumed by the Riffle media lane
 pub enum SegmentMessage {
-    Segment(Segment),
-    Prefetch(Segment),
+    Segment(LiveSegment),
+    Prefetch(LiveSegment),
     Discontinuity(),
     /// An ad filler the live playlist never downloads. It consumes sequence
     /// numbers and time; the recorder splits its run here so the DVR can fill
@@ -114,8 +114,8 @@ pub enum SegmentMessage {
     Seek(u64),
 }
 
-impl From<Segment> for SegmentMessage {
-    fn from(value: Segment) -> Self {
+impl From<LiveSegment> for SegmentMessage {
+    fn from(value: LiveSegment) -> Self {
         Self::Segment(value)
     }
 }
@@ -187,7 +187,7 @@ async fn next_reader(
 /// `prefetch_tail >= segment_tail`; nothing outside this type writes them.
 #[derive(Default)]
 struct PlaylistWindow {
-    segments: Vec<Segment>,
+    segments: Vec<LiveSegment>,
     init: Option<(String, Reader)>,
     segment_tail: u64,
     prefetch_tail: u64,
@@ -218,7 +218,7 @@ impl PlaylistWindow {
     }
 
     /// Record a dispatched live segment, moving the cursor past it.
-    fn live(&mut self, segment: Segment) {
+    fn live(&mut self, segment: LiveSegment) {
         self.segment_tail = segment.meta.sequence + 1;
         self.prefetch_tail = self.prefetch_tail.max(self.segment_tail);
         self.segments.push(segment);
@@ -241,7 +241,7 @@ impl PlaylistWindow {
     }
 
     /// Copy the window into the mirrors other tasks read.
-    fn publish(&self, live: &RefCell<Vec<Segment>>, init: &RefCell<Option<Reader>>) {
+    fn publish(&self, live: &RefCell<Vec<LiveSegment>>, init: &RefCell<Option<Reader>>) {
         (*live.borrow_mut()).clone_from(&self.segments);
         *init.borrow_mut() = self.init.as_ref().map(|(_, reader)| reader.clone());
     }
@@ -268,7 +268,7 @@ pub struct StreamScheduler {
     /// end of the DVR playlist, the segments between there and the live edge
     /// are still in the live window; replaying them bridges the DVR lag
     /// instead of jumping to the newest live segment.
-    live_window: Rc<RefCell<Vec<Segment>>>,
+    live_window: Rc<RefCell<Vec<LiveSegment>>>,
 
     readers: Vec<Consumer>,
 
@@ -316,7 +316,7 @@ impl StreamScheduler {
     /// Share the scheduler's live playlist window with another consumer (the
     /// media lane, which bridges the DVR lag at a seek handover).
     #[must_use]
-    pub fn with_live_window(mut self, live_window: Rc<RefCell<Vec<Segment>>>) -> Self {
+    pub fn with_live_window(mut self, live_window: Rc<RefCell<Vec<LiveSegment>>>) -> Self {
         self.live_window = live_window;
         self
     }
@@ -563,7 +563,7 @@ impl StreamScheduler {
 
         let (segment, writer) = if let Some(prefetch) = prefetch {
             (
-                Segment {
+                LiveSegment {
                     meta,
                     reader: prefetch.reader,
                 },
@@ -571,7 +571,7 @@ impl StreamScheduler {
             )
         } else {
             let (writer, reader) = Spool::open(&self.arena, &self.wakes).union()?;
-            (Segment { meta, reader }, Some(writer))
+            (LiveSegment { meta, reader }, Some(writer))
         };
         self.window.live(segment.clone());
 
@@ -650,7 +650,7 @@ impl StreamScheduler {
 
         self.readers.retain_unordered(|consumer| {
             consumer.send(
-                SegmentMessage::Prefetch(Segment {
+                SegmentMessage::Prefetch(LiveSegment {
                     meta,
                     reader: reader.clone(),
                 }),

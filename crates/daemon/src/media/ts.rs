@@ -5,8 +5,9 @@
 //! AAC as ADTS. The demuxer is fed the raw bytes of each HLS segment and emits
 //! one [`Sample`] per PES access unit.
 
+use siphon_shared::riffle::AudioConfig;
+
 use crate::media::aac;
-use crate::media::aac::AudioConfig;
 use crate::media::h264;
 use crate::media::h264::H264Config;
 use crate::media::sample::Sample;

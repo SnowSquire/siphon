@@ -94,7 +94,7 @@ const DISCOVERY_PROBES: [Duration; 3] = [
 const VARIANT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DvrSegment {
+pub struct DvrChunk {
     pub meta: SegmentMeta,
     pub url: String,
     /// Index into [`DvrTimeline::maps`] for the `EXT-X-MAP` in effect.
@@ -104,7 +104,7 @@ pub struct DvrSegment {
 #[derive(Clone, Debug, Default)]
 pub struct DvrTimeline {
     /// Sorted by `start_ms`.
-    pub segments: Vec<DvrSegment>,
+    pub segments: Vec<DvrChunk>,
     /// The distinct `EXT-X-MAP` objects referenced by the segments.
     pub maps: Vec<InitMap>,
     /// End of the newest segment, in broadcast milliseconds.
@@ -151,7 +151,7 @@ impl DvrTimeline {
                 Event::Media(media) => {
                     let url = resolve_url(base_url, media.uri);
                     self.end_ms = media.meta.end_ms();
-                    self.segments.push(DvrSegment {
+                    self.segments.push(DvrChunk {
                         meta: media.meta,
                         url,
                         map: current_map,

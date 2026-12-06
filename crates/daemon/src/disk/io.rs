@@ -39,10 +39,10 @@ use super::resume::ms_u32;
 use crate::constants::DVR_SLOTS_MAX;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
-use crate::media::dvr::DvrSegment;
+use crate::media::dvr::DvrChunk;
 use crate::metrics::DiskMetrics;
 use crate::playlist::InitMap;
-use crate::scheduler::Segment;
+use crate::scheduler::LiveSegment;
 use crate::spool::ArenaSet;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
@@ -66,7 +66,7 @@ pub(super) async fn append_live_segment(
     index: &mut File,
     segs_end: &mut u64,
     index_end: &mut u64,
-    segment: Segment,
+    segment: LiveSegment,
     wake: &ConsumerWake,
     metrics: &DiskMetrics,
 ) -> Result<Option<SegmentRecord>, DiskOutputError> {
@@ -531,7 +531,7 @@ pub(super) fn spawn_copy(
 }
 
 pub(super) fn spawn_fetch(
-    chunk: DvrSegment,
+    chunk: DvrChunk,
     arena: Rc<ArenaSet>,
     wakes: Rc<WakeSet>,
     downloaders: AsyncSender<ToDownloader>,

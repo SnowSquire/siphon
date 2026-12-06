@@ -3,7 +3,7 @@
 use super::index::Located;
 use super::index::SegmentRecord;
 use super::index::add_signed;
-use crate::media::dvr::DvrSegment;
+use crate::media::dvr::DvrChunk;
 use crate::media::dvr::DvrTimeline;
 
 // Clock and hole arithmetic
@@ -56,7 +56,7 @@ pub(super) fn hole_end(
     clock: Clock,
     dvr_origin: Option<i64>,
 ) -> Option<u64> {
-    let chunk_time = |chunk: &DvrSegment| chunk_time_of(chunk, clock, dvr_origin);
+    let chunk_time = |chunk: &DvrChunk| chunk_time_of(chunk, clock, dvr_origin);
     let index = timeline
         .segments
         .partition_point(|chunk| chunk_time(chunk) <= time);
@@ -67,7 +67,7 @@ pub(super) fn hole_end(
     }
 }
 
-pub(super) fn chunk_time_of(chunk: &DvrSegment, clock: Clock, dvr_origin: Option<i64>) -> u64 {
+pub(super) fn chunk_time_of(chunk: &DvrChunk, clock: Clock, dvr_origin: Option<i64>) -> u64 {
     match clock {
         Clock::Pdt => chunk.meta.pdt_ms.unwrap_or_else(|| {
             dvr_origin.map_or(chunk.meta.start_ms, |origin| {

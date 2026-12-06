@@ -64,7 +64,7 @@ use crate::media::wire::SegmentSource;
 use crate::media::wire::Track;
 use crate::riffle::Outbound;
 use crate::scheduler::ConsumerRegistration;
-use crate::scheduler::Segment;
+use crate::scheduler::LiveSegment;
 use crate::scheduler::SegmentMessage;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
@@ -792,8 +792,8 @@ impl<S: Sink + 'static> LaneProducer<S> {
     ///
     /// `align` is the keyframe a seek starts at, when this is the segment that
     /// holds it.
-    async fn feed(&mut self, segment: Segment, align: Option<u64>) -> bool {
-        let Segment { meta, mut reader } = segment;
+    async fn feed(&mut self, segment: LiveSegment, align: Option<u64>) -> bool {
+        let LiveSegment { meta, mut reader } = segment;
         if !self.read_segment(&mut reader).await {
             return false;
         }
@@ -996,7 +996,7 @@ pub fn spawn_fixture_feed(
     receive: kanal::Receiver<ConsumerRegistration>,
     source: kanal::AsyncReceiver<SegmentMessage>,
     consumers: Rc<Cell<usize>>,
-    live_window: Rc<RefCell<Vec<Segment>>>,
+    live_window: Rc<RefCell<Vec<LiveSegment>>>,
 ) {
     compio::runtime::spawn(async move {
         let mut sinks: Vec<kanal::Sender<SegmentMessage>> = Vec::new();
@@ -1110,12 +1110,12 @@ mod tests {
         bytes: &[u8],
         sequence_num: u64,
         timestamp_ms: u64,
-    ) -> Segment {
+    ) -> LiveSegment {
         let wakes = WakeSet::new();
         let (mut writer, reader) = Spool::open(arena, &wakes).expect("spool");
         write(&mut writer, bytes);
         drop(writer);
-        Segment {
+        LiveSegment {
             meta: SegmentMeta {
                 sequence: sequence_num,
                 start_ms: timestamp_ms,

@@ -5,21 +5,13 @@
 //! ADTS frames; the header is stripped and the implied
 //! `AudioSpecificConfig` goes into the SDP.
 
+use siphon_shared::riffle::AudioConfig;
+
 /// ADTS sampling-frequency indexes. `0` marks the reserved entries.
 const SAMPLE_RATES: [u32; 16] = [
     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
     7_350, 0, 0, 0,
 ];
-
-/// One decoder configuration, as advertised in SDP and implied by every ADTS
-/// header of the stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AudioConfig {
-    pub sample_rate: u32,
-    pub channels: u8,
-    /// `AudioSpecificConfig` bytes (`config=` in the SDP fmtp line).
-    pub asc: Vec<u8>,
-}
 
 /// Header fields needed to strip an ADTS frame and describe it.
 #[derive(Clone, Debug)]
@@ -105,9 +97,10 @@ pub fn parse_adts(frame: &[u8]) -> Option<AdtsFrame> {
         header_len,
         frame_len,
         config: AudioConfig {
+            extradata: asc.to_be_bytes().to_vec(),
+            timescale: sample_rate,
             sample_rate,
             channels,
-            asc: asc.to_be_bytes().to_vec(),
         },
     })
 }
@@ -148,9 +141,10 @@ pub fn parse_asc(asc: &[u8]) -> Option<AudioConfig> {
     };
 
     Some(AudioConfig {
+        extradata: asc.to_vec(),
+        timescale: sample_rate,
         sample_rate,
         channels: u8::try_from(channels).ok()?,
-        asc: asc.to_vec(),
     })
 }
 
@@ -191,7 +185,7 @@ mod tests {
         let config = parse_asc(&[0x11, 0x90]).expect("asc");
         assert_eq!(config.sample_rate, 48_000);
         assert_eq!(config.channels, 2);
-        assert_eq!(config.asc, [0x11, 0x90]);
+        assert_eq!(config.extradata, [0x11, 0x90]);
     }
 
     /// Object type 5 is explicit SBR: the extension rate is the output rate.
@@ -235,7 +229,7 @@ mod tests {
         assert_eq!(parsed.frame_len, 100);
         assert_eq!(parsed.config.sample_rate, 48_000);
         assert_eq!(parsed.config.channels, 2);
-        assert_eq!(parsed.config.asc, [0x11, 0x90]);
+        assert_eq!(parsed.config.extradata, [0x11, 0x90]);
     }
 
     #[test]

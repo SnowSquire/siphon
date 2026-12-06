@@ -59,7 +59,7 @@ use crate::metrics::DownloaderMetrics;
 use crate::metrics::StreamMetrics;
 use crate::notify::Notifier;
 use crate::scheduler::ConsumerRegistration;
-use crate::scheduler::Segment;
+use crate::scheduler::LiveSegment;
 use crate::scheduler::StreamScheduler;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
@@ -218,7 +218,7 @@ pub struct StreamRuntime {
     dvr: Rc<Dvr>,
     client: Rc<Client>,
     wakes: Rc<WakeSet>,
-    live_window: Rc<RefCell<Vec<Segment>>>,
+    live_window: Rc<RefCell<Vec<LiveSegment>>>,
     /// The playlist's current `EXT-X-MAP` reader, shared with the scheduler: a
     /// seek into an fMP4 segment needs it to build a demuxer.
     init: Rc<RefCell<Option<Reader>>>,
@@ -369,7 +369,7 @@ impl StreamRuntime {
         // A `RefCell` borrow must not survive an await, so the window is copied
         // out first. A `Segment` is a `Reader`, which pins its slot for the
         // length of the request and nothing longer.
-        let window: Vec<Segment> = self.live_window.borrow().clone();
+        let window: Vec<LiveSegment> = self.live_window.borrow().clone();
         let init = self.init.borrow().clone();
         seek_point(&window, init.as_ref(), target_ms, &self.wakes).await
     }
@@ -391,7 +391,7 @@ impl StreamRuntime {
 /// `None` only when the window is empty, which is a pipeline that has published
 /// nothing (or is parked with no readers).
 pub async fn seek_point(
-    window: &[Segment],
+    window: &[LiveSegment],
     init: Option<&Reader>,
     target_ms: u64,
     wakes: &Rc<WakeSet>,
@@ -1639,8 +1639,8 @@ mod tests {
         sequence: u64,
         timestamp_ms: u64,
         duration_ms: u64,
-    ) -> Segment {
-        Segment {
+    ) -> LiveSegment {
+        LiveSegment {
             meta: SegmentMeta {
                 sequence,
                 start_ms: timestamp_ms,

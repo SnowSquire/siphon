@@ -118,12 +118,12 @@ use self::resume::scan_run_number;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
 use crate::media::dvr::Dvr;
-use crate::media::dvr::DvrSegment;
+use crate::media::dvr::DvrChunk;
 use crate::media::dvr::DvrTimeline;
 use crate::metrics::DiskMetrics;
 use crate::notify::Notifier;
 use crate::scheduler::ConsumerRegistration;
-use crate::scheduler::Segment;
+use crate::scheduler::LiveSegment;
 use crate::scheduler::SegmentMessage;
 use crate::spool::ArenaSet;
 use crate::spool::ConsumerWake;
@@ -335,7 +335,7 @@ struct Parked {
     pub(super) run: u32,
     /// Time the DVR resumes at once the run's hole is reserved.
     pub(super) hole_start: u64,
-    pub(super) crossing: DvrSegment,
+    pub(super) crossing: DvrChunk,
 }
 
 /// Where the recording is in its life. Combinations that would mean nothing (a
@@ -447,7 +447,7 @@ impl RunData {
 }
 
 struct InFlightChunk {
-    pub(super) chunk: DvrSegment,
+    pub(super) chunk: DvrChunk,
     pub(super) dst_offset: u64,
     pub(super) written: u64,
     pub(super) hasher: Xxh3,
@@ -991,7 +991,7 @@ impl Disk {
         }
     }
 
-    async fn write_promoted(&mut self, segment: Segment) -> Result<(), DiskOutputError> {
+    async fn write_promoted(&mut self, segment: LiveSegment) -> Result<(), DiskOutputError> {
         debug!(
             sequence = segment.meta.sequence,
             "disk: writing live segment"
@@ -1048,7 +1048,7 @@ impl Disk {
             || start.saturating_add(GAP_TOLERANCE_MS) < edge.start_ms
     }
 
-    async fn write_live(&mut self, segment: Segment) -> Result<(), DiskOutputError> {
+    async fn write_live(&mut self, segment: LiveSegment) -> Result<(), DiskOutputError> {
         let pdt = segment.meta.pdt_ms;
         let elapsed = segment.meta.start_ms;
         let duration = segment.meta.duration_ms;
@@ -1618,7 +1618,7 @@ impl Disk {
         }
     }
 
-    fn next_chunk(&self, timeline: &DvrTimeline) -> Option<DvrSegment> {
+    fn next_chunk(&self, timeline: &DvrTimeline) -> Option<DvrChunk> {
         if let Some(resume) = self.resume {
             // Match by absolute time on resume, which survives re-chunking.
             let clock = resume.clock.or(self.clock).unwrap_or(Clock::Elapsed);
@@ -1636,7 +1636,7 @@ impl Disk {
 
     async fn start_fetch(
         &mut self,
-        chunk: DvrSegment,
+        chunk: DvrChunk,
         crossing: bool,
         timeline: &DvrTimeline,
     ) -> Result<(), DiskOutputError> {
@@ -1687,7 +1687,7 @@ impl Disk {
     /// everything after it) is naturally shifted by the init size.
     async fn ensure_map(
         &mut self,
-        chunk: &DvrSegment,
+        chunk: &DvrChunk,
         timeline: &DvrTimeline,
     ) -> Result<(), DiskOutputError> {
         let Some(index) = chunk.map else {

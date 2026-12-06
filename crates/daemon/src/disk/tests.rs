@@ -83,7 +83,7 @@ fn header_round_trips_and_rejects_old_versions() {
 fn prefill_and_hole_boundaries_follow_chunk_edges() {
     let timeline = DvrTimeline {
         segments: vec![
-            DvrSegment {
+            DvrChunk {
                 meta: SegmentMeta {
                     start_ms: 0,
                     duration_ms: 10_000,
@@ -93,7 +93,7 @@ fn prefill_and_hole_boundaries_follow_chunk_edges() {
                 url: "a".into(),
                 map: None,
             },
-            DvrSegment {
+            DvrChunk {
                 meta: SegmentMeta {
                     start_ms: 10_000,
                     duration_ms: 10_000,
@@ -103,7 +103,7 @@ fn prefill_and_hole_boundaries_follow_chunk_edges() {
                 url: "b".into(),
                 map: None,
             },
-            DvrSegment {
+            DvrChunk {
                 meta: SegmentMeta {
                     start_ms: 20_000,
                     duration_ms: 10_000,

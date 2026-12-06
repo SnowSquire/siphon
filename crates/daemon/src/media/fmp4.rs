@@ -14,7 +14,7 @@
 //! Two things differ. Timing is per track: PES timestamps are already 90 kHz,
 //! but fMP4 times are counts in each track's own `mdhd` timescale, so
 //! [`Sample::dts`], [`Sample::pts`] and [`Sample::duration`] are in that
-//! timescale and [`Track::timescale`] converts them. And there is no carry and
+//! timescale and [`TrackInfo::timescale`] converts them. And there is no carry and
 //! no `finish_segment`: a sample's bytes are contiguous in `mdat`, so a segment
 //! is fed whole and nothing spans a call.
 
@@ -90,7 +90,7 @@ pub enum TrackConfig {
 
 /// One track of the init segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Track {
+pub struct TrackInfo {
     /// `tkhd` track ID, which is what `tfhd` names the track by.
     id: u32,
     /// Bytes per NAL length prefix, from `avcC`/`hvcC`. Audio tracks carry the
@@ -99,7 +99,7 @@ pub struct Track {
     config: TrackConfig,
 }
 
-impl Track {
+impl TrackInfo {
     #[must_use]
     pub const fn id(&self) -> u32 {
         self.id
@@ -178,7 +178,7 @@ struct SampleDefaults {
 /// rely on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Init {
-    tracks: Vec<Track>,
+    tracks: Vec<TrackInfo>,
     defaults: Vec<SampleDefaults>,
 }
 
@@ -232,17 +232,17 @@ impl Init {
     }
 
     #[must_use]
-    pub fn tracks(&self) -> &[Track] {
+    pub fn tracks(&self) -> &[TrackInfo] {
         &self.tracks
     }
 
     #[must_use]
-    pub fn video(&self) -> Option<&Track> {
+    pub fn video(&self) -> Option<&TrackInfo> {
         self.tracks.iter().find(|track| track.video().is_some())
     }
 
     #[must_use]
-    pub fn audio(&self) -> Option<&Track> {
+    pub fn audio(&self) -> Option<&TrackInfo> {
         self.tracks.iter().find(|track| track.audio().is_some())
     }
 }
@@ -614,7 +614,7 @@ fn is_keyframe(codec: VideoCodec, nal: &[u8]) -> bool {
     }
 }
 
-/// What the demuxer needs to know about a track, copied out of its `Track`.
+/// What the demuxer needs to know about a track, copied out of its `TrackInfo`.
 #[derive(Clone, Copy)]
 struct TrackParams {
     track: u32,
@@ -753,7 +753,7 @@ fn parse_mvex(mvex: &IsoBox<'_>) -> Result<Vec<(u32, SampleDefaults)>, Error> {
 }
 
 /// One `trak` of the init segment: ID, timescale, handler and sample entry.
-fn parse_trak(trak: &IsoBox<'_>) -> Result<Track, Error> {
+fn parse_trak(trak: &IsoBox<'_>) -> Result<TrackInfo, Error> {
     let id = parse_tkhd(child(trak, *b"tkhd")?.ok_or(Error::Missing("tkhd"))?.body)?;
     let mdia = child(trak, *b"mdia")?.ok_or(Error::Missing("mdia"))?;
 
@@ -807,7 +807,7 @@ fn parse_stsd(
     timescale: u32,
     handler: [u8; 4],
     stsd: &IsoBox<'_>,
-) -> Result<Track, Error> {
+) -> Result<TrackInfo, Error> {
     let mut reader = Reader::new(stsd.body);
     reader.skip(4)?; // version + flags
     let entries = reader.u32()?;
@@ -826,7 +826,7 @@ fn parse_stsd(
     }
 }
 
-fn parse_video_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<Track, Error> {
+fn parse_video_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<TrackInfo, Error> {
     let (codec, record) = match &entry.kind {
         b"avc1" | b"avc3" => (VideoCodec::H264, *b"avcC"),
         b"hvc1" | b"hev1" => (VideoCodec::H265, *b"hvcC"),
@@ -852,7 +852,7 @@ fn parse_video_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<Trac
         _ => length_size(config.body, 4)?,
     };
 
-    Ok(Track {
+    Ok(TrackInfo {
         id,
         nal_length_size,
         config: TrackConfig::Video(VideoConfig {
@@ -865,7 +865,7 @@ fn parse_video_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<Trac
     })
 }
 
-fn parse_audio_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<Track, Error> {
+fn parse_audio_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<TrackInfo, Error> {
     if entry.kind != *b"mp4a" {
         return Err(Error::Unsupported("audio sample entry"));
     }
@@ -882,14 +882,12 @@ fn parse_audio_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<Trac
     let asc = audio_specific_config(esds.body)?;
     let config = aac::parse_asc(asc).ok_or(Error::Unsupported("AudioSpecificConfig"))?;
 
-    Ok(Track {
+    Ok(TrackInfo {
         id,
         nal_length_size: 4,
         config: TrackConfig::Audio(AudioConfig {
-            extradata: asc.to_vec(),
             timescale,
-            sample_rate: config.sample_rate,
-            channels: config.channels,
+            ..config
         }),
     })
 }
@@ -1302,7 +1300,7 @@ mod tests {
         assert_eq!((config.width, config.height), (1080, 1920));
         assert_eq!(video.timescale(), 1_000_000);
         assert_eq!(video.nal_length_size(), 4);
-        assert_eq!(init.audio().map(Track::timescale), Some(48_000));
+        assert_eq!(init.audio().map(TrackInfo::timescale), Some(48_000));
 
         let mut demuxer = Fmp4Demuxer::new(init);
         let mut store = SampleStore::new();
