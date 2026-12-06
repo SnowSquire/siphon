@@ -741,7 +741,7 @@ impl StreamScheduler {
 
                     if let Some(uri) = pending_init.take() {
                         debug!(sequence = media.sequence, uri, "applying playlist map");
-                        self.apply_init(uri).await.widen()?;
+                        self.apply_init(&uri).await.widen()?;
                     }
                     self.segment_tail = media.sequence + 1;
                     self.prefetch_tail = self.prefetch_tail.max(self.segment_tail);

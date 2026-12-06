@@ -2,7 +2,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use kanal::AsyncReceiver;
-use siphon_shared::riffle::FetchOutcome as SegmentOutcome;
+use siphon_shared::riffle::FetchOutcome;
 use siphon_shared::riffle::SegmentRecord;
 use thiserror::Error;
 use tracing::Instrument;
@@ -60,12 +60,6 @@ pub enum ToDownloader {
         /// are not part of the live pipeline pass `None`.
         stats: Option<FetchStats>,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FetchOutcome {
-    Complete,
-    Failed,
 }
 
 pub fn spawn_downloaders<const N: usize>(
@@ -149,10 +143,7 @@ async fn worker(
                 bytes: u64::try_from(writer.published()).unwrap_or(u64::MAX),
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 retries: attempt,
-                outcome: match outcome {
-                    FetchOutcome::Complete => SegmentOutcome::Complete,
-                    FetchOutcome::Failed => SegmentOutcome::Failed,
-                },
+                outcome,
             });
         }
         if let Some(done) = done {

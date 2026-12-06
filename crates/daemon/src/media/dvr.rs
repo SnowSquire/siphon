@@ -37,6 +37,7 @@ use crate::constants::MAX_VOD_MANIFEST;
 use crate::constants::TWITCH_GQL_ENDPOINT;
 use crate::http::Client;
 use crate::playlist::Event;
+use crate::playlist::InitMap;
 use crate::playlist::Playlist;
 use crate::sha1;
 use crate::spool::ConsumerWake;
@@ -104,19 +105,12 @@ pub struct DvrSegment {
     pub map: Option<usize>,
 }
 
-/// One `EXT-X-MAP` object. `byterange` is `(offset, length)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DvrMap {
-    pub uri: String,
-    pub byterange: Option<(u64, u64)>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct DvrTimeline {
     /// Sorted by `start_ms`.
     pub segments: Vec<DvrSegment>,
     /// The distinct `EXT-X-MAP` objects referenced by the segments.
-    pub maps: Vec<DvrMap>,
+    pub maps: Vec<InitMap>,
     /// End of the newest segment, in broadcast milliseconds.
     pub end_ms: u64,
     /// The playlist published `#EXT-X-ENDLIST`: no more chunks will appear.
@@ -144,13 +138,13 @@ impl DvrTimeline {
             match event {
                 Event::Ended => self.ended = true,
                 Event::Init(init) => {
-                    let uri = resolve_url(base_url, init.uri);
+                    let uri = resolve_url(base_url, &init.uri);
                     let index = self
                         .maps
                         .iter()
                         .position(|map| map.uri == uri && map.byterange == init.byterange)
                         .unwrap_or_else(|| {
-                            self.maps.push(DvrMap {
+                            self.maps.push(InitMap {
                                 uri,
                                 byterange: init.byterange,
                             });

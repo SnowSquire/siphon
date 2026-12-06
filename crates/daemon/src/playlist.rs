@@ -47,15 +47,15 @@ pub struct MediaSegment<'a> {
 }
 
 /// The `EXT-X-MAP` currently in effect. `byterange` is `(offset, length)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InitSegment<'a> {
-    pub uri: &'a str,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitMap {
+    pub uri: String,
     pub byterange: Option<(u64, u64)>,
 }
 
 pub enum Event<'a> {
     MediaSequence(u64),
-    Init(InitSegment<'a>),
+    Init(InitMap),
     Discontinuity,
     /// An `EXT-X-PROGRAM-DATE-TIME` tag, in milliseconds since the Unix epoch.
     ProgramDateTime(u64),
@@ -167,7 +167,10 @@ impl<'a> Iterator for Playlist<'a> {
                         },
                         None => None,
                     };
-                    Event::Init(InitSegment { uri, byterange })
+                    Event::Init(InitMap {
+                        uri: uri.to_owned(),
+                        byterange,
+                    })
                 }
                 "EXT-X-DISCONTINUITY" => Event::Discontinuity,
                 "EXT-X-PROGRAM-DATE-TIME" => match parse_iso8601_millis(value) {
@@ -322,7 +325,7 @@ https://a/1.m4s
                 _ => None,
             })
             .collect();
-        assert_eq!(init, [("main.mp4", Some((0, 560)))]);
+        assert_eq!(init, [("main.mp4".to_owned(), Some((0, 560)))]);
     }
 
     #[test]

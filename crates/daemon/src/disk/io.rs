@@ -12,6 +12,7 @@ use compio::io::AsyncReadAtExt;
 use compio::io::AsyncWriteAtExt;
 use kanal::AsyncSender;
 use kanal::Sender;
+use siphon_shared::riffle::FetchOutcome;
 use tracing::debug;
 use tracing::debug_span;
 use tracing::warn;
@@ -37,12 +38,11 @@ use super::plan::Clock;
 use super::plan::DiscontinuityMark;
 use super::resume::ms_u32;
 use crate::constants::DVR_SLOTS_MAX;
-use crate::downloader::FetchOutcome;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
-use crate::media::dvr::DvrMap;
 use crate::media::dvr::DvrSegment;
 use crate::metrics::DiskMetrics;
+use crate::playlist::InitMap;
 use crate::scheduler::Segment;
 use crate::spool::ArenaSet;
 use crate::spool::ConsumerWake;
@@ -222,7 +222,7 @@ pub(super) async fn read_run_init(run: &RunData) -> Result<Option<Vec<u8>>, Disk
     Ok(Some(bytes))
 }
 
-pub(super) async fn fetch_map(client: &Client, map: &DvrMap) -> Result<Vec<u8>, DiskOutputError> {
+pub(super) async fn fetch_map(client: &Client, map: &InitMap) -> Result<Vec<u8>, DiskOutputError> {
     let range = map.byterange.map(|(offset, length)| {
         format!(
             "bytes={offset}-{}",
