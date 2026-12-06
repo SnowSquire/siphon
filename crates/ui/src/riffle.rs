@@ -15,7 +15,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Poll;
-use std::task::Waker;
 use std::time::Duration;
 
 use siphon_shared::riffle::ArenaSummary;
@@ -40,6 +39,7 @@ use siphon_shared::riffle::UpdateView;
 use siphon_shared::settings::ChannelPrefs;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::Connection;
+use siphon_shared::wake::CellWake;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::prelude::*;
@@ -85,34 +85,31 @@ pub enum UiEvent {
 }
 
 /// A single-waiter wake, shared between the UI thread (intent sender) and the
-/// RPC thread (worker). `Waker` is thread-safe, so the slot is a mutex.
+/// RPC thread (worker). The wake itself is the shared single-threaded primitive;
+/// the mutex is only the cross-thread shell around it.
 pub struct Wake {
-    waker: Mutex<Option<Waker>>,
+    inner: Mutex<CellWake>,
 }
 
 impl Wake {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            waker: Mutex::new(None),
+            inner: Mutex::new(CellWake::default()),
         })
     }
 
     fn park(&self, context: &std::task::Context<'_>) {
-        *self
-            .waker
+        self.inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context.waker().clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .park(context);
     }
 
     fn wake(&self) {
-        let waker = self
-            .waker
+        self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+            .wake();
     }
 }
 
