@@ -161,6 +161,14 @@ pub enum JobDone {
     Registry(Job),
 }
 
+/// The update work in flight. `update` is the offer; this is what is being done
+/// about it, so "busy" and "which job will finish" are one fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateJob {
+    Checking,
+    Downloading,
+}
+
 /// One in-flight config save, or the want of one.
 ///
 /// `Running { dirty }` means the write is in flight and `dirty` says whether a
@@ -213,7 +221,8 @@ pub struct App {
     pub(crate) rng: CheapRng,
 
     pub(crate) update: Option<update::Release>,
-    pub(crate) update_busy: bool,
+    /// The update job in flight, if any. The offer itself is `update`.
+    pub(crate) update_job: Option<UpdateJob>,
     pub(crate) update_check_at: Instant,
 
     last_arena: ArenaSummary,
@@ -297,7 +306,7 @@ impl App {
                     }),
             ),
             update: None,
-            update_busy: false,
+            update_job: None,
             update_check_at: Instant::now(),
             last_arena: ArenaSummary::default(),
             last_downloader: DownloaderSummary::default(),
@@ -797,7 +806,7 @@ impl App {
                 }
             }
             JobDone::UpdateCheckFinished(result) => {
-                self.update_busy = false;
+                self.update_job = None;
                 match result {
                     Ok(release) => {
                         if update::newer_than_current(&release) {
@@ -1620,14 +1629,14 @@ impl App {
         let Some(offer) = self.update.clone() else {
             return;
         };
-        if self.update_busy {
+        if self.update_job.is_some() {
             return;
         }
         let installer = matches!(update::install_mode(), update::InstallMode::Installed)
             .then(|| offer.installer_url.clone())
             .flatten();
         if let Some(url) = installer {
-            self.update_busy = true;
+            self.update_job = Some(UpdateJob::Downloading);
             let client = Rc::clone(&self.client);
             let version = offer.version;
             self.spawn_job(async move {
@@ -1650,12 +1659,12 @@ impl App {
                     std::process::exit(0);
                 }
                 Err(error) => {
-                    self.update_busy = false;
+                    self.update_job = None;
                     self.set_error(format!("couldn't launch installer: {error}"));
                 }
             },
             Err(error) => {
-                self.update_busy = false;
+                self.update_job = None;
                 self.set_error(format!("update download failed: {error}"));
             }
         }
@@ -1663,10 +1672,10 @@ impl App {
 
     pub fn push_update_check(&mut self) {
         self.update_check_at = Instant::now() + update::CHECK_INTERVAL;
-        if self.update_busy {
+        if self.update_job.is_some() {
             return;
         }
-        self.update_busy = true;
+        self.update_job = Some(UpdateJob::Checking);
         let client = Rc::clone(&self.client);
         self.spawn_job(
             async move { JobDone::UpdateCheckFinished(update::fetch_latest(&client).await) },
