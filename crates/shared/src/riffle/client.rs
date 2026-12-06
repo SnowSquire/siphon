@@ -23,9 +23,9 @@ use kanal::Sender;
 use thiserror::Error;
 
 use crate::riffle::codec::CodecError;
-use crate::riffle::codec::Frame;
 use crate::riffle::codec::FrameClass;
 use crate::riffle::codec::FrameReader;
+use crate::riffle::codec::RiffleFrame;
 use crate::riffle::codec::decode;
 use crate::riffle::codec::write;
 use crate::riffle::endpoint;
@@ -99,7 +99,7 @@ pub struct Client {
     next_id: Cell<u64>,
     datagrams: Option<quic::Datagrams>,
     /// Class-1 media frames of a pipe connection, for [`Self::frames`].
-    frames: Option<AsyncReceiver<Frame>>,
+    frames: Option<AsyncReceiver<RiffleFrame>>,
 }
 
 impl Client {
@@ -243,7 +243,7 @@ impl Client {
     /// takes its payload exactly as it takes a datagram. Single consumer: the
     /// media task owns it for the life of the connection.
     #[must_use]
-    pub const fn frames(&self) -> Option<&AsyncReceiver<Frame>> {
+    pub const fn frames(&self) -> Option<&AsyncReceiver<RiffleFrame>> {
         self.frames.as_ref()
     }
 
@@ -367,7 +367,7 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
     out: Rc<Outbox>,
     pending: Pending,
     events: AsyncSender<ClientEvent>,
-    frames: Option<Sender<Frame>>,
+    frames: Option<Sender<RiffleFrame>>,
 ) {
     loop {
         loop {

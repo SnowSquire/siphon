@@ -398,9 +398,6 @@ impl UiRenderer {
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
         };
-        if !chain.presentable() {
-            return outcome;
-        }
         // Re-arm before anything can bail out: a held drag has no damage of its
         // own, so the next frame must not depend on this one presenting.
         chain.request_frame();

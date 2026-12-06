@@ -44,7 +44,7 @@ use std::time::Instant;
 
 use siphon_shared::riffle::Class;
 use siphon_shared::riffle::Flags;
-use siphon_shared::riffle::codec::Frame;
+use siphon_shared::riffle::codec::RiffleFrame;
 use siphon_shared::riffle::object::Object;
 use siphon_shared::riffle::object::TIMESTAMP_PREFIX;
 use siphon_shared::riffle::quic::Datagrams;
@@ -444,13 +444,13 @@ pub enum Source {
     /// The datagram channel of a QUIC connection.
     Datagrams(Datagrams),
     /// Class-1 frames on the local pipe, taken off the control stream.
-    Frames(kanal::AsyncReceiver<Frame>),
+    Frames(kanal::AsyncReceiver<RiffleFrame>),
 }
 
 /// What one wait produced.
 enum Arrival {
     Datagram(Vec<u8>),
-    Frame(Frame),
+    Frame(RiffleFrame),
     /// The carrier is gone: the connection closed.
     Closed,
     /// Nothing arrived before the tick.

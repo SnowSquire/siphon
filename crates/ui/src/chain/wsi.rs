@@ -12,6 +12,7 @@
     reason = "the chain interface is shared by both surface backends"
 )]
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -46,6 +47,42 @@ pub struct Chain {
     width: u32,
     height: u32,
     hdr: bool,
+    /// The present sequence: unavailable, ready to acquire, or one frame
+    /// acquired and awaiting submit.
+    phase: Cell<PresentPhase>,
+}
+
+/// The present lifecycle of one swapchain.
+///
+/// `Ready -> Acquired -> Ready` is one frame. Keeping it as a value makes
+/// `submit` without `acquire` (and a double acquire) a checked transition
+/// rather than an implicit assumption about call order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentPhase {
+    Ready,
+    Acquired,
+}
+
+impl PresentPhase {
+    /// `Ready -> Acquired`. False when there is nothing to acquire.
+    const fn acquire(&mut self) -> bool {
+        if matches!(self, Self::Ready) {
+            *self = Self::Acquired;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `Acquired -> Ready`. False when no frame was acquired.
+    const fn release(&mut self) -> bool {
+        if matches!(self, Self::Acquired) {
+            *self = Self::Ready;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Chain {
@@ -179,13 +216,10 @@ impl Chain {
             width,
             height,
             hdr,
+            phase: Cell::new(PresentPhase::Ready),
         };
         this.resize(width, height);
         Ok(this)
-    }
-
-    pub const fn presentable(&self) -> bool {
-        !self.swapchain.is_null()
     }
 
     pub const fn sdr_white(&self) -> f32 {
@@ -234,9 +268,6 @@ impl Chain {
     pub const fn settle(&mut self, _ui: (u32, u32)) {}
 
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        if !self.presentable() {
-            return false;
-        }
         let mut width = i32::try_from(width.max(1)).unwrap_or(i32::MAX);
         let mut height = i32::try_from(height.max(1)).unwrap_or(i32::MAX);
         // SAFETY: the swapchain is live; libplacebo writes back the extent it
@@ -251,12 +282,17 @@ impl Chain {
     }
 
     pub fn begin(&self, _ui: (u32, u32)) -> Option<Acquired> {
-        if !self.presentable() {
+        let mut phase = self.phase.get();
+        if !phase.acquire() {
             return None;
         }
+        self.phase.set(phase);
         let mut sc_frame = pl::pl_swapchain_frame::default();
         // SAFETY: the swapchain is live and the out-parameter is a local.
         if !unsafe { pl::pl_swapchain_start_frame(self.swapchain, &mut sc_frame) } {
+            let mut phase = self.phase.get();
+            phase.release();
+            self.phase.set(phase);
             return None;
         }
         let mut frame = pl::pl_frame::default();
@@ -271,9 +307,12 @@ impl Chain {
     }
 
     pub fn end(&self, width: u32, height: u32, scale: f64) -> bool {
-        if !self.presentable() {
+        let mut phase = self.phase.get();
+        if !phase.release() {
+            warn!(target: "ui", "WSI: submit with no acquired frame");
             return false;
         }
+        self.phase.set(phase);
         // SAFETY: a frame was acquired and rendered before this call.
         if !unsafe { pl::pl_swapchain_submit_frame(self.swapchain) } {
             warn!(target: "ui", "WSI: swapchain submit failed");
@@ -287,6 +326,7 @@ impl Chain {
     }
 
     pub fn present_failed(&self) {
+        self.phase.set(PresentPhase::Ready);
         warn!(target: "ui", "WSI: present failed");
     }
 }
@@ -299,5 +339,21 @@ impl Drop for Chain {
             pl::pl_swapchain_destroy(&raw mut self.swapchain);
             self.surface_ext.destroy_surface(self.vk_surface, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PresentPhase;
+
+    #[test]
+    fn the_present_phase_moves_one_frame_at_a_time() {
+        let mut phase = PresentPhase::Ready;
+        assert!(phase.acquire());
+        assert_eq!(phase, PresentPhase::Acquired);
+        assert!(!phase.acquire(), "no second acquire before submit");
+        assert!(phase.release());
+        assert_eq!(phase, PresentPhase::Ready);
+        assert!(!phase.release(), "nothing was acquired");
     }
 }

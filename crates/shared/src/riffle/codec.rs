@@ -157,12 +157,12 @@ pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T, CodecError> {
 /// The payload is owned: a frame that a task hands on — a media object on its
 /// way to the UI's assembler — must not borrow the decoder's buffer.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Frame {
+pub struct RiffleFrame {
     class: FrameClass,
     payload: Vec<u8>,
 }
 
-impl Frame {
+impl RiffleFrame {
     #[must_use]
     pub const fn class(&self) -> FrameClass {
         self.class
@@ -222,7 +222,7 @@ impl FrameDecoder {
     }
 
     /// Pops one frame; `None` means more bytes are needed.
-    pub fn next_frame(&mut self) -> Result<Option<Frame>, CodecError> {
+    pub fn next_frame(&mut self) -> Result<Option<RiffleFrame>, CodecError> {
         let Some(len) = self.payload_len() else {
             return Ok(None);
         };
@@ -250,7 +250,7 @@ impl FrameDecoder {
         payload.extend_from_slice(&self.buffer[FRAME_PREFIX..total]);
         // The rest stays buffered with the capacity it already has.
         self.buffer.drain(..total);
-        Ok(Some(Frame { class, payload }))
+        Ok(Some(RiffleFrame { class, payload }))
     }
 
     /// Bytes buffered but not yet consumed, for diagnostics and tests.
@@ -285,7 +285,7 @@ impl FrameReader {
     pub async fn read_frame<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
-    ) -> Result<Frame, CodecError> {
+    ) -> Result<RiffleFrame, CodecError> {
         loop {
             if let Some(frame) = self.decoder.next_frame()? {
                 return Ok(frame);
