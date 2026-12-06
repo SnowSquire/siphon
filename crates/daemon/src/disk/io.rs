@@ -206,7 +206,7 @@ pub(super) async fn read_run_init(run: &RunData) -> Result<Option<Vec<u8>>, Disk
     let Some(init) = &run.init else {
         return Ok(None);
     };
-    let file = OpenOptions::new().read(true).open(&run.segs_path).await?;
+    let file = OpenOptions::new().read(true).open(&run.paths.segs).await?;
     let bytes = read_exact_at(
         &file,
         init.byte_offset,

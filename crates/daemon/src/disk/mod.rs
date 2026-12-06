@@ -385,8 +385,7 @@ struct Canonical {
 
 struct RunData {
     pub(super) number: u32,
-    pub(super) segs_path: PathBuf,
-    pub(super) index_path: PathBuf,
+    pub(super) paths: RunPaths,
     pub(super) records: Vec<RunRecordMeta>,
     pub(super) segs_len: u64,
     pub(super) index_len: u64,
@@ -395,9 +394,22 @@ struct RunData {
     /// closes the run, so a run has at most one init and it is always first.
     pub(super) init: Option<InitRecord>,
     /// `Some` only for the run currently being recorded.
-    pub(super) files: Option<(File, File)>,
+    pub(super) open: Option<OpenPair>,
     pub(super) first_segment: Option<SegmentRecord>,
     pub(super) last_segment: Option<SegmentRecord>,
+}
+
+/// The two files a run writes.
+#[derive(Clone, Debug)]
+struct RunPaths {
+    segs: PathBuf,
+    index: PathBuf,
+}
+
+/// A run's open media/index pair.
+struct OpenPair {
+    segs: File,
+    index: File,
 }
 
 impl RunData {
@@ -485,8 +497,7 @@ struct CopyJob {
     pub(super) dst_index: u64,
     pub(super) segs_len: u64,
     pub(super) records: Vec<u8>,
-    pub(super) segs_path: PathBuf,
-    pub(super) index_path: PathBuf,
+    pub(super) paths: RunPaths,
 }
 
 #[allow(clippy::struct_excessive_bools)] // a state machine, not flags of a data type
@@ -915,7 +926,7 @@ impl Disk {
                     self.open_run(number).await?;
                 }
                 if let Some(run) = &mut self.current_run
-                    && let Some((segs, index)) = &mut run.files
+                    && let Some(OpenPair { segs, index }) = &mut run.open
                 {
                     let mut counter = run.init_counter;
                     let init = write_init(
@@ -1038,7 +1049,7 @@ impl Disk {
         let Some(run) = &mut self.current_run else {
             return Ok(());
         };
-        let Some((segs, index)) = &mut run.files else {
+        let Some(OpenPair { segs, index }) = &mut run.open else {
             return Ok(());
         };
         let record_offset = run.index_len;
@@ -1084,14 +1095,16 @@ impl Disk {
         debug!(run = number, "disk: opened live run");
         self.current_run = Some(RunData {
             number,
-            segs_path,
-            index_path,
+            paths: RunPaths {
+                segs: segs_path,
+                index: index_path,
+            },
             records: Vec::new(),
             segs_len: 0,
             index_len: HEADER_LEN as u64,
             init_counter: 0,
             init: None,
-            files: Some((segs, index)),
+            open: Some(OpenPair { segs, index }),
             first_segment: None,
             last_segment: None,
         });
@@ -1102,7 +1115,7 @@ impl Disk {
         let Some(mut run) = self.current_run.take() else {
             return Ok(());
         };
-        if let Some((segs, index)) = run.files.take() {
+        if let Some(OpenPair { segs, index }) = run.open.take() {
             segs.sync_all().await?;
             index.sync_all().await?;
         }
@@ -1116,8 +1129,8 @@ impl Disk {
             );
             self.closed_runs.push_back(run);
         } else {
-            let _ = compio::fs::remove_file(&run.segs_path).await;
-            let _ = compio::fs::remove_file(&run.index_path).await;
+            let _ = compio::fs::remove_file(&run.paths.segs).await;
+            let _ = compio::fs::remove_file(&run.paths.index).await;
         }
         Ok(())
     }
@@ -1196,7 +1209,7 @@ impl Disk {
         let runs: Vec<RunData> = self.closed_runs.drain(..).collect();
 
         for run in &runs {
-            let source = OpenOptions::new().read(true).open(&run.segs_path).await?;
+            let source = OpenOptions::new().read(true).open(&run.paths.segs).await?;
             let media_start = run.init.as_ref().map_or(0, |init| {
                 init.byte_offset.saturating_add(u64::from(init.byte_length))
             });
@@ -1253,8 +1266,8 @@ impl Disk {
         canonical.index.sync_all().await?;
         for run in &runs {
             if !self.options.keep_runs {
-                let _ = compio::fs::remove_file(&run.segs_path).await;
-                let _ = compio::fs::remove_file(&run.index_path).await;
+                let _ = compio::fs::remove_file(&run.paths.segs).await;
+                let _ = compio::fs::remove_file(&run.paths.index).await;
             }
         }
         self.canonical = Some(canonical);
@@ -1399,8 +1412,8 @@ impl Disk {
         canonical.index.sync_data().await?;
 
         if !self.options.keep_runs {
-            let _ = compio::fs::remove_file(&job.segs_path).await;
-            let _ = compio::fs::remove_file(&job.index_path).await;
+            let _ = compio::fs::remove_file(&job.paths.segs).await;
+            let _ = compio::fs::remove_file(&job.paths.index).await;
         }
         info!(run, bytes = job.segs_len, "disk: filled run hole");
         Ok(())
@@ -1793,12 +1806,11 @@ impl Disk {
             dst_index,
             segs_len: plan.segs_len,
             records: rebased,
-            segs_path: run.segs_path.clone(),
-            index_path: run.index_path.clone(),
+            paths: run.paths.clone(),
         });
         spawn_copy(
             run.number,
-            run.segs_path.clone(),
+            run.paths.segs.clone(),
             plan.source_segs_offset,
             segs,
             dst_segs,
@@ -1946,8 +1958,8 @@ impl Disk {
 
     async fn delete_run(&self, run: &RunData) {
         if !self.options.keep_runs {
-            let _ = compio::fs::remove_file(&run.segs_path).await;
-            let _ = compio::fs::remove_file(&run.index_path).await;
+            let _ = compio::fs::remove_file(&run.paths.segs).await;
+            let _ = compio::fs::remove_file(&run.paths.index).await;
         }
     }
 

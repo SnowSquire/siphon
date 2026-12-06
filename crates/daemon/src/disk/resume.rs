@@ -14,6 +14,7 @@ use xxhash_rust::xxh3::xxh3_128;
 use super::Canonical;
 use super::DiskOutputError;
 use super::RunData;
+use super::RunPaths;
 use super::index::HEADER_LEN;
 use super::index::ParsedRecord;
 use super::index::RUN_BODY;
@@ -466,14 +467,16 @@ pub(super) async fn rename_canonical_to_run(
     }
     Ok(RunData {
         number,
-        segs_path,
-        index_path,
+        paths: RunPaths {
+            segs: segs_path,
+            index: index_path,
+        },
         records,
         segs_len: snapshot.segs_end,
         index_len: snapshot.valid_end,
         init_counter: snapshot.init_counter,
         init,
-        files: None,
+        open: None,
         first_segment: first,
         last_segment: last,
     })
