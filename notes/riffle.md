@@ -499,8 +499,8 @@ in `settings`, and the JSON file layer in `store`; `crates/daemon` owns config,
 GQL, Hermes, the daemon loop, the stream registry, telemetry and the admin RPC
 server. The UI
 is `crates/ui` (ZGUI, binary `siphon`) and talks only over the RPC. It presents
-through the DXGI flip chain extracted from the video spike and the libplacebo
-pass (SDR unless the client's HDR setting asks otherwise), starts the daemon
+through a Vulkan WSI swapchain owned by libplacebo (SDR unless the client's HDR
+setting asks otherwise), starts the daemon
 when the admin port is idle and restarts it at the process level (PID file +
 terminate), never through the socket: a frozen daemon must still be restartable
 from the tray.
@@ -828,7 +828,7 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
 - `crates/daemon`: the backend app and the RPC server module; `registry.rs`
   owns pipelines, `app.rs` owns everything else.
 - `crates/ui` (`siphon-ui`, binary `siphon`): the ZGUI window presented through
-  the DXGI/libplacebo renderer, the native tray and the Riffle worker. It owns the daemon lifecycle (`service.rs`): auto-start on launch and
+  the Vulkan WSI/libplacebo renderer, the native tray and the Riffle worker. It owns the daemon lifecycle (`service.rs`): auto-start on launch and
   a process-level restart (`daemon.pid` in the app data dir, image-name check,
   `taskkill` fallback).
 - `record` keeps its current pipeline and needs no protocol types.
@@ -1057,8 +1057,8 @@ game id; the expanded panel shows those and the stream's start time as fields.
 
 The UI is ZGUI (fine-grained `reactive_graph` signals); `Snapshot`/`Update` map
 onto the reactive state, and the protocol stays free of ZGUI types.
-**Decision (supersedes the DXGI description below): Windows moves to Vulkan WSI;
-the DXGI chain is removed and the Wayland chain is the template.** The renderer
+**The DXGI description below is historical.** The Windows chain is gone; both
+platforms now use `chain/wsi.rs` with libplacebo owning the swapchain. The renderer
 is the video spike's path without the video: ZGUI renders into a `Bgra8Unorm`
 texture, libplacebo composites it into a DXGI `FLIP_DISCARD` backbuffer
 (three buffers, frame-latency waitable object, interval 1), and DXGI presents.

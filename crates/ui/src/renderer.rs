@@ -1,8 +1,8 @@
 //! ZGUI's renderer, presenting through the platform's chain.
 //!
 //! ZGUI composes the interface into an ordinary `Bgra8Unorm` texture and
-//! libplacebo draws it into the frame the chain acquired. Which API presents
-//! that frame — DXGI on Windows, a `VkSwapchainKHR` on Wayland — is the chain's
+//! libplacebo draws it into the frame the chain acquired. Both platforms
+//! present a `VkSwapchainKHR` image; which raw surface backs it is the chain's
 //! business, not this module's.
 
 use std::any::Any;
@@ -395,18 +395,9 @@ impl UiRenderer {
     }
 
     fn present(&self, outcome: FrameOutcome) -> FrameOutcome {
-        crate::chain::note_present();
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
         };
-        // SIPHON_PLAIN: ZGUI's texture straight into the swapchain, no
-        // libplacebo anywhere in the path.
-        if std::env::var_os("SIPHON_PLAIN").is_some() {
-            if !chain.present_plain(&self.gpu, &self.ui_texture) {
-                chain.present_failed();
-            }
-            return outcome;
-        }
         if !chain.presentable() {
             return outcome;
         }

@@ -1,20 +1,15 @@
-//! The Wayland chain: libplacebo owns a `VkSwapchainKHR` on ZGUI's surface.
+//! The Vulkan WSI chain: libplacebo owns a `VkSwapchainKHR` on ZGUI's surface.
 //!
-//! The surface comes from ZGUI's raw Wayland handles and the swapchain is
-//! created on the Vulkan device wgpu already opened. libplacebo renders into
-//! the acquired image and presents it, so the interface costs one draw rather
-//! than a draw into a wgpu surface plus a copy. The chain follows the surface's
-//! extent exactly: Mesa's Wayland WSI scales an image that is a different size
-//! from the surface instead of cropping it, which makes the Windows monitor-
-//! sized canvas meaningless here.
+//! Both platforms use the same chain. The surface handle differs — Wayland
+//! gives us a `wl_surface`, Win32 an `HWND` — but everything after that is the
+//! same Vulkan instance, the same libplacebo swapchain and the same mailbox
+//! present. The interface is drawn once into the acquired image; there is no
+//! cross-API copy and no driver layering to synchronize with.
 
-// The Wayland chain is the no-op half of a cross-platform interface: its
-// signatures have to match the Windows chain, where the same methods read a
-// live swapchain and a per-display white point.
 #![expect(
     clippy::unused_self,
     clippy::needless_pass_by_ref_mut,
-    reason = "the methods are shared with the Windows chain, which uses both"
+    reason = "the chain interface is shared by both surface backends"
 )]
 
 use std::rc::Rc;
@@ -50,6 +45,7 @@ pub struct Chain {
     surface_ext: khr::surface::Instance,
     width: u32,
     height: u32,
+    hdr: bool,
 }
 
 impl Chain {
@@ -60,7 +56,7 @@ impl Chain {
         gpu_surface: &Arc<dyn GpuSurface>,
         width: u32,
         height: u32,
-        _display: Rc<crate::settings::Display>,
+        display: &Rc<crate::settings::Display>,
     ) -> eros::Result<Self> {
         // SAFETY: `ash::Entry::load` only resolves the Vulkan loader's symbols;
         // the resulting entry is owned by the chain and outlives every use.
@@ -71,33 +67,61 @@ impl Chain {
         let instance = hal_adapter.shared_instance().raw_instance();
         let physical = hal_adapter.raw_physical_device();
 
-        let display = gpu_surface
+        let raw_display = gpu_surface
             .display_handle()
             .map_err(|error| eros::error!("display handle: {error}"))?;
         let window = gpu_surface
             .window_handle()
             .map_err(|error| eros::error!("window handle: {error}"))?;
-        let (wl_display, wl_surface) = match (display.as_raw(), window.as_raw()) {
-            (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window)) => {
-                (display.display.as_ptr(), window.surface.as_ptr())
+        let surface_ext = khr::surface::Instance::new(&entry, instance);
+        let vk_surface = match (raw_display.as_raw(), window.as_raw()) {
+            (RawDisplayHandle::Wayland(raw), RawWindowHandle::Wayland(window)) => {
+                let wayland_ext = khr::wayland_surface::Instance::new(&entry, instance);
+                let create = vk::WaylandSurfaceCreateInfoKHR::default()
+                    .display(raw.display.as_ptr())
+                    .surface(window.surface.as_ptr());
+                // SAFETY: both pointers belong to the live ZGUI surface and the
+                // instance is wgpu's, which enables VK_KHR_wayland_surface.
+                unsafe { wayland_ext.create_wayland_surface(&create, None) }
+                    .context("vkCreateWaylandSurfaceKHR")?
             }
-            _ => return Err(eros::error!("the surface is not a Wayland surface")),
+            (RawDisplayHandle::Windows(_), RawWindowHandle::Win32(window)) => {
+                let win32_ext = khr::win32_surface::Instance::new(&entry, instance);
+                let hwnd = window.hwnd.get();
+                let hinstance = window.hinstance.map_or_else(
+                    || {
+                        #[cfg(windows)]
+                        {
+                            use std::ffi::c_void;
+
+                            use windows::Win32::Foundation::HWND;
+                            use windows::Win32::UI::WindowsAndMessaging::GWLP_HINSTANCE;
+                            use windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
+                            // SAFETY: `hwnd` is the live window ZGUI handed us.
+                            unsafe { GetWindowLongPtrW(HWND(hwnd as *mut c_void), GWLP_HINSTANCE) }
+                        }
+                        #[cfg(not(windows))]
+                        unreachable!("a Win32 handle cannot be used on another platform")
+                    },
+                    std::num::NonZeroIsize::get,
+                );
+                let create = vk::Win32SurfaceCreateInfoKHR::default()
+                    .hinstance(hinstance)
+                    .hwnd(hwnd);
+                // SAFETY: the handles belong to the live ZGUI window and wgpu
+                // enables VK_KHR_win32_surface on every Windows instance.
+                unsafe { win32_ext.create_win32_surface(&create, None) }
+                    .context("vkCreateWin32SurfaceKHR")?
+            }
+            other => return Err(eros::error!("unsupported WSI surface: {other:?}")),
         };
 
-        let wayland_ext = khr::wayland_surface::Instance::new(&entry, instance);
-        let create = vk::WaylandSurfaceCreateInfoKHR::default()
-            .display(wl_display)
-            .surface(wl_surface);
-        // SAFETY: both pointers belong to the live ZGUI surface and the instance
-        // is the one wgpu opened, which advertises VK_KHR_wayland_surface.
-        let vk_surface = unsafe { wayland_ext.create_wayland_surface(&create, None) }
-            .context("vkCreateWaylandSurfaceKHR")?;
-
-        let surface_ext = khr::surface::Instance::new(&entry, instance);
-        // SAFETY: the physical device and surface are live for the call.
+        // SAFETY: the physical device and the surface just created are live.
         let modes =
             unsafe { surface_ext.get_physical_device_surface_present_modes(physical, vk_surface) }
                 .context("vkGetPhysicalDeviceSurfacePresentModesKHR")?;
+        // Mailbox is latest-frame-wins with no queue and no tearing, which is
+        // the latency behaviour the old DXGI flip path was trying to buy.
         let present_mode = [
             vk::PresentModeKHR::MAILBOX,
             vk::PresentModeKHR::FIFO_RELAXED,
@@ -107,7 +131,7 @@ impl Chain {
         .find(|mode| modes.contains(mode))
         .unwrap_or(vk::PresentModeKHR::FIFO);
         if present_mode != vk::PresentModeKHR::MAILBOX {
-            warn!(target: "ui", "Wayland: mailbox unavailable; presenting in {present_mode:?} mode");
+            warn!(target: "ui", "WSI: mailbox unavailable; presenting in {present_mode:?} mode");
         }
 
         let params = pl::pl_vulkan_swapchain_params {
@@ -129,8 +153,21 @@ impl Chain {
             // SAFETY: the surface was made above and is destroyed exactly once.
             unsafe { surface_ext.destroy_surface(vk_surface, None) };
             return Err(eros::error!(
-                "libplacebo refused to create the Wayland swapchain"
+                "libplacebo refused to create the WSI swapchain"
             ));
+        }
+
+        // HDR is a surface-format hint: libplacebo picks a PQ/BT.2020 format
+        // when the display advertises one and stays SDR when it does not.
+        let hdr = cfg!(windows) && display.present().hdr != siphon_shared::settings::HdrMode::Off;
+        if hdr {
+            let colorspace = pl::pl_color_space {
+                primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_2020,
+                transfer: pl::pl_color_transfer::PL_COLOR_TRC_PQ,
+                ..Default::default()
+            };
+            // SAFETY: the swapchain is live and the color space is a local.
+            unsafe { pl::pl_swapchain_colorspace_hint(swapchain, &colorspace) };
         }
 
         let mut this = Self {
@@ -141,6 +178,7 @@ impl Chain {
             surface_ext,
             width,
             height,
+            hdr,
         };
         this.resize(width, height);
         Ok(this)
@@ -150,67 +188,35 @@ impl Chain {
         !self.swapchain.is_null()
     }
 
-    /// `SIPHON_PLAIN` is a DXGI experiment: it blits ZGUI's texture straight
-    /// into a backbuffer. Wayland's backbuffers are libplacebo's, so there is
-    /// nothing to blit into and the request is refused rather than ignored.
-    pub const fn present_plain(&self, _gpu: &Gpu, _ui: &wgpu::Texture) -> bool {
-        false
-    }
-
     pub const fn sdr_white(&self) -> f32 {
-        // The desktop is SDR; the value only colors the interface overlay.
         200.0
     }
 
-    /// Wayland presents through an SDR swapchain here, so nothing is graded to
-    /// PQ and there is no display peak to report.
     pub const fn hdr(&self) -> bool {
-        false
+        self.hdr
     }
 
+    /// The display's peak is not exposed by either WSI path; libplacebo can
+    /// infer it from the surface's HDR metadata when it has any.
     pub const fn peak(&self) -> f32 {
         0.0
     }
 
-    /// The shell does not own the window in a modal loop here, so nothing has
-    /// to ask for frames on its behalf.
+    /// Presentation is paced by the Vulkan mailbox, not by ZGUI's surface
+    /// callbacks. Do not call `Surface::present_now()` here: besides answering
+    /// whether a callback is owed, it marks the frame as held in ZGUI's pacer,
+    /// which only a renderer that finishes held frames can release.
     pub const fn request_frame(&self) {}
 
-    /// Nothing here changes with the display settings.
-    ///
-    /// A Wayland chain takes its color space from the compositor's image
-    /// description, and a `VkSwapchainKHR` has no tearing mode: the present mode
-    /// chosen at creation is how the application asks, and mailbox is already it.
-    /// The settings are still persisted for a client whose chain does read them.
+    /// The present mode and color space are chosen when the chain is created;
+    /// changing a setting rebuilds the chain rather than mutating it here.
     pub const fn apply_display(&mut self) {}
 
-    /// Presentation is paced by libplacebo's Vulkan mailbox, not by ZGUI's
-    /// surface callbacks. Every frame this renderer composes is submitted to
-    /// the swapchain immediately; the compositor shows the newest one.
-    ///
-    /// `Surface::present_now()` must not be called here. Besides answering
-    /// whether a callback is owed, it *marks* the frame as held in ZGUI's
-    /// surface pacer — state only a renderer that finishes held frames through
-    /// `present_held()` can release. This renderer presents at once, so a held
-    /// mark leaves ZGUI refusing every later redraw until its 200 ms watchdog
-    /// expires. By then the callback it waited for is one serial behind the one
-    /// the watchdog probe just asked for, so it is ignored, the pacer stays
-    /// owed, and the window is locked to a 200 ms cadence with half its frames
-    /// dropped. `ComposeAhead::Always` on the window keeps ZGUI composing at
-    /// the animation cadence while the mailbox decides what reaches the screen.
     pub const fn wait_for_frame(&self, _timeout_ms: u32) -> bool {
         true
     }
 
-    /// The chain is the window: every configure changes its extent, and there
-    /// is no larger canvas to settle back from.
-    /// Declares a window extent before the swapchain has followed it.
-    ///
-    /// KWin decides where a maximized frame goes from the geometry declared at
-    /// the start of the animation. Calling this on configure, with the extent
-    /// the compositor just granted, keeps that geometry in step with the new
-    /// surface; declaring the old swapchain extent centers the old window in
-    /// the new one and leaves the frame offset by half the difference.
+    /// Declares the window extent before the swapchain has followed a resize.
     pub fn declare(&self, width: u32, height: u32, scale: f32) {
         self.surface.pre_present_frame(
             Size::<i32, Device>::new(width as i32, height as i32),
@@ -218,11 +224,6 @@ impl Chain {
         );
     }
 
-    /// Resizes to the requested extent and reports the extent it actually got.
-    /// A maximize configure can arrive before the surface itself grows, in
-    /// which case libplacebo caps the swapchain at the old extent; the UI must
-    /// be rebuilt for what was granted, not for what was asked for, or it is
-    /// drawn large and scaled down into the smaller surface.
     pub fn configure(&mut self, ui: (u32, u32)) -> (u32, u32) {
         if (self.width, self.height) != ui {
             self.resize(ui.0, ui.1);
@@ -241,7 +242,7 @@ impl Chain {
         // SAFETY: the swapchain is live; libplacebo writes back the extent it
         // actually created, which can differ from the request by surface caps.
         if !unsafe { pl::pl_swapchain_resize(self.swapchain, &mut width, &mut height) } {
-            warn!(target: "ui", "Wayland: swapchain resize failed");
+            warn!(target: "ui", "WSI: swapchain resize failed");
             return false;
         }
         self.width = u32::try_from(width).unwrap_or(1);
@@ -249,7 +250,6 @@ impl Chain {
         true
     }
 
-    /// Acquires the next image and turns it into a libplacebo frame.
     pub fn begin(&self, _ui: (u32, u32)) -> Option<Acquired> {
         if !self.presentable() {
             return None;
@@ -270,20 +270,13 @@ impl Chain {
         })
     }
 
-    /// Submits the render commands and commits the image to the surface.
-    ///
-    /// The extent passed in is the one the swapchain actually presented, which
-    /// can lead the surface's own configure during a maximize. Declaring that
-    /// extent here keeps `set_window_geometry` in step with the buffer; using
-    /// the surface's stale size makes KWin center an old-size window inside
-    /// the new one and place the frame off-screen.
     pub fn end(&self, width: u32, height: u32, scale: f64) -> bool {
         if !self.presentable() {
             return false;
         }
         // SAFETY: a frame was acquired and rendered before this call.
         if !unsafe { pl::pl_swapchain_submit_frame(self.swapchain) } {
-            warn!(target: "ui", "Wayland: swapchain submit failed");
+            warn!(target: "ui", "WSI: swapchain submit failed");
             return false;
         }
         self.surface
@@ -294,7 +287,7 @@ impl Chain {
     }
 
     pub fn present_failed(&self) {
-        warn!(target: "ui", "Wayland: present failed");
+        warn!(target: "ui", "WSI: present failed");
     }
 }
 

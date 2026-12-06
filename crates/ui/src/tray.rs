@@ -50,23 +50,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyMenu;
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-use windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::HMENU;
 use windows_sys::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
-use windows_sys::Win32::UI::WindowsAndMessaging::ICON_BIG;
-use windows_sys::Win32::UI::WindowsAndMessaging::ICON_SMALL;
 use windows_sys::Win32::UI::WindowsAndMessaging::LR_DEFAULTCOLOR;
 use windows_sys::Win32::UI::WindowsAndMessaging::MF_STRING;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::RegisterClassW;
 use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXICON;
-use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
-use windows_sys::Win32::UI::WindowsAndMessaging::SM_CYICON;
-use windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSMICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_BOTTOMALIGN;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_LEFTALIGN;
@@ -74,12 +66,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD;
 use windows_sys::Win32::UI::WindowsAndMessaging::TrackPopupMenuEx;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_GETICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONDBLCLK;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP;
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_SETICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSW;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -301,42 +291,6 @@ pub fn load_icon() -> eros::Result<HICON> {
     let icon = icon_at(TRAY_ICON, TRAY_ICON);
     eros::ensure!(!icon.is_null(), "bundled icon.ico could not be loaded");
     Ok(icon)
-}
-
-/// Sets the window's title-bar and task-bar icon from the bundled `.ico`.
-///
-/// The `.ico` rather than the `.png`: a window takes an `HICON`, and the icon
-/// file already carries the images Windows asks for at each size, while the PNG
-/// would need a decoder to become the straight rows `Surface::set_icon` takes.
-/// This covers the running window; the executable carries the same icon as a
-/// resource (`build.rs`), which is what Explorer and a pinned button read.
-///
-/// Renderer setup calls this again on every swapchain rebuild, so the check for
-/// an icon already set is what keeps a resize from leaking another pair of
-/// handles. An icon given to a window this way lives as long as the window,
-/// which is why neither is destroyed here.
-pub fn set_window_icon(hwnd: HWND) {
-    // SAFETY: `hwnd` is this process's window, and the message reads no pointers.
-    if unsafe { SendMessageW(hwnd, WM_GETICON, ICON_BIG as WPARAM, 0) } != 0 {
-        return;
-    }
-    // SAFETY: plain system metric queries.
-    let (big_w, big_h) = unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) };
-    // SAFETY: plain system metric queries.
-    let (small_w, small_h) =
-        unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
-    let big = icon_at(big_w, big_h);
-    if big.is_null() {
-        return;
-    }
-    let small = icon_at(small_w, small_h);
-    let small = if small.is_null() { big } else { small };
-    // SAFETY: both handles were created just above and belong to the window
-    // from here on; it is destroyed with the window.
-    unsafe {
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
-    }
 }
 
 /// Creates an `HICON` from the bundled `.ico`, at the size closest to `cx` by

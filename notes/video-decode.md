@@ -6,9 +6,9 @@ per video frame into the swapchain (`notes/linux-port.md` for the Windows and
 Wayland chains).
 
 **Decision: VA-API on Linux, D3D12 Video on Windows. Vulkan Video and D3D11VA
-are not used.** The Windows half needs revisiting now that the DXGI chain (and
-the D3D12 device/queue it owned) is going away; the measurements and the Linux
-path below still stand.
+are not used.** The Windows half is deferred now that the DXGI chain (and the
+D3D12 device/queue it owned) is gone; the measurements and the Linux path below
+still stand.
 
 ## Vulkan Video is out
 
@@ -102,6 +102,11 @@ is the orchestration every player uses, and the `libav` feature keeps it out of
 the binaries that do not play video.
 
 ## Windows: D3D12 Video
+
+**Historical proposal, not the current plan.** It assumed `dxgi.rs` owned the
+D3D12 device and the Vulkan import path; both were removed with DXGI. The
+hardware measurements below are still valid, but the Windows decode path has to
+be redesigned around the WSI chain.
 
 D3D11VA was the first draft of this section and it was the wrong instinct: it
 would make the Windows path *four* APIs (D3D11 decode, D3D12 swapchain, Vulkan

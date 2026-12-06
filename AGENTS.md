@@ -71,7 +71,7 @@ through `recordDir`; nothing records until a directory is configured.
   A plain `cargo check -p daemon --target x86_64-pc-windows-msvc` still works
   against the global `~/.cargo/config.toml` + `~/.cache/xwin` setup. No Windows
   machine is involved.
-- UI: `cargo run -p siphon-ui` (binary `siphon`, ZGUI + DXGI). It starts `siphon-daemon.exe` next to itself if the admin named pipe is not listening; the tray has Open / Restart service / Quit. `siphon.exe --restart-service` does the same process-level restart headlessly. There is no Windows service: the daemon is the UI's child and both die with the session, so nothing runs while the user is logged out and nothing may assume a clean shutdown.
+- UI: `cargo run -p siphon-ui` (binary `siphon`, ZGUI + Vulkan WSI). It starts `siphon-daemon.exe` next to itself if the admin named pipe is not listening; the tray has Open / Restart service / Quit. `siphon.exe --restart-service` does the same process-level restart headlessly. There is no Windows service: the daemon is the UI's child and both die with the session, so nothing runs while the user is logged out and nothing may assume a clean shutdown.
 - Dev iteration against Nix: the Rust builds are split by crane
   (`nix/windows.nix`, `nix/linux.nix`) into a dependency layer plus one
   derivation per binary, so editing a crate rebuilds that crate, not the ~500
@@ -153,7 +153,7 @@ detail: `notes/architecture.md`.
   typed protocol, postcard framing, the object header, the UI-side client, and
   `quic.rs`, the pinned QUIC carrier), `settings.rs` (the per-client settings
   schema) and `store.rs` (the JSON file layer).
-- `crates/ui` (`siphon-ui`, binary `siphon`) — the ZGUI window presented through the DXGI flip chain ported from the video spike, the native tray, the Riffle client worker, and the daemon lifecycle (auto-start, PID-file restart). Builds on Linux too; `notes/riffle.md` has the split and the SDR/HDR state.
+- `crates/ui` (`siphon-ui`, binary `siphon`) — the ZGUI window presented through Vulkan WSI (libplacebo owns the swapchain on both platforms), the native tray, the Riffle client worker, and the daemon lifecycle (auto-start, PID-file restart). Builds on Linux too; `notes/riffle.md` has the split and the SDR/HDR state.
 
 ## Rules (do not "simplify")
 

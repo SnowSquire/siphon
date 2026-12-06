@@ -1,10 +1,9 @@
 # Linux port
 
 The port is done except video. Linux is where the UI is iterated on away from the
-Windows desktop: same ZGUI view, same daemon, same RPC. Windows presentation is
-moving to Vulkan WSI; the DXGI chain is being removed and the Wayland chain is the
-template. Only the tray, single-instance handover and the Win32 shell remain
-Windows-only.
+Windows desktop: same ZGUI view, same daemon, same RPC, and now the same Vulkan
+WSI chain. DXGI is gone. Only the tray, single-instance handover and the Win32
+shell remain Windows-only.
 
 ## Decisions
 
@@ -25,20 +24,20 @@ Windows-only.
 
 ## Present path
 
-Windows composes ZGUI's interface into a `Bgra8Unorm` texture and hands it to
-libplacebo, which draws it into DXGI backbuffers. Linux does the same with the
-swapchain Vulkan already has:
+Both platforms compose ZGUI's interface into a `Bgra8Unorm` texture and hand it
+to libplacebo, which draws into a `VkSwapchainKHR` it owns:
 
-- `pl_vulkan_create_swapchain` over a `VkSurfaceKHR` built from ZGUI's
-  `RawWindowHandle::Wayland` (`wl_display`, `wl_surface`). **Not** a wgpu surface:
+- `pl_vulkan_create_swapchain` over a `VkSurfaceKHR` built from ZGUI's raw handles
+  (`wl_display` + `wl_surface` on Wayland, `HWND` + `HINSTANCE` on Win32).
+  **Not** a wgpu surface:
   libplacebo drawing straight into the presented image is one copy fewer, and the
   chain stays ours to shape.
 - `present_mode = VK_PRESENT_MODE_MAILBOX_KHR`, `swapchain_depth = 2`.
   `swapchain_depth` counts frames in flight, not buffers — libplacebo asks for
   `depth + 1` images (`src/vulkan/swapchain.c:409`), so two in flight is three
   images: one displayed, one in the mailbox, one being drawn. Presenting a fourth
-  supersedes the mailbox's pending image and hands it straight back. Same
-  arrangement as DXGI's `BufferCount: 3`.
+  supersedes the mailbox's pending image and hands it straight back. Three
+  images in flight, latest-frame-wins.
 - Probe `vkGetPhysicalDeviceSurfacePresentModesKHR` before creating the chain:
   libplacebo silently falls back to FIFO when the requested mode is unsupported
   (`swapchain.c:435-441`), and FIFO waits for the display, which the UI thread
@@ -50,10 +49,7 @@ swapchain Vulkan already has:
   has not delivered a frame callback, keeping the damage flag. If a hidden window
   still parks inside the driver, the fix is our own `VkSwapchainKHR` with a finite
   acquire timeout — not a copy back into a wgpu surface.
-- **The canvas policy is Windows-only.** Windows grows to the requested size
-  immediately and shrinks once it settles (`SETTLE`, 400 ms, never during a drag),
-  edge-extending the interface's outermost texels into the extra area. Wayland
-  follows the surface extent exactly: Mesa's WSI *scales* an image that differs
+- **The chain follows the surface extent.** WSI *scales* an image that differs
   from the surface instead of cropping it, so a larger canvas would scale the
   whole interface down. `pl_swapchain_resize` writes back the granted extent and
   `Chain::configure` returns it, so the renderer rebuilds the UI for what was
@@ -69,33 +65,32 @@ Both presentation choices belong to the client, so they live in
 beside the daemon's `config.json`: a display belongs to the screen a window is on,
 and a second UI must be able to differ.
 
-- **HDR.** `HdrMode::Off | Auto | On` is unchanged as a setting; with WSI it maps
-  to surface format/color-space selection (10-bit + `HDR10_ST2084`) instead of
-  `configure_hdr`. The mode is still fixed at chain creation, so changing it
-  rebuilds the chain before the frame is acquired. `SIPHON_HDR=off|auto|on`
-  overrides it for a session. Default `Auto`. The Windows mapping is not written
-  yet; the DXGI implementation is only useful as a statement of intent.
+- **HDR.** `HdrMode::Off | Auto | On` is unchanged as a setting. With WSI it is
+  read once at chain creation and applied as a BT.2020/PQ colorspace hint
+  (`pl_swapchain_colorspace_hint`), so libplacebo picks a 10-bit HDR surface
+  format when the display offers one. Linux stays SDR. Changing the setting
+  does not rebuild the chain yet; neither does the old `SIPHON_HDR` override.
+  Default `Auto`.
 - **Tearing.** No longer a present-mode control. Both platforms use
-  `VK_PRESENT_MODE_MAILBOX_KHR` (Wayland already prefers it at
-  `chain/wayland.rs:101-111`, with FIFO/RELAXED fallbacks): no queue, no tearing,
-  latest-frame-wins. The setting stays in `ui.json` so client files remain
-  portable between platforms, but it has no effect.
+  `VK_PRESENT_MODE_MAILBOX_KHR` (`chain/wsi.rs`, with FIFO/RELAXED fallbacks):
+  no queue, no tearing, latest-frame-wins. The setting stays in `ui.json` so
+  client files remain portable between platforms, but it has no effect.
 
 The SDR white point and HDR target color still want a real display to verify;
 nothing here has run on Windows hardware.
 
 ## The seam
 
-One concrete `Chain` per platform, selected by `#[cfg]` rather than a trait object
-(only one backend is ever linked):
+One `Chain` (`chain/wsi.rs`) on both platforms; the only split inside it is the
+raw surface creation (Win32 `HWND`/`HINSTANCE` vs Wayland `wl_display`/`wl_surface`):
 
-| method | win32 | wayland |
-|---|---|---|
-| `configure(ui)` | monitor-sized growth on overflow + settle timer | `pl_swapchain_resize` to `ui` |
-| `settle(ui)` | shrink after `SETTLE` when `GetCapture() == null` | no-op |
-| `wait_for_frame(ms)` | frame-latency waitable object | no-op (mailbox swapchain paces itself) |
-| `begin(ui) -> Option<Acquired>` | current backbuffer + cached `pl_tex` + build `pl_frame` | `pl_swapchain_start_frame` + `pl_frame_from_swapchain` |
-| `end() -> bool` | `Present1` | `submit_frame` + `swap_buffers` |
+| method | behaviour |
+|---|---|
+| `configure(ui)` | `pl_swapchain_resize` to `ui`, returns the granted extent |
+| `settle(ui)` | no-op — there is no larger canvas to shrink back from |
+| `wait_for_frame(ms)` | no-op (mailbox swapchain paces itself) |
+| `begin(ui) -> Option<Acquired>` | `pl_swapchain_start_frame` + `pl_frame_from_swapchain` |
+| `end() -> bool` | `submit_frame` + `swap_buffers` |
 
 Everything above it — the overlay parts, `pl_render_image`, the handover
 semaphore — is shared. The chain owns its per-buffer textures and destroys them
@@ -151,9 +146,10 @@ feature is on.
 
 ## Video
 
-Deferred. The backend is settled: **VA-API on Linux, D3D12 Video on Windows**, with
-libplacebo importing decoded frames without a copy — `notes/video-decode.md` has
-the plan, the measurements and the driver trap. Transport is Riffle's media lane
+Deferred. Linux is settled on **VA-API**; Windows is unsettled now that the
+D3D12 device/import path went away with DXGI (`notes/video-decode.md` has the
+measurements). The goal is still libplacebo importing decoded frames without a
+copy. Transport is Riffle's media lane
 over the admin connection (`notes/riffle.md`): the UI reassembles whole access
 units, but nothing decodes them yet.
 

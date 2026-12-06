@@ -151,8 +151,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     let window = window.with_fonts(fonts);
 
     // Both platforms compose the interface into a texture and present it
-    // through a chain: DXGI on Windows, a Vulkan swapchain on Wayland. Only the
-    // chain differs, and it is chosen inside the renderer factory.
+    // through the same Vulkan WSI chain; only the raw surface handle differs.
     //
     let window = {
         let (gpu, _decode) = crate::gpu::create()?;

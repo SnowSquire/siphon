@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-// The DXGI/Vulkan glue is FFI: one unsafe block per call site with one SAFETY
+// The Vulkan WSI glue is FFI: one unsafe block per call site with one SAFETY
 // comment covers the few calls it makes. API names are names, not code.
 #![allow(
     clippy::multiple_unsafe_ops_per_block,
@@ -38,10 +38,6 @@ mod riffle;
 mod service;
 mod settings;
 
-#[cfg(windows)]
-mod dxgi;
-#[cfg(windows)]
-mod sdr;
 #[cfg(windows)]
 mod tray;
 
