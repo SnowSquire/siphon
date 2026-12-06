@@ -175,19 +175,44 @@ pub const MAX_OUT: usize = 1 << 20;
 /// writer, and [`PipeSignal`] is what tells it there is something to write.
 pub type Outbound = Rc<RefCell<Vec<u8>>>;
 
+/// Where one admin connection is in the Riffle handshake.
+pub enum Phase {
+    /// Accepted, but no `Welcome`/`Snapshot` queued yet. A provisional
+    /// connection may send exactly one `PairConfirm` and nothing else.
+    Handshake { provisional: Option<Provisional> },
+    /// The welcome and snapshot were queued; requests are served.
+    Ready,
+}
+
+/// The write half: available, or owned by a write future right now.
+pub enum Writer {
+    Idle(AdminWriter),
+    InFlight,
+}
+
+impl Writer {
+    fn take(&mut self) -> Option<AdminWriter> {
+        match std::mem::replace(self, Self::InFlight) {
+            Self::Idle(writer) => Some(writer),
+            Self::InFlight => None,
+        }
+    }
+}
+
 /// One admin connection's protocol state. Owned by the daemon loop.
 pub struct Conn {
     /// The read half, absent only while a read future owns it.
     pub reader: Option<AdminReader>,
-    /// The write half, absent only while a write future owns it.
-    pub writer: Option<AdminWriter>,
+    /// The write half, with its in-flight state.
+    pub writer: Writer,
     pub decoder: FrameDecoder,
     /// Encoded frames waiting to be written: control, and on the pipe media.
     pub out: Outbound,
     /// The buffer a completed write hands back, emptied for reuse.
     pub spare: Vec<u8>,
-    /// The handshake completed and the snapshot was queued.
-    pub ready: bool,
+    /// Handshake state. A connection is not served until it is ready, and a
+    /// provisional one is a handshake with a pairing attempt attached.
+    pub phase: Phase,
     /// The lanes this connection opened. Per connection, because a lane is a
     /// reader position on one UI: it is not daemon state, and one UI cannot see
     /// or close another's.
@@ -205,9 +230,6 @@ pub struct Conn {
     /// range each one gets. A producer that is restarted for a seek keeps the
     /// lane it already had, so its ids stay in one monotonic range.
     lanes_opened: u64,
-    /// Set while the connection is a pairing attempt: it may send exactly one
-    /// `PairConfirm` and nothing else.
-    pub provisional: Option<Provisional>,
 }
 
 impl Conn {
@@ -215,17 +237,46 @@ impl Conn {
     pub fn new(stream: AdminStream) -> Self {
         Self {
             reader: Some(stream.reader),
-            writer: Some(stream.writer),
+            writer: Writer::Idle(stream.writer),
             decoder: FrameDecoder::new(),
             out: Rc::new(RefCell::new(Vec::new())),
             spare: Vec::new(),
-            ready: false,
+            phase: Phase::Handshake {
+                provisional: stream.provisional,
+            },
             lanes: Lanes::default(),
             datagrams: stream.datagrams,
             media: None,
             producers: HashMap::new(),
             lanes_opened: 0,
-            provisional: stream.provisional,
+        }
+    }
+
+    /// Whether the handshake finished and the connection may be served.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.phase, Phase::Ready)
+    }
+
+    /// The pairing attempt this connection is, if it is one.
+    #[must_use]
+    pub const fn provisional(&self) -> Option<&Provisional> {
+        match &self.phase {
+            Phase::Handshake { provisional } => provisional.as_ref(),
+            Phase::Ready => None,
+        }
+    }
+
+    /// Finish the handshake: the welcome and snapshot are queued.
+    pub fn mark_ready(&mut self) {
+        self.phase = Phase::Ready;
+    }
+
+    /// The pairing attempt is over (confirmed or refused); the connection is
+    /// no longer provisional, but is not ready until its welcome is queued.
+    pub fn clear_provisional(&mut self) {
+        if let Phase::Handshake { provisional } = &mut self.phase {
+            *provisional = None;
         }
     }
 
@@ -312,7 +363,7 @@ impl Conn {
     }
 
     /// Takes the write half to arm the next write.
-    pub const fn take_writer(&mut self) -> Option<AdminWriter> {
+    pub fn take_writer(&mut self) -> Option<AdminWriter> {
         self.writer.take()
     }
 

@@ -452,7 +452,7 @@ impl App {
             crate::hermes::Hermes::Connecting { .. } | crate::hermes::Hermes::Down { .. } => {}
         }
         at = at.min(self.update_check_at);
-        if conns.iter().flatten().any(|conn| conn.ready) {
+        if conns.iter().flatten().any(riffle::Conn::is_ready) {
             at = at.min(self.telemetry_at);
         }
         // The verifier reads a snapshot, so somebody has to keep it in step
@@ -462,11 +462,7 @@ impl App {
         }
         // A pairing attempt has a real deadline of its own, shorter than the
         // minute the loop would otherwise sleep for.
-        for provisional in conns
-            .iter()
-            .flatten()
-            .filter_map(|conn| conn.provisional.as_ref())
-        {
+        for provisional in conns.iter().flatten().filter_map(|conn| conn.provisional()) {
             at = at.min(provisional.expires + Duration::from_millis(1));
         }
         at.saturating_duration_since(now)
@@ -523,7 +519,7 @@ impl App {
                 let Some(conn) = conns[id].as_mut() else {
                     return;
                 };
-                conn.writer = Some(writer);
+                conn.writer = riffle::Writer::Idle(writer);
                 if result.is_err() {
                     self.close_conn(conns, id);
                     return;
@@ -590,7 +586,7 @@ impl App {
                 // A provisional connection may send that one message and
                 // nothing else; the daemon serves it no state until the code
                 // matches.
-                Ok(_) if conn.provisional.is_some() => {
+                Ok(_) if conn.provisional().is_some() => {
                     warn!(target: "rpc", "quic: a provisional connection sent something else");
                     close = true;
                     break;
@@ -622,7 +618,7 @@ impl App {
                         close = true;
                         break;
                     }
-                    conn.ready = true;
+                    conn.mark_ready();
                 }
                 Ok(siphon_shared::riffle::ClientMessage::Request {
                     id: request_id,
@@ -664,7 +660,7 @@ impl App {
     /// reactor. Pairing happens once, on a human's keystroke, but a blocking
     /// read there would stall every other task all the same.
     async fn confirm_pairing(&self, conn: &mut riffle::Conn, sas: &str, name: &str) -> bool {
-        let Some(provisional) = conn.provisional.as_ref() else {
+        let Some(provisional) = conn.provisional() else {
             warn!(target: "rpc", "rpc: PairConfirm on a connection that was not pairing");
             return false;
         };
@@ -697,14 +693,14 @@ impl App {
         }
         info!(target: "rpc", %name, %spki, "quic: paired a new client");
 
-        conn.provisional = None;
+        conn.clear_provisional();
         let snapshot = self.snapshot(&conn.lanes, conn.stats(Instant::now()));
         let queued = conn.push(&ServerMessage::Welcome {
             protocol: siphon_shared::riffle::PROTOCOL_VERSION,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
         }) && conn.push(&ServerMessage::Snapshot(Box::new(snapshot)));
         if queued {
-            conn.ready = true;
+            conn.mark_ready();
             // The window has done its job: nothing else may be admitted with an
             // unknown key.
             if let Err(error) = PairingWindow::close_async(trust.pairing()).await {
@@ -728,7 +724,7 @@ impl App {
             .enumerate()
             .filter(|(_, slot)| {
                 slot.as_ref()
-                    .and_then(|conn| conn.provisional.as_ref())
+                    .and_then(|conn| conn.provisional())
                     .is_some_and(|provisional| provisional.expires <= now)
             })
             .map(|(id, _)| id)
@@ -753,7 +749,7 @@ impl App {
                 continue;
             }
             for conn in conns.iter_mut().flatten() {
-                if conn.ready {
+                if conn.is_ready() {
                     conn.out.borrow_mut().extend_from_slice(&self.frame);
                 }
             }
@@ -769,7 +765,7 @@ impl App {
                 overflowed.push(id);
                 continue;
             }
-            if conn.ready
+            if conn.is_ready()
                 && out_len > 0
                 && let Some(writer) = conn.take_writer()
             {
