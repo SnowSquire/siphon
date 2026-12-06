@@ -236,9 +236,6 @@ pub struct StreamRuntime {
     /// identity; `key.channel` is.
     login: String,
     title: String,
-    /// Set when the pipeline was stopped on purpose. Nothing can be watching
-    /// yet, so this is the only reason a runtime outlives its recording.
-    stopped: Cell<bool>,
     dvr: Rc<Dvr>,
     client: Rc<Client>,
     wakes: Rc<WakeSet>,
@@ -289,7 +286,6 @@ impl StreamRuntime {
     }
 
     fn stop(&self) {
-        self.stopped.set(true);
         self.dvr.stop();
         self.reader_wake.wake();
         self.registration.borrow_mut().take();
@@ -831,7 +827,6 @@ impl Registry {
             key: key.clone(),
             login: data.login.clone(),
             title: data.title.clone(),
-            stopped: Cell::new(false),
             dvr,
             client: Rc::clone(&self.client),
             wakes,
@@ -1385,9 +1380,7 @@ impl Registry {
             .borrow()
             .last()
             .map_or(0, |segment| segment.meta.end_ms());
-        let state = if runtime.stopped.get() {
-            PipelineState::Stopped
-        } else if metrics.segment_tail.get() > 0 {
+        let state = if metrics.segment_tail.get() > 0 {
             PipelineState::Live
         } else if last_error.is_some() {
             PipelineState::Failed
