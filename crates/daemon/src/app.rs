@@ -161,6 +161,27 @@ pub enum JobDone {
     Registry(Job),
 }
 
+/// The GQL baseline's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Baseline {
+    /// Nothing owed: the last fetch succeeded, or there is nothing to fetch.
+    #[default]
+    Idle,
+    /// A fetch is owed at `at`.
+    Due { at: Instant },
+    /// One is running; its completion decides whether it becomes `Idle` or
+    /// `Due` again.
+    Fetching,
+}
+
+impl Baseline {
+    /// Whether the minute clock is due. Pure so the decision is testable
+    /// without a reactor or a live GQL request.
+    pub(crate) fn due(self, connecting: bool, now: Instant) -> bool {
+        matches!(self, Self::Due { at } if !connecting && now >= at)
+    }
+}
+
 /// The update work in flight. `update` is the offer; this is what is being done
 /// about it, so "busy" and "which job will finish" are one fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,15 +215,9 @@ pub struct App {
     frame: Vec<u8>,
     /// When the next counter flush is due, while a UI is connected.
     telemetry_at: Instant,
-    /// The next GQL baseline attempt. `None` after a success; set a minute out
-    /// when a fetch fails. A required baseline keeps its clock even while
-    /// Hermes is connected: the retry must end in a successful fetch.
-    pub(crate) baseline_at: Option<Instant>,
-    /// A successful baseline is owed at startup and at every Hermes welcome.
-    /// Cleared only by a successful fetch, never by a failed one.
-    pub(crate) baseline_required: bool,
-    /// One baseline fetch at a time: a tick must never start a second one.
-    pub(crate) baseline_fetching: bool,
+    /// The GQL baseline: owed at startup and after every welcome, retried on a
+    /// minute clock until it succeeds, and never fetched twice at once.
+    pub(crate) baseline: Baseline,
     pub(crate) client_id: Option<String>,
 
     pub(crate) channels: HashMap<u64, ChannelDetail>,
@@ -282,9 +297,7 @@ impl App {
             telemetry_at: Instant::now() + crate::constants::TELEMETRY_INTERVAL,
             // Due at startup: the first tick fetches the baseline before the
             // socket has anything to subscribe to.
-            baseline_at: Some(Instant::now()),
-            baseline_required: true,
-            baseline_fetching: false,
+            baseline: Baseline::Due { at: Instant::now() },
             client_id,
             channels,
             avatars_pending: HashSet::new(),
@@ -412,11 +425,10 @@ impl App {
     fn next_deadline(&self, conns: &[Option<riffle::Conn>]) -> Duration {
         let now = Instant::now();
         let mut at = now + Duration::from_mins(1);
-        if let Some(baseline_at) = self.baseline_at
-            && !self.baseline_fetching
-            && self.baseline_required
+        if let Baseline::Due { at: due } = self.baseline
+            && !matches!(self.hermes, crate::hermes::Hermes::Connecting { .. })
         {
-            at = at.min(baseline_at);
+            at = at.min(due);
         }
         match &self.hermes {
             crate::hermes::Hermes::Down { retry_at, .. }
@@ -1767,12 +1779,14 @@ mod tests {
     fn a_failed_baseline_retries_on_a_minute_clock() {
         let mut app = app();
         app.schedule_baseline_retry();
-        let at = app.baseline_at.expect("a failure arms a retry");
+        let Baseline::Due { at } = app.baseline else {
+            panic!("a failure arms a retry");
+        };
         assert!(at >= Instant::now() + Duration::from_secs(59));
         assert!(at <= Instant::now() + Duration::from_secs(61));
         // A failure does not discharge the owe: the retry must end in a
         // successful fetch, even while a Hermes socket is up.
-        assert!(app.baseline_required);
+        assert!(!matches!(app.baseline, Baseline::Idle));
     }
 
     /// Lanes are per connection, so the snapshot is built from the asking

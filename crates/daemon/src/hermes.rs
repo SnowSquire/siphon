@@ -19,6 +19,7 @@ use sonic_rs::Value;
 use sonic_rs::json;
 
 use crate::app::App;
+use crate::app::Baseline;
 use crate::app::JobDone;
 use crate::gql;
 use crate::gql::ChannelDetail;
@@ -208,7 +209,7 @@ impl App {
     /// until it succeeds, even across a healthy socket. Once it succeeds the
     /// clock parks, so a stable connection is never polled.
     pub(crate) fn start_baseline_refresh(&mut self) {
-        if self.baseline_fetching {
+        if matches!(self.baseline, Baseline::Fetching) {
             return;
         }
         let mut ids: Vec<u64> = self
@@ -223,12 +224,10 @@ impl App {
             }
         }
         if ids.is_empty() {
-            self.baseline_at = None;
-            self.baseline_required = false;
+            self.baseline = Baseline::Idle;
             return;
         }
-        self.baseline_fetching = true;
-        self.baseline_at = None;
+        self.baseline = Baseline::Fetching;
         let client = std::rc::Rc::clone(&self.client);
         let client_id = self.client_id.clone();
         self.spawn_job(async move {
@@ -238,7 +237,9 @@ impl App {
     }
 
     pub(crate) fn schedule_baseline_retry(&mut self) {
-        self.baseline_at = Some(Instant::now() + crate::constants::HERMES_BASELINE_RETRY);
+        self.baseline = Baseline::Due {
+            at: Instant::now() + crate::constants::HERMES_BASELINE_RETRY,
+        };
         tracing::info!(
             target: "hermes",
             "retrying the GQL baseline in {:?}",
@@ -249,11 +250,8 @@ impl App {
     /// Called from the loop's tick: a required baseline is retried on its
     /// minute deadline until one fetch succeeds.
     pub(crate) fn maybe_baseline_refresh(&mut self) {
-        if baseline_due(
-            self.baseline_at,
-            self.baseline_fetching,
+        if self.baseline.due(
             matches!(self.hermes, Hermes::Connecting { .. }),
-            self.baseline_required,
             Instant::now(),
         ) {
             self.start_baseline_refresh();
@@ -310,7 +308,7 @@ impl App {
     /// minute deadline rather than at the socket reconnect's backoff.
     pub(crate) async fn complete_baseline(&mut self, outcome: BaselineOutcome) {
         let BaselineOutcome { ids, result } = outcome;
-        self.baseline_fetching = false;
+        self.baseline = Baseline::Idle;
         match result {
             Ok(channels) => {
                 if channels.is_empty() {
@@ -347,8 +345,6 @@ impl App {
                     self.apply_prune_ids(&missing);
                 }
                 self.monitor_live_channels();
-                self.baseline_at = None;
-                self.baseline_required = false;
             }
             Err(error) => {
                 self.bus.log(
@@ -684,8 +680,7 @@ impl App {
                 // alone cannot refresh a title that went stale while we were
                 // away. The minute clock stays armed until one fetch succeeds,
                 // even though the socket is healthy in the meantime.
-                self.baseline_required = true;
-                self.baseline_at = Some(Instant::now());
+                self.baseline = Baseline::Due { at: Instant::now() };
                 self.maybe_baseline_refresh();
             }
             Some("keepalive") => {}
@@ -1181,18 +1176,6 @@ impl App {
     }
 }
 
-/// Whether the minute clock is due. Kept pure so the decision can be tested
-/// without a reactor or a live GQL request.
-fn baseline_due(
-    baseline_at: Option<Instant>,
-    fetching: bool,
-    connecting: bool,
-    required: bool,
-    now: Instant,
-) -> bool {
-    !fetching && !connecting && required && baseline_at.is_some_and(|at| now >= at)
-}
-
 /// The display name for a game move. Twitch's notification carries the game's
 /// `name` but not its `displayName`; taking the cached one would label the new
 /// game with the old one's name. An explicit field wins, then the new name.
@@ -1240,18 +1223,17 @@ mod tests {
     #[test]
     fn the_baseline_clock_runs_only_for_a_required_fetch() {
         let now = Instant::now();
-        assert!(baseline_due(Some(now), false, false, true, now));
-        assert!(!baseline_due(None, false, false, true, now));
-        assert!(!baseline_due(Some(now), true, false, true, now));
-        assert!(!baseline_due(Some(now), false, true, true, now));
-        assert!(!baseline_due(Some(now), false, false, false, now));
-        assert!(!baseline_due(
-            Some(now + Duration::from_secs(1)),
-            false,
-            false,
-            true,
-            now
-        ));
+        let due = Baseline::Due { at: now };
+        assert!(due.due(false, now));
+        assert!(!Baseline::Idle.due(false, now));
+        assert!(!due.due(true, now), "a connect is already in flight");
+        assert!(!Baseline::Fetching.due(false, now));
+        assert!(
+            !Baseline::Due {
+                at: now + Duration::from_secs(1)
+            }
+            .due(false, now)
+        );
     }
 
     #[test]
