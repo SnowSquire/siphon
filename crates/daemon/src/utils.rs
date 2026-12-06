@@ -4,9 +4,29 @@ use std::num::NonZeroU16;
 use rand::RngExt;
 use rand::distr::Alphanumeric;
 
+/// A wrapping epoch token for "is this event still current?" checks.
+///
+/// A producer bumps it when state changes and an event carries the value it was
+/// armed for; the consumer compares and ignores a stale event. One type so the
+/// comparison is never between a counter and a copy of it in another field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Generation(u64);
+
+impl Generation {
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Bump and return the new value.
+    pub const fn bump(&mut self) -> Self {
+        self.0 = self.0.wrapping_add(1);
+        *self
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NanoId(u128);
-
 impl NanoId {
     const ALPHABET: &[u8; 64] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-";
     const LEN: usize = 21;
@@ -368,6 +388,14 @@ pub fn attribute<'a>(value: &'a str, name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_generation_wraps_and_distinguishes_epochs() {
+        let mut generation = Generation(u64::MAX);
+        assert_eq!(generation.get(), u64::MAX);
+        assert_eq!(generation.bump().get(), 0);
+        assert_eq!(generation.get(), 0);
+    }
 
     #[test]
     fn decodes_base64_and_round_trips() {

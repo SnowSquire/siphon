@@ -129,6 +129,7 @@ use crate::spool::ArenaSet;
 use crate::spool::ConsumerWake;
 use crate::spool::SlotView;
 use crate::spool::WakeSet;
+use crate::utils::Generation;
 
 /// A jump larger than this between consecutive live records is a gap (an ad or
 /// a reconnect), never normal timestamp jitter.
@@ -447,21 +448,21 @@ struct InFlightChunk {
 #[derive(Default)]
 struct DvrWork {
     in_flight: Option<InFlightChunk>,
-    generation: u64,
+    generation: Generation,
     /// The generation a stall timer is armed for.
-    armed: Option<u64>,
+    armed: Option<Generation>,
 }
 
 impl DvrWork {
     /// Something moved the DVR forward: the next stall timer is a new one.
     const fn progress(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.generation.bump();
         self.armed = None;
     }
 
     /// Arm a stall timer for the current generation, unless one already is.
     /// Returns the generation to hand the timer.
-    fn arm(&mut self) -> Option<u64> {
+    fn arm(&mut self) -> Option<Generation> {
         if self.armed == Some(self.generation) {
             return None;
         }
@@ -469,8 +470,8 @@ impl DvrWork {
         Some(self.generation)
     }
 
-    const fn is_current(&self, generation: u64) -> bool {
-        generation == self.generation
+    const fn is_current(&self, generation: Generation) -> bool {
+        generation.get() == self.generation.get()
     }
 
     const fn in_flight(&self) -> Option<&InFlightChunk> {
@@ -550,7 +551,7 @@ enum Event {
     CopyFailed { run: u32, error: String },
     DvrUpdate,
     DiscoveryDeadline,
-    DvrStall(u64),
+    DvrStall(Generation),
     Stop,
 }
 
@@ -646,7 +647,7 @@ fn spawn_dvr_watcher(dvr: Rc<Dvr>, events: Sender<Event>) {
 struct WaitGeneration<'a> {
     pub(super) dvr: &'a Dvr,
     pub(super) wake: &'a ConsumerWake,
-    pub(super) seen: u64,
+    pub(super) seen: Generation,
 }
 
 impl Future for WaitGeneration<'_> {
@@ -685,7 +686,7 @@ fn block_take(remaining: u64) -> usize {
 
 /// Spawn a one-shot stall watchdog. The generation makes a later progress
 /// invalidate it without keeping a timer handle around.
-fn spawn_stall_timer(generation: u64, events: Sender<Event>) {
+fn spawn_stall_timer(generation: Generation, events: Sender<Event>) {
     compio::runtime::spawn(async move {
         compio::time::sleep(DVR_STALL).await;
         let _ = events.send(Event::DvrStall(generation));

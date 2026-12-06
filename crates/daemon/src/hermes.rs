@@ -27,6 +27,7 @@ use crate::gql::GqlError;
 use crate::gql::StreamGame;
 use crate::http::ws::WsStream;
 use crate::time::now_iso;
+use crate::utils::Generation;
 use crate::utils::NanoId;
 
 /// The endpoint to connect to. `SIPHON_HERMES_URL` points the daemon at the mock
@@ -145,7 +146,7 @@ impl core::fmt::Display for Topic {
 #[derive(Clone, Copy)]
 pub struct SubEntry {
     pub sub_id: NanoId,
-    pub attempt: u64,
+    pub attempt: Generation,
     pub state: SubState,
 }
 
@@ -475,7 +476,7 @@ impl App {
                     topic,
                     SubEntry {
                         sub_id: self.rng.nano_id(),
-                        attempt: 0,
+                        attempt: Generation::default(),
                         state: SubState::Pending,
                     },
                 );
@@ -784,7 +785,7 @@ impl App {
             .filter_map(|topic| {
                 self.sub_ids
                     .get(&topic)
-                    .filter(|entry| entry.attempt == 0)
+                    .filter(|entry| entry.attempt == Generation::default())
                     .map(|entry| (entry.sub_id, topic))
             })
             .collect();
@@ -802,8 +803,7 @@ impl App {
             );
         }
         for &(sub_id, topic) in pairs {
-            self.sub_gen += 1;
-            let attempt = self.sub_gen;
+            let attempt = self.sub_gen.bump();
             if let Some(entry) = self.sub_ids.get_mut(&topic) {
                 entry.attempt = attempt;
                 entry.state = SubState::Pending;

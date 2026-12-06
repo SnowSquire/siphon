@@ -67,6 +67,7 @@ use crate::riffle;
 use crate::time::now_ms;
 use crate::update;
 use crate::utils::CheapRng;
+use crate::utils::Generation;
 use crate::utils::NanoId;
 /// One thing the daemon loop wakes for.
 enum Event {
@@ -148,7 +149,7 @@ pub enum JobDone {
     SaveFinished(Result<(), ConfigError>),
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
-    SubscribeCheckDue(Topic, NanoId, u64),
+    SubscribeCheckDue(Topic, NanoId, Generation),
     ConnectFinished(Box<ConnectOutcome>),
     /// The GQL baseline finished. Unlike the socket, it is retried on a minute
     /// clock until it succeeds.
@@ -232,7 +233,7 @@ pub struct App {
 
     pub(crate) hermes: crate::hermes::Hermes,
     pub(crate) sub_ids: HashMap<Topic, SubEntry>,
-    pub(crate) sub_gen: u64,
+    pub(crate) sub_gen: Generation,
     pub(crate) rng: CheapRng,
 
     pub(crate) update: Option<update::Release>,
@@ -310,7 +311,7 @@ impl App {
                 attempt: 0,
             },
             sub_ids: HashMap::new(),
-            sub_gen: 0,
+            sub_gen: Generation::default(),
             rng: CheapRng::new(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

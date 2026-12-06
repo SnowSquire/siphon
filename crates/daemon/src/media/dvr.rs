@@ -42,6 +42,7 @@ use crate::playlist::InitMap;
 use crate::playlist::Playlist;
 use crate::sha1;
 use crate::spool::ConsumerWake;
+use crate::utils::Generation;
 use crate::utils::attribute;
 use crate::utils::base64_encode;
 use crate::utils::parse_iso8601_millis;
@@ -248,7 +249,7 @@ pub struct Dvr {
     stop: Cell<bool>,
     /// Bumped on every URL/timeline change; a watcher parks on `wake` and
     /// compares the generation.
-    generation: Cell<u64>,
+    generation: Cell<Generation>,
     wake: RefCell<Option<Rc<ConsumerWake>>>,
 }
 
@@ -265,7 +266,7 @@ impl Dvr {
                 live_variant: None,
             }),
             stop: Cell::new(false),
-            generation: Cell::new(0),
+            generation: Cell::new(Generation::default()),
             wake: RefCell::new(None),
         })
     }
@@ -288,12 +289,14 @@ impl Dvr {
 
     /// Current change counter, for a watcher that does not need the value.
     #[must_use]
-    pub const fn generation(&self) -> u64 {
+    pub const fn generation(&self) -> Generation {
         self.generation.get()
     }
 
     fn changed(&self) {
-        self.generation.set(self.generation.get().wrapping_add(1));
+        let mut generation = self.generation.get();
+        generation.bump();
+        self.generation.set(generation);
         if let Some(wake) = self.wake.borrow().as_ref() {
             wake.wake();
         }
