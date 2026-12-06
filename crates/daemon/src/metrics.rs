@@ -6,6 +6,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use siphon_shared::riffle::DiskView;
+use siphon_shared::riffle::DownloaderSummary;
 use siphon_shared::riffle::SegmentRecord;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::Update;
@@ -103,6 +105,17 @@ impl DownloaderMetrics {
     }
 }
 
+impl From<&DownloaderMetrics> for DownloaderSummary {
+    fn from(metrics: &DownloaderMetrics) -> Self {
+        Self {
+            queued: metrics.queued.get(),
+            capacity: metrics.capacity,
+            in_flight: metrics.in_flight.get(),
+            retries: metrics.retries.get(),
+        }
+    }
+}
+
 /// Live counters from one recording task. The disk owns the values; the
 /// registry only reads them for `GetDisk`.
 pub struct DiskMetrics {
@@ -131,6 +144,19 @@ impl DiskMetrics {
 impl Default for DiskMetrics {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl From<&DiskMetrics> for DiskView {
+    fn from(metrics: &DiskMetrics) -> Self {
+        Self {
+            active: metrics.active.get(),
+            runs: metrics.runs.get(),
+            segments: metrics.segments.get(),
+            bytes: metrics.bytes.get(),
+            position_ms: metrics.position_ms.get(),
+            last_error: metrics.last_error.borrow().clone(),
+        }
     }
 }
 

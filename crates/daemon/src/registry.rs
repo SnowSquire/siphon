@@ -1395,14 +1395,9 @@ impl Registry {
             PipelineState::Starting
         };
         let recording = runtime.recording.borrow();
-        let disk = recording.as_ref().map(|recording| DiskView {
-            active: recording.metrics.active.get(),
-            runs: recording.metrics.runs.get(),
-            segments: recording.metrics.segments.get(),
-            bytes: recording.metrics.bytes.get(),
-            position_ms: recording.metrics.position_ms.get(),
-            last_error: recording.metrics.last_error.borrow().clone(),
-        });
+        let disk = recording
+            .as_ref()
+            .map(|recording| DiskView::from(&*recording.metrics));
         PipelineView {
             key: runtime.key.clone(),
             title: runtime.title.clone(),
@@ -1457,14 +1452,7 @@ impl Registry {
         let runtime = self.runtime(key)?;
         let recording = runtime.recording.borrow();
         let metrics = recording.as_ref().map(|recording| &recording.metrics)?;
-        Some(DiskView {
-            active: metrics.active.get(),
-            runs: metrics.runs.get(),
-            segments: metrics.segments.get(),
-            bytes: metrics.bytes.get(),
-            position_ms: metrics.position_ms.get(),
-            last_error: metrics.last_error.borrow().clone(),
-        })
+        Some(DiskView::from(&**metrics))
     }
 
     #[must_use]
@@ -1481,12 +1469,7 @@ impl Registry {
 
     #[must_use]
     pub fn downloader_summary(&self) -> DownloaderSummary {
-        DownloaderSummary {
-            queued: self.downloader_metrics.queued.get(),
-            capacity: self.downloader_metrics.capacity,
-            in_flight: self.downloader_metrics.in_flight.get(),
-            retries: self.downloader_metrics.retries.get(),
-        }
+        DownloaderSummary::from(&*self.downloader_metrics)
     }
 }
 
