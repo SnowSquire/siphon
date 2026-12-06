@@ -94,7 +94,6 @@ pub struct Options {
     pub notify: Option<Notifier>,
     pub keep_runs: bool,
 }
-
 /// Where complete broadcasts go and whether the second orientation is kept.
 pub struct Recording {
     pub output: Option<PathBuf>,
@@ -124,12 +123,14 @@ pub struct Registry {
     client: Rc<Client>,
     arena: Rc<ArenaSet>,
     downloaders: AsyncSender<ToDownloader>,
-    options: Options,
-    /// Disk output root. `None` disables recording. Mutable because the UI can
-    /// move it while the daemon runs; a running recording keeps its directory.
-    output: RefCell<Option<PathBuf>>,
-    /// Record both orientations of a dual-format broadcast.
-    dual_format: Cell<bool>,
+    client_id: Option<String>,
+    auth_token: Option<String>,
+    low_latency: bool,
+    notify: Option<Notifier>,
+    keep_runs: bool,
+    /// The live recording settings: the UI can change them while the daemon
+    /// runs, so they are not part of the immutable options.
+    recording: RefCell<Recording>,
     bus: Rc<Bus>,
     downloader_metrics: Rc<DownloaderMetrics>,
     /// Every channel the registry serves: the followed ones from config, plus
@@ -449,15 +450,24 @@ impl Registry {
         bus: Rc<Bus>,
         jobs: kanal::Sender<Box<JobDone>>,
     ) -> Self {
-        let output = RefCell::new(options.recording.output.clone());
-        let dual_format = Cell::new(options.recording.dual_format);
+        let Options {
+            client_id,
+            auth_token,
+            low_latency,
+            recording,
+            notify,
+            keep_runs,
+        } = options;
         Self {
             client,
             arena,
             downloaders,
-            options,
-            output,
-            dual_format,
+            client_id,
+            auth_token,
+            low_latency,
+            notify,
+            keep_runs,
+            recording: RefCell::new(recording),
             bus,
             downloader_metrics,
             channels: RefCell::new(Vec::new()),
@@ -569,21 +579,25 @@ impl Registry {
 
     #[must_use]
     pub fn can_record(&self) -> bool {
-        self.output.borrow().is_some()
+        self.recording.borrow().output.is_some()
     }
 
     /// Point new recordings at another directory. A running recording keeps the
     /// directory it opened, so a change never splits one broadcast across two.
     pub fn set_output(&self, output: Option<PathBuf>) {
-        *self.output.borrow_mut() = output;
+        self.recording.borrow_mut().output = output;
     }
 
     /// Record both orientations, applied to what is recording right now and to
     /// every later start. The primary recording is unaffected either way: a
     /// single-format broadcast is always recorded, whichever orientation it is.
     pub fn set_dual_format(&self, dual: bool) {
-        if self.dual_format.replace(dual) == dual {
-            return;
+        {
+            let mut recording = self.recording.borrow_mut();
+            if recording.dual_format == dual {
+                return;
+            }
+            recording.dual_format = dual;
         }
         let recording: Vec<Rc<StreamRuntime>> = self
             .streams
@@ -710,10 +724,10 @@ impl Registry {
 
         let resolved = get_variants(
             &self.client,
-            self.options.client_id.as_deref(),
-            self.options.auth_token.as_deref(),
+            self.client_id.as_deref(),
+            self.auth_token.as_deref(),
             login,
-            self.options.low_latency,
+            self.low_latency,
         )
         .await;
         let data = match resolved {
@@ -851,7 +865,7 @@ impl Registry {
         if runtime.is_recording() {
             return;
         }
-        let Some(output) = self.output.borrow().clone() else {
+        let Some(output) = self.recording.borrow().output.clone() else {
             self.bus.publish(Update::Error(Some(
                 "recording needs an output directory".to_owned(),
             )));
@@ -867,8 +881,8 @@ impl Registry {
                 output,
                 stream_id: runtime.broadcast_id,
                 variant: runtime.variant.clone(),
-                keep_runs: self.options.keep_runs,
-                notifier: self.options.notify.clone(),
+                keep_runs: self.keep_runs,
+                notifier: self.notify.clone(),
                 dvr: Rc::clone(&runtime.dvr),
                 client: Rc::clone(&runtime.client),
                 metrics: Rc::clone(&metrics),
@@ -920,7 +934,7 @@ impl Registry {
     /// single-format broadcast (portrait included) has none and is simply
     /// recorded as its primary variant.
     fn maybe_record_second_orientation(&self, runtime: &Rc<StreamRuntime>) {
-        if !self.dual_format.get() || runtime.key.quality.is_some() {
+        if !self.recording.borrow().dual_format || runtime.key.quality.is_some() {
             return;
         }
         let Some(other_kind) = other_orientation(&runtime.variant_kind) else {
