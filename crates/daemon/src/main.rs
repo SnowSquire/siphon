@@ -59,8 +59,6 @@ mod utils;
 #[allow(clippy::future_not_send)]
 mod variant;
 
-mod wake;
-
 use std::rc::Rc;
 
 use clap::Args;

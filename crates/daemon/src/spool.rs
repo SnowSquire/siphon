@@ -30,13 +30,14 @@ use std::rc::Weak;
 use std::task::Context;
 use std::task::Poll;
 
+pub use siphon_shared::wake::CellWake as ConsumerWake;
+
 pub use crate::arena::ArenaFull;
 pub use crate::arena::ArenaSet;
 use crate::arena::SlotMut;
 pub use crate::arena::SlotRef;
 pub use crate::arena::SlotView;
 use crate::constants::SEGMENT_SLOTS_MAX;
-pub use crate::wake::CellWake as ConsumerWake;
 
 /// The consumers a publish must wake.
 ///

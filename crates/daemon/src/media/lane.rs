@@ -49,6 +49,7 @@ use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::codec;
 use siphon_shared::riffle::object::DATAGRAM_HEADER;
 use siphon_shared::riffle::quic::Datagrams;
+use siphon_shared::wake::WakeList;
 use tracing::debug;
 use tracing::warn;
 
@@ -67,7 +68,6 @@ use crate::scheduler::Segment;
 use crate::scheduler::SegmentMessage;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
-use crate::wake::WakeList;
 
 /// One datagram's queue priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,7 +192,7 @@ pub const PIPE_MEDIA_OUT: usize = crate::riffle::MAX_OUT / 2;
 /// The loop owns the writer, so it is the only thing that can arm a write; a
 /// bucket of media that arrived while it was parked must not wait for the next
 /// deadline. One waiter, like the client's wake, so an idle loop cannot grow it.
-pub use crate::wake::CellWake as PipeSignal;
+pub use siphon_shared::wake::CellWake as PipeSignal;
 
 /// What a datagram handed to the carrier became.
 enum Carried {

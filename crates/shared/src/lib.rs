@@ -13,3 +13,4 @@ pub mod build;
 pub mod riffle;
 pub mod settings;
 pub mod store;
+pub mod wake;

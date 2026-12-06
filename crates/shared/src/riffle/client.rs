@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::Poll;
-use std::task::Waker;
 use std::time::Duration;
 
 use compio::io::AsyncRead;
@@ -39,6 +38,7 @@ use crate::riffle::protocol::ServerMessage;
 use crate::riffle::protocol::Snapshot;
 use crate::riffle::protocol::Update;
 use crate::riffle::quic;
+use crate::wake::CellWake as Wake;
 
 /// How long one request may wait for its response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,37 +69,6 @@ pub enum ClientEvent {
 }
 
 type Pending = Rc<RefCell<HashMap<u64, Sender<Result<Response, RpcError>>>>>;
-
-/// A single-waiter, signaled wake so a request queued between the drain and
-/// the park is not missed.
-struct Wake {
-    waker: Cell<Option<Waker>>,
-    signaled: Cell<bool>,
-}
-
-impl Wake {
-    const fn new() -> Self {
-        Self {
-            waker: Cell::new(None),
-            signaled: Cell::new(false),
-        }
-    }
-
-    fn wake(&self) {
-        self.signaled.set(true);
-        if let Some(waker) = self.waker.take() {
-            waker.wake();
-        }
-    }
-
-    fn park(&self, context: &std::task::Context<'_>) {
-        self.waker.set(Some(context.waker().clone()));
-    }
-
-    const fn take_signal(&self) -> bool {
-        self.signaled.replace(false)
-    }
-}
 
 /// What the UI writes and the connection task drains.
 struct Outbox {
@@ -203,7 +172,7 @@ impl Client {
         let pending: Pending = Rc::new(RefCell::new(HashMap::new()));
         let out = Rc::new(Outbox {
             queue: RefCell::new(VecDeque::new()),
-            wake: Rc::new(Wake::new()),
+            wake: Wake::new(),
             closed: Cell::new(false),
         });
         // A pipe carries media as class-1 frames on the control stream; QUIC

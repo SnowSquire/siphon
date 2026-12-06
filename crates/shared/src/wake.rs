@@ -43,6 +43,11 @@ impl CellWake {
         self.wake();
     }
 
+    /// Consume the latch.
+    pub const fn take_signal(&self) -> bool {
+        self.signaled.replace(false)
+    }
+
     /// Resolves once a signal arrived since the last call.
     #[allow(clippy::future_not_send)] // one reactor thread; the caller is not Send either
     pub async fn wait(&self) {
