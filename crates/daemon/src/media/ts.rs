@@ -9,112 +9,16 @@ use crate::media::aac;
 use crate::media::aac::AudioConfig;
 use crate::media::h264;
 use crate::media::h264::H264Config;
+use crate::media::sample::Sample;
+use crate::media::sample::SampleStore;
+use crate::media::sample::TS_TIMESCALE;
 
 pub const TS_PACKET: usize = 188;
 pub const TS_SYNC: u8 = 0x47;
-/// MPEG-TS PES timestamps are 90 kHz for every stream, video and audio alike.
-pub const TIMESCALE: u32 = 90_000;
 const PID_PAT: u16 = 0x0000;
 const STREAM_TYPE_H264: u8 = 0x1B;
 const STREAM_TYPE_AAC: u8 = 0x0F;
 const PTS_WRAP: i64 = 1 << 33;
-
-/// One demuxed sample: a byte range in a [`SampleStore`] plus its timing.
-#[derive(Clone, Copy, Debug)]
-pub struct Sample {
-    pts: i64,
-    dts: i64,
-    video: bool,
-    keyframe: bool,
-    data_start: usize,
-    data_end: usize,
-    nals_start: usize,
-    nals_end: usize,
-}
-
-impl Sample {
-    /// Presentation timestamp in 90 kHz units.
-    #[must_use]
-    pub const fn pts(self) -> i64 {
-        self.pts
-    }
-
-    /// Decode timestamp in 90 kHz units (equals `pts` when no reordering).
-    #[must_use]
-    pub const fn dts(self) -> i64 {
-        self.dts
-    }
-
-    #[must_use]
-    pub const fn is_video(self) -> bool {
-        self.video
-    }
-
-    /// Whether this is a video access unit that starts with an IDR picture.
-    #[must_use]
-    pub const fn keyframe(self) -> bool {
-        self.keyframe
-    }
-}
-
-/// One segment's samples in three flat buffers.
-///
-/// `video` holds access units back to back, `audio` the AAC frames, `nals` every
-/// access unit's NAL ranges (relative to that sample's bytes), and `samples`
-/// indexes them. Video and audio have separate buffers on purpose: Twitch
-/// interleaves the two PES streams, so one shared buffer would put audio bytes
-/// inside the access unit that is still being assembled.
-///
-/// This is one growing allocation per stream per segment, reused, instead of one
-/// `Vec` per access unit, one `Vec` per NAL list and one `Vec` per AAC frame.
-#[derive(Debug, Default)]
-pub struct SampleStore {
-    video: Vec<u8>,
-    audio: Vec<u8>,
-    nals: Vec<(usize, usize)>,
-    samples: Vec<Sample>,
-}
-
-impl SampleStore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Drops the segment's samples and keeps the capacity for the next one.
-    pub fn clear(&mut self) {
-        self.video.clear();
-        self.audio.clear();
-        self.nals.clear();
-        self.samples.clear();
-    }
-
-    #[must_use]
-    pub fn samples(&self) -> &[Sample] {
-        &self.samples
-    }
-
-    /// The sample's bytes: an Annex B access unit, or one raw AAC frame.
-    #[must_use]
-    pub fn data(&self, sample: Sample) -> &[u8] {
-        let bytes = if sample.video {
-            &self.video
-        } else {
-            &self.audio
-        };
-        &bytes[sample.data_start..sample.data_end]
-    }
-
-    /// The sample's NAL units as ranges into [`SampleStore::data`].
-    #[must_use]
-    pub fn nals(&self, sample: Sample) -> &[(usize, usize)] {
-        &self.nals[sample.nals_start..sample.nals_end]
-    }
-
-    fn push(&mut self, sample: Sample) {
-        self.samples.push(sample);
-    }
-}
 
 #[derive(Default)]
 struct PesBuffer {
@@ -459,10 +363,14 @@ impl TsDemuxer {
         }
 
         store.push(Sample {
+            video: true,
+            track: 0,
+            timescale: TS_TIMESCALE,
             pts: self.video_au_pts,
             dts: self.video_au_dts,
-            video: true,
+            duration: 0,
             keyframe,
+            sync: true,
             data_start: start,
             data_end: store.video.len(),
             nals_start: first,
@@ -496,10 +404,14 @@ impl TsDemuxer {
             let start = store.audio.len();
             store.audio.extend_from_slice(raw);
             store.push(Sample {
+                video: false,
+                track: 0,
+                timescale: TS_TIMESCALE,
                 pts: pts + index * ticks,
                 dts: pts + index * ticks,
-                video: false,
+                duration: ticks,
                 keyframe: false,
+                sync: true,
                 data_start: start,
                 data_end: store.audio.len(),
                 nals_start: 0,

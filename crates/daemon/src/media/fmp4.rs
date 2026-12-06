@@ -23,6 +23,8 @@ use siphon_shared::riffle::VideoCodec;
 use siphon_shared::riffle::VideoConfig;
 
 use crate::media::aac;
+use crate::media::sample::Sample;
+use crate::media::sample::SampleStore;
 
 /// Bytes a visual sample entry spends before its child boxes: the 8 bytes after
 /// the header, the 16 of the pre-defined fields, the 2+2 dimensions, the three
@@ -151,6 +153,7 @@ impl Track {
     const fn params(&self) -> TrackParams {
         TrackParams {
             track: self.id,
+            timescale: self.timescale(),
             video: match &self.config {
                 TrackConfig::Video(config) => Some(VideoParams {
                     codec: config.codec,
@@ -244,149 +247,6 @@ impl Init {
     }
 }
 
-/// One demuxed sample: a byte range in a [`SampleStore`] plus its timing.
-#[derive(Clone, Copy, Debug)]
-pub struct Sample {
-    track: u32,
-    dts: i64,
-    pts: i64,
-    duration: i64,
-    video: bool,
-    keyframe: bool,
-    sync: bool,
-    data_start: usize,
-    data_end: usize,
-    nals_start: usize,
-    nals_end: usize,
-}
-
-impl Sample {
-    /// The `tkhd`/`tfhd` track ID this sample belongs to.
-    #[must_use]
-    pub const fn track(self) -> u32 {
-        self.track
-    }
-
-    /// Decode timestamp, in the track's timescale.
-    #[must_use]
-    pub const fn dts(self) -> i64 {
-        self.dts
-    }
-
-    /// Presentation timestamp, in the track's timescale: `dts` plus the
-    /// composition offset `trun` gave the sample.
-    #[must_use]
-    pub const fn pts(self) -> i64 {
-        self.pts
-    }
-
-    /// The composition offset this sample was given, in the track's timescale.
-    #[must_use]
-    pub const fn composition_offset(self) -> i64 {
-        self.pts - self.dts
-    }
-
-    /// Sample duration, in the track's timescale.
-    #[must_use]
-    pub const fn duration(self) -> i64 {
-        self.duration
-    }
-
-    #[must_use]
-    pub const fn is_video(self) -> bool {
-        self.video
-    }
-
-    /// Whether the elementary stream says this access unit is a random access
-    /// point: an IDR NAL unit for H.264, any IRAP (16–23: IDR, CRA, BLA) for
-    /// H.265. This is the single keyframe fact the rest of the code uses and
-    /// `AV_PKT_FLAG_KEY` means, so IDR versus CRA is deliberately not modeled.
-    /// Always false for audio.
-    #[must_use]
-    pub const fn keyframe(self) -> bool {
-        self.keyframe
-    }
-
-    /// Whether the container calls this a sync sample (`trun` sample flags or
-    /// `sdtp`; true when the fragment says nothing). [`Sample::keyframe`] is
-    /// the authoritative answer, read from the bitstream.
-    #[must_use]
-    pub const fn sync(self) -> bool {
-        self.sync
-    }
-}
-
-/// One segment's samples in flat buffers.
-///
-/// `data` holds access units back to back as Annex B (video) or raw AAC frames
-/// (audio), `nals` every access unit's NAL ranges relative to that sample's
-/// bytes, and `samples` indexes both. Unlike the TS store this needs no
-/// per-stream buffers: an fMP4 sample is never assembled across two boxes, so
-/// appending in fragment order is enough.
-///
-/// This is one growing allocation per segment, reused, instead of one `Vec` per
-/// access unit, one `Vec` per NAL list and one `Vec` per AAC frame.
-#[derive(Debug, Default)]
-pub struct SampleStore {
-    data: Vec<u8>,
-    nals: Vec<(usize, usize)>,
-    samples: Vec<Sample>,
-}
-
-impl SampleStore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Drops the segment's samples and keeps the capacity for the next one.
-    pub fn clear(&mut self) {
-        self.data.clear();
-        self.nals.clear();
-        self.samples.clear();
-    }
-
-    #[must_use]
-    pub fn samples(&self) -> &[Sample] {
-        &self.samples
-    }
-
-    /// The sample's bytes: an Annex B access unit, or one raw AAC frame.
-    #[must_use]
-    pub fn data(&self, sample: Sample) -> &[u8] {
-        &self.data[sample.data_start..sample.data_end]
-    }
-
-    /// The sample's NAL units as ranges into [`SampleStore::data`], empty for
-    /// audio.
-    #[must_use]
-    pub fn nals(&self, sample: Sample) -> &[(usize, usize)] {
-        &self.nals[sample.nals_start..sample.nals_end]
-    }
-
-    /// The buffer lengths a failed segment is rolled back to.
-    const fn mark(&self) -> Mark {
-        Mark {
-            data: self.data.len(),
-            nals: self.nals.len(),
-            samples: self.samples.len(),
-        }
-    }
-
-    fn rollback(&mut self, mark: Mark) {
-        self.data.truncate(mark.data);
-        self.nals.truncate(mark.nals);
-        self.samples.truncate(mark.samples);
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Mark {
-    data: usize,
-    nals: usize,
-    samples: usize,
-}
-
 /// The fMP4 demuxer: an init segment's tracks plus the clock that continues
 /// across segments.
 pub struct Fmp4Demuxer {
@@ -403,18 +263,6 @@ impl Fmp4Demuxer {
             next_dts: vec![0; init.tracks.len()],
             init,
         }
-    }
-
-    /// The media timescale of a track, by `tkhd` track ID. `None` for a track
-    /// the init segment does not declare, which is a malformed fragment rather
-    /// than a track.
-    #[must_use]
-    pub fn timescale(&self, track: u32) -> Option<u32> {
-        self.init
-            .tracks
-            .iter()
-            .find(|declared| declared.id == track)
-            .map(Track::timescale)
     }
 
     /// Demux one complete media segment, appending its samples to `store`.
@@ -672,33 +520,38 @@ fn emit(
     timing: Timing,
     sync: bool,
 ) -> Result<(), Error> {
-    let data_start = store.data.len();
+    let data_start = store.bytes_mut(params.video.is_some()).len();
     let nals_start = store.nals.len();
 
-    let keyframe = if let Some(video) = params.video {
-        annex_b(data, video, &mut store.data, &mut store.nals)?
-    } else {
-        store.data.extend_from_slice(data);
-        false
+    let keyframe = {
+        let (bytes, nals) = store.parts_mut(params.video.is_some());
+        if let Some(video) = params.video {
+            annex_b(data, video, bytes, nals)?
+        } else {
+            bytes.extend_from_slice(data);
+            false
+        }
     };
+    let data_end = store.bytes_mut(params.video.is_some()).len();
 
     // An access unit with no bytes is not worth a `Sample`; a zero-length AAC
     // frame is the same. Dropping it is a buffer rollback, not a copy.
-    if store.data.len() == data_start {
+    if data_end == data_start {
         store.nals.truncate(nals_start);
         return Ok(());
     }
 
-    store.samples.push(Sample {
+    store.push(Sample {
+        video: params.video.is_some(),
         track: params.track,
+        timescale: params.timescale,
         dts: timing.dts,
         pts: timing.dts + timing.composition,
         duration: timing.duration,
-        video: params.video.is_some(),
         keyframe,
         sync,
         data_start,
-        data_end: store.data.len(),
+        data_end,
         nals_start,
         nals_end: store.nals.len(),
     });
@@ -765,6 +618,7 @@ fn is_keyframe(codec: VideoCodec, nal: &[u8]) -> bool {
 #[derive(Clone, Copy)]
 struct TrackParams {
     track: u32,
+    timescale: u32,
     video: Option<VideoParams>,
 }
 

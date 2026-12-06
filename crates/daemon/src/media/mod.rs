@@ -22,6 +22,7 @@ pub mod h264;
 // The lane that carries access units to a viewer: one producer per lane, one
 // datagram sender per connection.
 pub mod lane;
+mod sample;
 #[allow(dead_code)]
 pub mod ts;
 // The segment source and the packer: the media lane is their consumer.

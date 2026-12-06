@@ -53,6 +53,8 @@ use siphon_shared::riffle::object::Object;
 pub use siphon_shared::riffle::object::TIMESTAMP_PREFIX;
 
 use crate::media::fmp4;
+use crate::media::sample::SampleStore;
+use crate::media::sample::TS_TIMESCALE;
 use crate::media::ts;
 
 /// One candidate datagram, header and payload together.
@@ -187,14 +189,8 @@ pub enum Error {
 }
 
 enum Inner {
-    Ts {
-        demuxer: ts::TsDemuxer,
-        store: ts::SampleStore,
-    },
-    Fmp4 {
-        demuxer: fmp4::Fmp4Demuxer,
-        store: fmp4::SampleStore,
-    },
+    Ts { demuxer: ts::TsDemuxer },
+    Fmp4 { demuxer: fmp4::Fmp4Demuxer },
 }
 
 /// One stream's demuxer, fed one segment at a time.
@@ -205,6 +201,7 @@ enum Inner {
 /// access units.
 pub struct SegmentSource {
     inner: Inner,
+    store: SampleStore,
 }
 
 impl SegmentSource {
@@ -219,16 +216,17 @@ impl SegmentSource {
         let inner = match container {
             Container::Ts => Inner::Ts {
                 demuxer: ts::TsDemuxer::new(),
-                store: ts::SampleStore::new(),
             },
             Container::Fmp4 => Inner::Fmp4 {
                 demuxer: fmp4::Fmp4Demuxer::new(fmp4::Init::parse(
                     init.ok_or(Error::MissingInit)?,
                 )?),
-                store: fmp4::SampleStore::new(),
             },
         };
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            store: SampleStore::new(),
+        })
     }
 
     /// Detect the container from `segment`, build the source and feed it.
@@ -268,19 +266,19 @@ impl SegmentSource {
     /// access units: a segment is demuxed whole or not at all.
     pub fn feed(&mut self, segment: &[u8]) -> Result<(), Error> {
         match &mut self.inner {
-            Inner::Ts { demuxer, store } => {
+            Inner::Ts { demuxer } => {
                 // Start from an empty store: `finish_segment` closes everything
                 // this feed opened, and the next segment is independent.
-                demuxer.reset(store);
+                demuxer.reset(&mut self.store);
                 if segment.is_empty() || !segment.len().is_multiple_of(ts::TS_PACKET) {
                     return Err(Error::Truncated("MPEG-TS segment"));
                 }
-                demuxer.feed(segment, store);
-                demuxer.finish_segment(store);
+                demuxer.feed(segment, &mut self.store);
+                demuxer.finish_segment(&mut self.store);
             }
-            Inner::Fmp4 { demuxer, store } => {
-                store.clear();
-                demuxer.feed(segment, store)?;
+            Inner::Fmp4 { demuxer } => {
+                self.store.clear();
+                demuxer.feed(segment, &mut self.store)?;
             }
         }
         Ok(())
@@ -328,53 +326,22 @@ impl SegmentSource {
     /// The access units of the last fed segment, in demux order.
     #[must_use]
     pub const fn access_units(&self) -> AccessUnits<'_> {
-        let (samples, timescales) = match &self.inner {
-            Inner::Ts { store, .. } => (Samples::Ts(store), Timescales::Ts),
-            Inner::Fmp4 { demuxer, store } => (Samples::Fmp4(store), Timescales::Fmp4(demuxer)),
-        };
         AccessUnits {
-            samples,
-            timescales,
+            store: &self.store,
             index: 0,
-        }
-    }
-}
-
-enum Samples<'a> {
-    Ts(&'a ts::SampleStore),
-    Fmp4(&'a fmp4::SampleStore),
-}
-
-/// The clock each sample is timed in.
-enum Timescales<'a> {
-    /// MPEG-TS PES timestamps are 90 kHz for every stream.
-    Ts,
-    Fmp4(&'a fmp4::Fmp4Demuxer),
-}
-
-impl Timescales<'_> {
-    fn of(&self, track: u32) -> u32 {
-        match self {
-            Self::Ts => ts::TIMESCALE,
-            Self::Fmp4(demuxer) => demuxer.timescale(track).unwrap_or(ts::TIMESCALE),
         }
     }
 }
 
 /// The access units of one fed segment.
 pub struct AccessUnits<'a> {
-    samples: Samples<'a>,
-    timescales: Timescales<'a>,
+    store: &'a SampleStore,
     index: usize,
 }
 
 impl AccessUnits<'_> {
     fn remaining(&self) -> usize {
-        let len = match &self.samples {
-            Samples::Ts(store) => store.samples().len(),
-            Samples::Fmp4(store) => store.samples().len(),
-        };
-        len.saturating_sub(self.index)
+        self.store.samples().len().saturating_sub(self.index)
     }
 }
 
@@ -382,34 +349,16 @@ impl<'a> Iterator for AccessUnits<'a> {
     type Item = AccessUnit<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match &self.samples {
-            Samples::Ts(store) => {
-                let sample = *store.samples().get(self.index)?;
-                let timescale = self.timescales.of(0);
-                self.index += 1;
-                Some(AccessUnit {
-                    track: track(sample.is_video()),
-                    pts: sample.pts(),
-                    dts: sample.dts(),
-                    timescale,
-                    keyframe: sample.keyframe(),
-                    data: store.data(sample),
-                })
-            }
-            Samples::Fmp4(store) => {
-                let sample = *store.samples().get(self.index)?;
-                let timescale = self.timescales.of(sample.track());
-                self.index += 1;
-                Some(AccessUnit {
-                    track: track(sample.is_video()),
-                    pts: sample.pts(),
-                    dts: sample.dts(),
-                    timescale,
-                    keyframe: sample.keyframe(),
-                    data: store.data(sample),
-                })
-            }
-        }
+        let sample = *self.store.samples().get(self.index)?;
+        self.index += 1;
+        Some(AccessUnit {
+            track: track(sample.is_video()),
+            pts: sample.pts(),
+            dts: sample.dts(),
+            timescale: sample.timescale(),
+            keyframe: sample.keyframe(),
+            data: self.store.data(sample),
+        })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -831,7 +780,7 @@ mod tests {
             track: Track::Video,
             pts: 90_001,
             dts: 89_999,
-            timescale: ts::TIMESCALE,
+            timescale: TS_TIMESCALE,
             keyframe: true,
             data: &[0, 0, 0, 1, 0x65, 1, 2, 3],
         };
@@ -858,7 +807,7 @@ mod tests {
             track: Track::Audio,
             pts: 1,
             dts: 1,
-            timescale: ts::TIMESCALE,
+            timescale: TS_TIMESCALE,
             keyframe: true,
             data: &[0xAA; 400],
         };
@@ -879,7 +828,7 @@ mod tests {
             track: Track::Video,
             pts: 1,
             dts: 2,
-            timescale: ts::TIMESCALE,
+            timescale: TS_TIMESCALE,
             keyframe: true,
             data: &data,
         };
@@ -904,7 +853,7 @@ mod tests {
             track: Track::Video,
             pts: 1,
             dts: 2,
-            timescale: ts::TIMESCALE,
+            timescale: TS_TIMESCALE,
             keyframe: true,
             data: &data,
         };
@@ -951,7 +900,7 @@ mod tests {
             track: Track::Video,
             pts: 0,
             dts: 0,
-            timescale: ts::TIMESCALE,
+            timescale: TS_TIMESCALE,
             keyframe: true,
             data: &data,
         };
