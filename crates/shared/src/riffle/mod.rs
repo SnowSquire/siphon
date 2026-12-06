@@ -73,6 +73,7 @@ pub use protocol::StreamConfig;
 pub use protocol::StreamDetail;
 pub use protocol::StreamEvent;
 pub use protocol::StreamEventKind;
+pub use protocol::StreamId;
 pub use protocol::StreamKey;
 pub use protocol::StreamPlayback;
 pub use protocol::StreamSeek;

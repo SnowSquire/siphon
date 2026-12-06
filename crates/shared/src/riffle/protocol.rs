@@ -66,6 +66,34 @@ impl StreamKey {
     }
 }
 
+/// One pipeline's identity: the channel and the variant it serves.
+///
+/// A [`StreamKey`] is this plus the broadcast id. The two are different
+/// identities: a restream keeps the pipeline key while the broadcast id
+/// changes, and a viewer of the old broadcast must not inherit the new one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamId {
+    pub channel: u64,
+    pub quality: Option<String>,
+}
+
+impl StreamId {
+    #[must_use]
+    pub fn new(channel: u64, quality: Option<&str>) -> Self {
+        Self {
+            channel,
+            quality: quality.map(str::to_owned),
+        }
+    }
+}
+
+impl From<&StreamKey> for StreamId {
+    fn from(key: &StreamKey) -> Self {
+        Self::new(key.channel, key.quality.as_deref())
+    }
+}
+
 /// Where a lane is playing.
 ///
 /// Externally tagged, not `#[serde(tag = ...)]`: an internally tagged enum is

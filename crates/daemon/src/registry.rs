@@ -183,11 +183,7 @@ struct ChannelData {
 }
 
 /// One pipeline's identity: the channel id and the variant, never the login.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct StreamId {
-    channel: u64,
-    quality: Option<Box<str>>,
-}
+type StreamId = siphon_shared::riffle::StreamId;
 
 /// Where a lane's pipeline is right now, as scalars.
 ///
@@ -211,15 +207,6 @@ pub struct LanePlace {
 /// keyframe at or before the target, never the target itself, because trimming
 /// back to the target would remove the keyframe the target needs to decode.
 pub type SeekPoint = StreamStarted;
-
-impl StreamId {
-    fn new(channel: u64, quality: Option<&str>) -> Self {
-        Self {
-            channel,
-            quality: quality.map(Box::from),
-        }
-    }
-}
 
 /// One running pipeline.
 pub struct StreamRuntime {
@@ -643,7 +630,7 @@ impl Registry {
 
     /// The internal key for a wire key. The wire already carries the channel id.
     fn stream_id(key: &StreamKey) -> StreamId {
-        StreamId::new(key.channel, key.quality.as_deref())
+        StreamId::from(key)
     }
 
     /// The running pipeline for a wire key.
