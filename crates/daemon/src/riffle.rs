@@ -188,8 +188,6 @@ pub struct Conn {
     pub spare: Vec<u8>,
     /// The handshake completed and the snapshot was queued.
     pub ready: bool,
-    /// A write future owns the buffer right now.
-    pub writing: bool,
     /// The lanes this connection opened. Per connection, because a lane is a
     /// reader position on one UI: it is not daemon state, and one UI cannot see
     /// or close another's.
@@ -222,7 +220,6 @@ impl Conn {
             out: Rc::new(RefCell::new(Vec::new())),
             spare: Vec::new(),
             ready: false,
-            writing: false,
             lanes: Lanes::default(),
             datagrams: stream.datagrams,
             media: None,

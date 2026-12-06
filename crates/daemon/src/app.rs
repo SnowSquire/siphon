@@ -511,7 +511,6 @@ impl App {
                     return;
                 };
                 conn.writer = Some(writer);
-                conn.writing = false;
                 if result.is_err() {
                     self.close_conn(conns, id);
                     return;
@@ -758,11 +757,9 @@ impl App {
                 continue;
             }
             if conn.ready
-                && !conn.writing
                 && out_len > 0
                 && let Some(writer) = conn.take_writer()
             {
-                conn.writing = true;
                 std::mem::swap(&mut *conn.out.borrow_mut(), &mut conn.spare);
                 let buf = std::mem::take(&mut conn.spare);
                 // The out buffer is empty again, so a pipe lane that stopped for
