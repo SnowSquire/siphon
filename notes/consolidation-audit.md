@@ -34,6 +34,7 @@ the review list is exhausted.
 | Unbounded channels bounded or documented | `rrmzmxvz`, `sntnwvnt`, `ummruztp` |
 | Timeline snapshot identity (shared `Rc<InitMap>`, no index across refreshes) | `4b4037c5` |
 | Identity: `PipelineId` vs `StreamKey`, disk `broadcast_id` | `ykvwowms`, `4414d5f8`, `2b2d5642` |
+| Disk live side grouped (`LiveSide`) | `04a2c932` |
 
 ## Open
 
@@ -48,15 +49,14 @@ the review list is exhausted.
 - **Property/sequence testing**: several state machines have sequence tests,
   but model-based/property tests are absent.
 - **Cancel-safety contract**: still comments, not types or tests.
-- **Disk live-side grouping**: `Phase`/`DvrCursor` are enums, but the wider
-  `LiveSide` set (edge, origin, discontinuities, pending) is not one value.
 
 ## Suggested next steps
 
 1. `BroadcastMs`/`WallMs` newtypes at the disk plan and DVR boundaries.
 2. One internal codec-config representation with conversions only at the wire
    and on-disk edges.
-3. Group the disk live side into one value.
+3. A property-style sequence test that splits frames and playlists at every
+   boundary.
 
 ## Last verified baseline
 
