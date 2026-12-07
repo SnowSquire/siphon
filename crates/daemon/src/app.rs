@@ -1877,6 +1877,19 @@ mod tests {
         }
     }
 
+    /// Only a `Due` baseline runs, and only with no connect in flight and the
+    /// clock reached: the other two states have no deadline to compare.
+    #[test]
+    fn the_baseline_clock_is_due_only_for_a_required_fetch() {
+        let now = Instant::now();
+        assert!(!Baseline::Idle.due(false, now));
+        assert!(!Baseline::Fetching.due(false, now));
+        let due = Baseline::Due { at: now };
+        assert!(!due.due(true, now), "a connect carries the baseline");
+        assert!(!due.due(false, now.checked_sub(Duration::from_millis(1)).unwrap()));
+        assert!(due.due(false, now));
+    }
+
     #[test]
     fn a_failed_baseline_retries_on_a_minute_clock() {
         let mut app = app();
