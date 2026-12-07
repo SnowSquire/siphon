@@ -56,3 +56,33 @@ impl<T> Watch<T> {
         *self.wake.borrow_mut() = Some(Rc::clone(wake));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The generation is the truth a watcher compares, and there is exactly one
+    /// waiting task: a second subscribe replaces the first, and one change
+    /// latches one wake.
+    #[test]
+    fn a_change_bumps_the_generation_and_wakes_the_one_subscriber() {
+        let watch = Watch::new(1);
+        let first = ConsumerWake::new();
+        let second = ConsumerWake::new();
+        watch.subscribe(&first);
+        watch.subscribe(&second);
+
+        let before = watch.generation();
+        watch.changed();
+        assert_ne!(watch.generation(), before);
+        assert!(
+            !first.take_signal(),
+            "the latest subscriber replaced the first"
+        );
+        assert!(second.take_signal());
+        assert!(!second.take_signal(), "the wake latches once");
+
+        *watch.borrow_mut() = 2;
+        assert_eq!(*watch.borrow(), 2);
+    }
+}
