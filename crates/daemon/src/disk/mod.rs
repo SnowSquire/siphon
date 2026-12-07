@@ -326,6 +326,28 @@ enum Live {
     Done,
 }
 
+/// The live recorder's side: the playlist edge and origin, whether the live
+/// source is still open, and the discontinuities the archive has not reached.
+#[derive(Default)]
+struct LiveSide {
+    edge: Option<LiveEdge>,
+    origin: Option<i64>,
+    /// The live playlist is still producing segments.
+    open: bool,
+    discontinuities: Vec<DiscontinuityMark>,
+    /// A `Discontinuity` tag arrived; the next live segment supplies its time.
+    pending_discontinuity: bool,
+}
+
+impl LiveSide {
+    fn new() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// A run the DVR cursor cannot pass: its hole is only sized once the run closes.
 /// Holds the chunk that crosses the run's start, whose `pdt - start` is the
 /// other side of the alignment check.
@@ -600,13 +622,10 @@ struct Disk {
     pub(super) current_run: Option<RunData>,
     pub(super) closed_runs: VecDeque<RunData>,
     pub(super) next_run: u32,
-    pub(super) live_edge: Option<LiveEdge>,
-    pub(super) live_origin: Option<i64>,
-    pub(super) live_open: bool,
-    /// Live-playlist discontinuities waiting for the archive to reach them.
-    pub(super) discontinuities: Vec<DiscontinuityMark>,
-    /// A `Discontinuity` tag arrived; the next live segment supplies its time.
-    pub(super) pending_discontinuity: bool,
+    /// The live recorder's side: what the playlist has said and what is still
+    /// waiting for the archive. Grouped because a discontinuity's time, the
+    /// origin and the edge are only meaningful together.
+    pub(super) live: LiveSide,
 
     pub(super) clock: Option<Clock>,
     pub(super) dvr_origin: Option<i64>,
@@ -666,11 +685,7 @@ async fn run_disk(
         current_run: None,
         closed_runs: VecDeque::new(),
         next_run: 0,
-        live_edge: None,
-        live_origin: None,
-        live_open: true,
-        discontinuities: Vec::new(),
-        pending_discontinuity: false,
+        live: LiveSide::new(),
         clock: None,
         dvr_origin: None,
         dvr_next_start_ms: 0,
@@ -808,7 +823,7 @@ impl Disk {
         };
 
         self.next_run = snapshot.next_run;
-        self.live_origin = snapshot.live_origin;
+        self.live.origin = snapshot.live_origin;
         if snapshot.has_dvr {
             // DVR records: the canonical is the DVR file. Without a URL the
             // discovery deadline decides; DVR -> live is not automatic.
@@ -828,7 +843,7 @@ impl Disk {
         } else {
             self.canonical = Some(open_canonical(&self.dir, &snapshot).await?);
             self.phase = Phase::Promoted;
-            self.live_open = true;
+            self.live.open = true;
         }
 
         debug!(
@@ -862,7 +877,7 @@ impl Disk {
             match self.next_incoming().await {
                 Some(Incoming::Live(Ok(message))) => self.on_live(message).await?,
                 Some(Incoming::Live(Err(_))) => {
-                    self.live_open = false;
+                    self.live.open = false;
                     self.on_live_closed().await?;
                 }
                 Some(Incoming::Event(Ok(event))) => self.on_event(event).await?,
@@ -883,7 +898,7 @@ impl Disk {
     /// otherwise a disk event. The events channel closing ends the recording.
     async fn next_incoming(&self) -> Option<Incoming> {
         let events = self.events_rx.recv();
-        if !self.live_open {
+        if !self.live.open {
             return Some(Incoming::Event(events.await));
         }
         let Some(live_rx) = &self.live_rx else {
@@ -961,11 +976,11 @@ impl Disk {
         }
         match message {
             SegmentMessage::Segment(segment) => {
-                if self.pending_discontinuity {
+                if self.live.pending_discontinuity {
                     // The tag precedes the segment it applies to, so this
                     // segment's timestamp is where the new domain starts.
-                    self.pending_discontinuity = false;
-                    self.discontinuities.push(DiscontinuityMark {
+                    self.live.pending_discontinuity = false;
+                    self.live.discontinuities.push(DiscontinuityMark {
                         pdt_ms: segment.meta.pdt_ms,
                         elapsed_ms: segment.meta.start_ms,
                     });
@@ -1020,7 +1035,7 @@ impl Disk {
                 Ok(())
             }
             SegmentMessage::Discontinuity() => {
-                self.pending_discontinuity = true;
+                self.live.pending_discontinuity = true;
                 Ok(())
             }
             SegmentMessage::Ad { .. } => {
@@ -1060,10 +1075,10 @@ impl Disk {
         };
         write_discontinuities(
             canonical,
-            &mut self.discontinuities,
+            &mut self.live.discontinuities,
             pdt.unwrap_or(elapsed),
             clock,
-            self.live_origin,
+            self.live.origin,
         )
         .await?;
         let Some(_) = append_live_segment(
@@ -1080,7 +1095,7 @@ impl Disk {
             return Ok(());
         };
         if let Some(origin) = origin_of(pdt, elapsed) {
-            self.live_origin = Some(origin);
+            self.live.origin = Some(origin);
         }
         Ok(())
     }
@@ -1088,7 +1103,7 @@ impl Disk {
     /// A jump in the live timestamps means content the live playlist never
     /// carried: an ad break or a reconnect. It closes the run.
     const fn is_gap(&self, pdt: Option<u64>, elapsed: u64) -> bool {
-        let Some(edge) = self.live_edge else {
+        let Some(edge) = self.live.edge else {
             return false;
         };
         let start = match (edge.clock, pdt) {
@@ -1106,7 +1121,7 @@ impl Disk {
 
         if self.is_gap(pdt, elapsed) {
             debug!(
-                previous = ?self.live_edge,
+                previous = ?self.live.edge,
                 sequence = segment.meta.sequence,
                 "disk: live timestamp gap, splitting the run"
             );
@@ -1158,10 +1173,10 @@ impl Disk {
         run.last_segment = Some(record);
 
         if let Some(origin) = origin_of(pdt, elapsed) {
-            self.live_origin = Some(origin);
+            self.live.origin = Some(origin);
         }
         let start = pdt.unwrap_or(elapsed);
-        self.live_edge = Some(LiveEdge {
+        self.live.edge = Some(LiveEdge {
             start_ms: start,
             end_ms: start.saturating_add(duration),
             clock: if pdt.is_some() {
@@ -1245,7 +1260,7 @@ impl Disk {
         if let Some(rx) = &self.live_rx {
             while matches!(rx.as_sync().try_recv(), Ok(Some(_))) {}
         }
-        self.live_open = false;
+        self.live.open = false;
         // Drop the receiver so the scheduler removes the disk consumer instead
         // of queueing segments nobody reads (which would pin arena slots).
         self.live_rx = None;
@@ -1280,12 +1295,12 @@ impl Disk {
         self.close_current_run().await?;
         // No DVR ever arrived, so no chunk can place these: run media is
         // concatenated here and a marker would have to be replayed by hand.
-        if !self.discontinuities.is_empty() {
+        if !self.live.discontinuities.is_empty() {
             debug!(
-                dropped = self.discontinuities.len(),
+                dropped = self.live.discontinuities.len(),
                 "disk: dropping unplaceable discontinuity markers"
             );
-            self.discontinuities.clear();
+            self.live.discontinuities.clear();
         }
         let mut canonical = create_canonical(&self.dir, self.options.broadcast_id).await?;
         let runs: Vec<RunData> = self.closed_runs.drain(..).collect();
@@ -1433,10 +1448,10 @@ impl Disk {
         let chunk_time = chunk_time_of(&in_flight.chunk, clock, self.dvr_origin);
         write_discontinuities(
             canonical,
-            &mut self.discontinuities,
+            &mut self.live.discontinuities,
             chunk_time,
             clock,
-            self.live_origin,
+            self.live.origin,
         )
         .await?;
 
@@ -1541,7 +1556,7 @@ impl Disk {
                 // A run created after the handoff is already covered by the DVR
                 // (or by the chunk that will be published next); discard it.
                 self.discard_closed_runs("post-handoff").await;
-            } else if !self.live_open && self.next_unprocessed_run().is_none() {
+            } else if !self.live.open && self.next_unprocessed_run().is_none() {
                 // The live source closed before any run existed: the DVR owns the
                 // whole archive and there is nothing left to protect.
                 self.set_live(Live::Done);
@@ -1550,7 +1565,7 @@ impl Disk {
             // The DVR has published everything it will ever have and the cursor
             // is past its last chunk: any remaining live run is past the end of
             // the broadcast and cannot be holed. Drop it rather than deadlock.
-            if timeline.ended && !self.live_open && self.next_chunk(&timeline).is_none() {
+            if timeline.ended && !self.live.open && self.next_chunk(&timeline).is_none() {
                 self.discard_closed_runs("past the DVR end").await;
                 self.check_done();
                 return Ok(());
@@ -1591,7 +1606,7 @@ impl Disk {
                 return Ok(());
             };
             let clock = self.clock.unwrap_or(Clock::Elapsed);
-            let Some(run_start) = run.first_time(clock, self.live_origin) else {
+            let Some(run_start) = run.first_time(clock, self.live.origin) else {
                 return Ok(());
             };
             let run_number = run.number;
@@ -1783,7 +1798,7 @@ impl Disk {
         timeline: &DvrTimeline,
     ) -> Result<(), DiskOutputError> {
         let clock = self.clock.unwrap_or(Clock::Elapsed);
-        let Some(run_end) = run.last_end(clock, self.live_origin) else {
+        let Some(run_end) = run.last_end(clock, self.live.origin) else {
             self.abandon_run(run, parked.hole_start, parked.hole_start)
                 .await?;
             self.advance_past(timeline, parked.hole_start, clock);
@@ -1796,7 +1811,7 @@ impl Disk {
             parked.hole_start,
             hole_end,
             clock,
-            self.live_origin,
+            self.live.origin,
         );
 
         if self.origin_mismatch(&run, parked, timeline, clock, hole_end) {
@@ -1840,7 +1855,7 @@ impl Disk {
             - i64::try_from(plan.source_segs_offset).unwrap_or(0);
         let mut kept = 0usize;
         for meta in &run.records {
-            let time = record_time(&meta.value, clock, self.live_origin);
+            let time = record_time(&meta.value, clock, self.live.origin);
             let record_end = time.saturating_add(record_duration(&meta.value));
             if time >= parked.hole_start && record_end <= hole_end {
                 let mut record = Record::Segment(meta.value.clone());
@@ -1927,7 +1942,7 @@ impl Disk {
         hole_end: u64,
     ) -> Result<(), DiskOutputError> {
         let clock = self.clock.unwrap_or(Clock::Elapsed);
-        let plan = plan_hole(&run.records, hole_start, hole_end, clock, self.live_origin);
+        let plan = plan_hole(&run.records, hole_start, hole_end, clock, self.live.origin);
         self.write_zero_filled_marker(&run, &plan).await?;
         self.delete_run(&run).await;
         Ok(())
@@ -2042,7 +2057,7 @@ impl Disk {
             return;
         }
         if self.phase.promoted() {
-            if !self.live_open {
+            if !self.live.open {
                 self.finished = true;
             }
             return;
@@ -2050,7 +2065,7 @@ impl Disk {
         if !self.phase.dvr() {
             return;
         }
-        if !self.live_open
+        if !self.live.open
             && self.phase.live() != Live::Draining
             && self.phase.parked().is_none()
             && self.work.in_flight().is_none()
