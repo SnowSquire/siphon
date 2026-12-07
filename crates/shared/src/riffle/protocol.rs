@@ -73,12 +73,12 @@ impl StreamKey {
 /// changes, and a viewer of the old broadcast must not inherit the new one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StreamId {
+pub struct PipelineId {
     pub channel: u64,
     pub quality: Option<String>,
 }
 
-impl StreamId {
+impl PipelineId {
     #[must_use]
     pub fn new(channel: u64, quality: Option<&str>) -> Self {
         Self {
@@ -88,7 +88,7 @@ impl StreamId {
     }
 }
 
-impl From<&StreamKey> for StreamId {
+impl From<&StreamKey> for PipelineId {
     fn from(key: &StreamKey) -> Self {
         Self::new(key.channel, key.quality.as_deref())
     }

@@ -139,7 +139,7 @@ pub struct Registry {
     channels: RefCell<Vec<Channel>>,
     /// Live streams, by `(login, quality)`. At most a handful, so the scan is
     /// cheaper than hashing two strings.
-    streams: RefCell<HashMap<StreamId, Rc<StreamRuntime>>>,
+    streams: RefCell<HashMap<PipelineId, Rc<StreamRuntime>>>,
     gate: Gate,
     /// Where a [`Job`] goes: the app loop's queue, drained every pass.
     jobs: kanal::Sender<Box<JobDone>>,
@@ -183,7 +183,7 @@ struct ChannelData {
 }
 
 /// One pipeline's identity: the channel id and the variant, never the login.
-type StreamId = siphon_shared::riffle::StreamId;
+type PipelineId = siphon_shared::riffle::PipelineId;
 
 /// Where a lane's pipeline is right now, as scalars.
 ///
@@ -671,8 +671,8 @@ impl Registry {
     }
 
     /// The internal key for a wire key. The wire already carries the channel id.
-    fn stream_id(key: &StreamKey) -> StreamId {
-        StreamId::from(key)
+    fn stream_id(key: &StreamKey) -> PipelineId {
+        PipelineId::from(key)
     }
 
     /// The running pipeline for a wire key.
@@ -969,7 +969,7 @@ impl Registry {
         let Some(data) = self.channel_row(&runtime.login).and_then(|row| row.data) else {
             return;
         };
-        let id = StreamId::new(data.id, Some(portrait.as_str()));
+        let id = PipelineId::new(data.id, Some(portrait.as_str()));
         if let Some(existing) = self.streams.borrow().get(&id).cloned() {
             // Already serving that quality for a viewer; record it as well.
             self.start_recording(&existing);
@@ -1102,7 +1102,7 @@ impl Registry {
             ))));
             return;
         };
-        let id = StreamId::new(data.id, key.quality.as_deref());
+        let id = PipelineId::new(data.id, key.quality.as_deref());
         if self.streams.borrow().contains_key(&id) {
             return;
         }
@@ -1137,7 +1137,7 @@ impl Registry {
             ))));
             return;
         };
-        let id = StreamId::new(data.id, key.quality.as_deref());
+        let id = PipelineId::new(data.id, key.quality.as_deref());
         if let Some(runtime) = self.streams.borrow().get(&id).cloned() {
             self.start_recording(&runtime);
             return;
@@ -1189,7 +1189,7 @@ impl Registry {
                 key.quality.as_deref().unwrap_or("default")
             )));
         };
-        let id = StreamId::new(data.id, key.quality.as_deref());
+        let id = PipelineId::new(data.id, key.quality.as_deref());
         let runtime = self.spawn_runtime(key, &data, variant, false);
         runtime.consumers.borrow_mut().set_viewers(1);
         self.streams.borrow_mut().insert(id, Rc::clone(&runtime));
@@ -1242,7 +1242,7 @@ impl Registry {
 
     /// Recording was turned off for a channel: stop the disk, keep viewers.
     pub fn monitor_clear(&self, login: &str) {
-        let entries: Vec<(StreamId, Rc<StreamRuntime>)> = self
+        let entries: Vec<(PipelineId, Rc<StreamRuntime>)> = self
             .streams
             .borrow()
             .iter()
@@ -1269,7 +1269,7 @@ impl Registry {
             // The broadcast is over; the variants and broadcast id are stale.
             row.data = None;
         });
-        let entries: Vec<(StreamId, Rc<StreamRuntime>)> = self
+        let entries: Vec<(PipelineId, Rc<StreamRuntime>)> = self
             .streams
             .borrow()
             .iter()
@@ -1356,7 +1356,7 @@ impl Registry {
         self.remove_runtime_id(&id, key);
     }
 
-    fn remove_runtime_id(&self, id: &StreamId, key: &StreamKey) {
+    fn remove_runtime_id(&self, id: &PipelineId, key: &StreamKey) {
         let removed = self.streams.borrow_mut().remove(id);
         let Some(runtime) = removed else {
             return;
