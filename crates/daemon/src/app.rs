@@ -202,6 +202,31 @@ enum Save {
     Running { dirty: bool },
 }
 
+impl Save {
+    /// Ask for a save. True when one must be spawned: none was running, or the
+    /// previous one just finished with more changes owed.
+    const fn queue(&mut self) -> bool {
+        match self {
+            Self::Idle => {
+                *self = Self::Running { dirty: false };
+                true
+            }
+            Self::Running { dirty } => {
+                *dirty = true;
+                false
+            }
+        }
+    }
+
+    /// The running save finished. True when changes arrived meanwhile, so a
+    /// fresh save is owed.
+    const fn finished(&mut self) -> bool {
+        let dirty = matches!(self, Self::Running { dirty: true });
+        *self = Self::Idle;
+        dirty
+    }
+}
+
 /// One in-flight job. `!Send` is fine: everything stays on the reactor thread.
 #[allow(clippy::struct_excessive_bools)]
 pub struct App {
@@ -815,13 +840,12 @@ impl App {
                 self.complete_live_refresh(id, result);
             }
             JobDone::SaveFinished(result) => {
-                let dirty = matches!(self.save, Save::Running { dirty: true });
-                self.save = Save::Idle;
+                let owed = self.save.finished();
                 if let Err(error) = result {
                     self.set_error(format!("config save failed: {error}"));
                 }
-                if dirty {
-                    self.spawn_save();
+                if owed {
+                    self.queue_save();
                 }
             }
             JobDone::UpdateCheckFinished(result) => {
@@ -1379,14 +1403,12 @@ impl App {
     }
 
     fn queue_save(&mut self) {
-        match &mut self.save {
-            Save::Idle => self.spawn_save(),
-            Save::Running { dirty } => *dirty = true,
+        if self.save.queue() {
+            self.spawn_save();
         }
     }
 
-    fn spawn_save(&mut self) {
-        self.save = Save::Running { dirty: false };
+    fn spawn_save(&self) {
         let config = self.config.clone();
         let path = self.config_path.clone();
         self.spawn_job(async move { JobDone::SaveFinished(config::save(&config, &path).await) });
@@ -1796,6 +1818,23 @@ mod tests {
             live: false,
             error: None,
         }
+    }
+
+    /// A change that arrives mid-write does not start a second write; it marks
+    /// the running one dirty and the completion starts exactly one more.
+    #[test]
+    fn a_save_queued_while_running_is_coalesced() {
+        let mut save = Save::Idle;
+        assert!(save.queue(), "an idle save starts");
+        assert!(matches!(save, Save::Running { dirty: false }));
+        assert!(!save.queue(), "a second request only marks dirty");
+        assert!(matches!(save, Save::Running { dirty: true }));
+
+        assert!(save.finished(), "the dirty request is still owed");
+        assert!(matches!(save, Save::Idle));
+        assert!(save.queue(), "so exactly one more save starts");
+        assert!(!save.finished(), "a clean finish owes nothing");
+        assert!(matches!(save, Save::Idle));
     }
 
     /// The phase is one value, so the whole walk is one test: down, connecting,
