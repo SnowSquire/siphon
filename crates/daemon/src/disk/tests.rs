@@ -71,6 +71,32 @@ fn v4_records_round_trip() {
 }
 
 #[test]
+fn a_segment_meta_projects_into_its_record() {
+    let meta = SegmentMeta {
+        sequence: 7,
+        start_ms: 1_500,
+        duration_ms: 2_000,
+        pdt_ms: Some(1_700_000_000_000),
+    };
+    let record = SegmentRecord::new(SOURCE_DVR, &meta, 100, 200, 42);
+    assert_eq!(record.sequence, 7);
+    assert_eq!(record.pdt(), Some(1_700_000_000_000));
+    assert_eq!(record_time(&record, Clock::Elapsed, None), 1_500);
+    assert_eq!(record_duration(&record), 2_000);
+    assert_eq!((record.byte_offset, record.byte_length), (100, 200));
+
+    let absent = SegmentMeta {
+        pdt_ms: None,
+        ..meta
+    };
+    assert_eq!(
+        SegmentRecord::new(SOURCE_LIVE, &absent, 0, 0, 0).pdt(),
+        None,
+        "the format's zero encoding is an Option above it"
+    );
+}
+
+#[test]
 fn header_round_trips_and_rejects_old_versions() {
     let header = encode_header(123);
     assert_eq!(parse_header(&header).expect("header"), 123);

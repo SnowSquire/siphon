@@ -35,7 +35,6 @@ use super::index::SOURCE_LIVE;
 use super::index::SegmentRecord;
 use super::plan::Clock;
 use super::plan::DiscontinuityMark;
-use super::resume::ms_u32;
 use crate::constants::DVR_SLOTS_MAX;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
@@ -80,17 +79,13 @@ pub(super) async fn append_live_segment(
         debug!(bytes = written, "disk: fragment carries no media, skipping");
         return Ok(None);
     }
-    let record = SegmentRecord {
-        source: SOURCE_LIVE,
-        sequence: segment.meta.sequence,
-        elapsed_ms: ms_u32(segment.meta.start_ms),
-        pdt_ms: segment.meta.pdt_ms.unwrap_or(0),
-        duration_ms: ms_u32(segment.meta.duration_ms),
-        byte_offset: start,
-        byte_length: u32::try_from(written).unwrap_or(u32::MAX),
-        hash: hasher.digest128(),
-        flags: 0,
-    };
+    let record = SegmentRecord::new(
+        SOURCE_LIVE,
+        &segment.meta,
+        start,
+        u32::try_from(written).unwrap_or(u32::MAX),
+        hasher.digest128(),
+    );
     *segs_end += written;
     metrics.note_written(segment.meta.start_ms, written);
     write_record(index, *index_end, &Record::Segment(record.clone())).await?;

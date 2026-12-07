@@ -486,11 +486,3 @@ pub(super) fn run_paths(dir: &Path, number: u32) -> (PathBuf, PathBuf) {
         dir.join(format!("live.{number:03}.index")),
     )
 }
-
-pub(super) fn ms_u32(value: u64) -> u32 {
-    if value > u64::from(u32::MAX) {
-        u32::MAX
-    } else {
-        u32::try_from(value).unwrap_or(u32::MAX)
-    }
-}

@@ -109,7 +109,6 @@ use self::plan::record_duration;
 use self::plan::record_time;
 use self::resume::create_canonical;
 use self::resume::create_pair;
-use self::resume::ms_u32;
 use self::resume::open_canonical;
 use self::resume::read_canonical;
 use self::resume::rename_canonical_to_run;
@@ -1409,17 +1408,13 @@ impl Disk {
         )
         .await?;
 
-        let record = SegmentRecord {
-            source: SOURCE_DVR,
-            sequence: in_flight.chunk.meta.sequence,
-            elapsed_ms: ms_u32(in_flight.chunk.meta.start_ms),
-            pdt_ms: in_flight.chunk.meta.pdt_ms.unwrap_or(0),
-            duration_ms: ms_u32(in_flight.chunk.meta.duration_ms),
-            byte_offset: in_flight.dst_offset,
-            byte_length: u32::try_from(in_flight.written).unwrap_or(u32::MAX),
-            hash: in_flight.hasher.digest128(),
-            flags: 0,
-        };
+        let record = SegmentRecord::new(
+            SOURCE_DVR,
+            &in_flight.chunk.meta,
+            in_flight.dst_offset,
+            u32::try_from(in_flight.written).unwrap_or(u32::MAX),
+            in_flight.hasher.digest128(),
+        );
         write_record(
             &mut canonical.files.index,
             canonical.index_end,

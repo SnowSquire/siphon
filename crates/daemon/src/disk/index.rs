@@ -44,6 +44,27 @@ pub(super) struct SegmentRecord {
 }
 
 impl SegmentRecord {
+    /// Project one playlist segment into its index record.
+    pub(super) fn new(
+        source: u8,
+        meta: &crate::media::SegmentMeta,
+        byte_offset: u64,
+        byte_length: u32,
+        hash: u128,
+    ) -> Self {
+        Self {
+            source,
+            sequence: meta.sequence,
+            elapsed_ms: ms_u32(meta.start_ms),
+            pdt_ms: meta.pdt_ms.unwrap_or_default(),
+            duration_ms: ms_u32(meta.duration_ms),
+            byte_offset,
+            byte_length,
+            hash,
+            flags: 0,
+        }
+    }
+
     /// The program date time, if the playlist published one. Zero is the
     /// record's "absent" encoding; everything above the format sees an Option.
     pub(super) const fn pdt(&self) -> Option<u64> {
@@ -52,6 +73,15 @@ impl SegmentRecord {
         } else {
             Some(self.pdt_ms)
         }
+    }
+}
+
+/// A millisecond count narrowed to a record's `u32` field, saturating.
+pub(super) fn ms_u32(value: u64) -> u32 {
+    if value > u64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        u32::try_from(value).unwrap_or(u32::MAX)
     }
 }
 
