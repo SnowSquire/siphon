@@ -1563,7 +1563,7 @@ impl Disk {
                     self.arm_stall();
                     return Ok(());
                 };
-                self.start_fetch(chunk, false, &timeline).await?;
+                self.start_fetch(chunk, false).await?;
                 return Ok(());
             }
 
@@ -1583,7 +1583,7 @@ impl Disk {
             };
 
             if self.phase.live() == Live::Done {
-                self.start_fetch(chunk, false, &timeline).await?;
+                self.start_fetch(chunk, false).await?;
                 return Ok(());
             }
 
@@ -1601,13 +1601,13 @@ impl Disk {
             if chunk_end <= run_start {
                 // Pre-fill or the ad gap before the run: the whole chunk is
                 // content the live path never had.
-                self.start_fetch(chunk, false, &timeline).await?;
+                self.start_fetch(chunk, false).await?;
                 return Ok(());
             }
             if chunk_start <= run_start {
                 // This chunk crosses the run's start. Write it whole; the run's
                 // leading records are trimmed and supplied by it.
-                self.start_fetch(chunk, true, &timeline).await?;
+                self.start_fetch(chunk, true).await?;
                 return Ok(());
             }
 
@@ -1678,9 +1678,8 @@ impl Disk {
         &mut self,
         chunk: DvrChunk,
         crossing: bool,
-        timeline: &DvrTimeline,
     ) -> Result<(), DiskOutputError> {
-        self.ensure_map(&chunk, timeline).await?;
+        self.ensure_map(&chunk).await?;
         let Some(canonical) = &self.canonical else {
             return Ok(());
         };
@@ -1723,15 +1722,8 @@ impl Disk {
     /// Make the chunk's `EXT-X-MAP` the active map, inserting it only when its
     /// hash differs. This runs before `dst_offset` is taken, so the chunk (and
     /// everything after it) is naturally shifted by the init size.
-    async fn ensure_map(
-        &mut self,
-        chunk: &DvrChunk,
-        timeline: &DvrTimeline,
-    ) -> Result<(), DiskOutputError> {
-        let Some(index) = chunk.map else {
-            return Ok(());
-        };
-        let Some(map) = timeline.maps.get(index) else {
+    async fn ensure_map(&mut self, chunk: &DvrChunk) -> Result<(), DiskOutputError> {
+        let Some(map) = &chunk.map else {
             return Ok(());
         };
         let key = (map.uri.clone(), map.byterange);

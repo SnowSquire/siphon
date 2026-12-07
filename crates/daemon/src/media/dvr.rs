@@ -97,8 +97,10 @@ const VARIANT_WAIT: Duration = Duration::from_secs(5);
 pub struct DvrChunk {
     pub meta: SegmentMeta,
     pub url: String,
-    /// Index into [`DvrTimeline::maps`] for the `EXT-X-MAP` in effect.
-    pub map: Option<usize>,
+    /// The `EXT-X-MAP` in effect, shared with the snapshot it came from. It is
+    /// the map itself rather than an index into [`DvrTimeline::maps`], so a
+    /// chunk held across a refresh cannot point at another snapshot's map.
+    pub map: Option<Rc<InitMap>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,7 +108,7 @@ pub struct DvrTimeline {
     /// Sorted by `start_ms`.
     pub segments: Vec<DvrChunk>,
     /// The distinct `EXT-X-MAP` objects referenced by the segments.
-    pub maps: Vec<InitMap>,
+    pub maps: Vec<Rc<InitMap>>,
     /// End of the newest segment, in broadcast milliseconds.
     pub end_ms: u64,
     /// The playlist published `#EXT-X-ENDLIST`: no more chunks will appear.
@@ -135,18 +137,21 @@ impl DvrTimeline {
                 Event::Ended => self.ended = true,
                 Event::Init(init) => {
                     let uri = resolve_url(base_url, &init.uri);
-                    let index = self
+                    let wanted = InitMap {
+                        uri,
+                        byterange: init.byterange,
+                    };
+                    let map = self
                         .maps
                         .iter()
-                        .position(|map| map.uri == uri && map.byterange == init.byterange)
+                        .find(|map| ***map == wanted)
+                        .cloned()
                         .unwrap_or_else(|| {
-                            self.maps.push(InitMap {
-                                uri,
-                                byterange: init.byterange,
-                            });
-                            self.maps.len() - 1
+                            let map = Rc::new(wanted);
+                            self.maps.push(Rc::clone(&map));
+                            map
                         });
-                    current_map = Some(index);
+                    current_map = Some(map);
                 }
                 Event::Media(media) => {
                     let url = resolve_url(base_url, media.uri);
@@ -154,7 +159,7 @@ impl DvrTimeline {
                     self.segments.push(DvrChunk {
                         meta: media.meta,
                         url,
-                        map: current_map,
+                        map: current_map.clone(),
                     });
                 }
                 _ => {}
@@ -928,8 +933,14 @@ https://cdn/1080p-portrait/index-dvr.m3u8
         assert_eq!(timeline.maps.len(), 2);
         assert_eq!(timeline.maps[0].uri, "http://host/init-a.mp4");
         assert_eq!(timeline.maps[1].byterange, Some((5, 100)));
-        assert_eq!(timeline.segments[0].map, Some(0));
-        assert_eq!(timeline.segments[1].map, Some(1));
+        assert!(Rc::ptr_eq(
+            timeline.segments[0].map.as_ref().expect("map"),
+            &timeline.maps[0]
+        ));
+        assert!(Rc::ptr_eq(
+            timeline.segments[1].map.as_ref().expect("map"),
+            &timeline.maps[1]
+        ));
     }
 
     #[test]
