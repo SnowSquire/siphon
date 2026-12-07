@@ -47,6 +47,51 @@ pub enum Frame {
     Close(u16, String),
 }
 
+/// A connected client against a loopback server, for tests outside this
+/// module. The server end is returned so the caller keeps the connection open.
+#[cfg(test)]
+pub async fn test_loopback() -> (WsStream, compio::net::TcpStream) {
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = async move {
+        use compio::io::AsyncRead;
+        use compio::io::AsyncWriteExt as _;
+
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = Vec::new();
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let result = stream.read(vec![0u8; 1024]).await;
+            let read = result.0.expect("read");
+            let chunk = result.1;
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+        }
+        let text = String::from_utf8_lossy(&request);
+        let key = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+            .expect("client key")
+            .trim();
+        let accept = base64(&sha1::digest(&[key.as_bytes(), GUID].concat()));
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream
+            .write_all(response.into_bytes())
+            .await
+            .0
+            .expect("handshake");
+        stream
+    };
+    let url = format!("ws://{addr}/");
+    let (client, server) = futures_util::join!(WsStream::connect(&url), server);
+    (client.expect("connect"), server)
+}
+
 /// A connected WebSocket, read and written sequentially by one task.
 pub struct WsStream {
     /// Shared with the armed read future, which holds a `RefMut` across the

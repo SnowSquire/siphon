@@ -1777,6 +1777,59 @@ mod tests {
         })
     }
 
+    fn channel(id: u64, login: &str) -> ChannelDetail {
+        ChannelDetail {
+            id,
+            login: login.to_owned(),
+            display_name: login.to_owned(),
+            chat_color: siphon_shared::riffle::ChatColor::Twitch(0x00ff_0000),
+            profile_image_url: String::new(),
+            avatar: None,
+            stream_id: None,
+            last_stream_id: None,
+            stream_title: None,
+            stream_start: None,
+            last_live: None,
+            viewers: None,
+            collaboration_viewers: None,
+            game: None,
+            live: false,
+            error: None,
+        }
+    }
+
+    /// The phase is one value, so the whole walk is one test: down, connecting,
+    /// open, and back down with the attempt advanced.
+    #[test]
+    fn the_hermes_phase_walks_down_connecting_open_down() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            use crate::hermes::ConnectOutcome;
+            use crate::hermes::Hermes;
+
+            let mut app = app();
+            app.channels.insert(1, channel(1, "one"));
+            assert!(matches!(app.hermes, Hermes::Down { .. }));
+
+            app.hermes = Hermes::Connecting { attempt: 2 };
+            let (socket, _server) = crate::http::ws::test_loopback().await;
+            app.complete_connect(ConnectOutcome {
+                socket: Some(socket),
+            })
+            .await;
+            let Hermes::Open(open) = &app.hermes else {
+                panic!("a live socket opens the phase");
+            };
+            assert_eq!(open.attempt, 2);
+            assert!(!open.welcomed, "the welcome has not arrived yet");
+
+            app.on_disconnect("test").await;
+            let Hermes::Down { attempt, .. } = app.hermes else {
+                panic!("a disconnect backs off");
+            };
+            assert_eq!(attempt, 3, "a short-lived socket advances the attempt");
+        });
+    }
+
     const fn playback() -> StreamPlayback {
         StreamPlayback {
             position: PlaybackPosition::Absolute { pts_ms: 1_000 },
