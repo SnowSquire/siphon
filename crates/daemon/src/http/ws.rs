@@ -660,6 +660,85 @@ mod tests {
         });
     }
 
+    /// A control frame between fragments is not part of the message: the ping
+    /// is answered and the assembly continues where it left off.
+    #[test]
+    fn a_ping_between_fragments_leaves_the_message_intact() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = async move {
+                use compio::io::AsyncWriteExt as _;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                serve_handshake(&mut stream).await.unwrap();
+                stream
+                    .write_all(server_frame(false, OP_TEXT, b"he"))
+                    .await
+                    .0
+                    .unwrap();
+                stream
+                    .write_all(server_frame(true, OP_PING, b"p"))
+                    .await
+                    .0
+                    .unwrap();
+                stream
+                    .write_all(server_frame(true, OP_CONTINUATION, b"llo"))
+                    .await
+                    .0
+                    .unwrap();
+                let (pong, payload) = read_client_frame(&mut stream).await.unwrap();
+                assert_eq!((pong, payload.as_slice()), (OP_PONG, b"p".as_slice()));
+            };
+            let client = async {
+                let mut ws = WsStream::connect(&format!("ws://{addr}/")).await.unwrap();
+                assert_eq!(ws.next_text().await.unwrap().as_deref(), Some("hello"));
+            };
+            futures_util::join!(server, client);
+        });
+    }
+
+    /// The two ways the fragment state can be entered out of order are errors,
+    /// not silent reuse of the half-assembled message.
+    #[test]
+    fn out_of_order_fragments_are_rejected() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = async move {
+                use compio::io::AsyncWriteExt as _;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                serve_handshake(&mut stream).await.unwrap();
+                stream
+                    .write_all(server_frame(true, OP_CONTINUATION, b"x"))
+                    .await
+                    .0
+                    .unwrap();
+                stream
+                    .write_all(server_frame(false, OP_TEXT, b"a"))
+                    .await
+                    .0
+                    .unwrap();
+                stream
+                    .write_all(server_frame(false, OP_TEXT, b"b"))
+                    .await
+                    .0
+                    .unwrap();
+            };
+            let client = async {
+                let mut ws = WsStream::connect(&format!("ws://{addr}/")).await.unwrap();
+                assert!(matches!(
+                    ws.next_text().await,
+                    Err(Error::Protocol("unexpected websocket continuation"))
+                ));
+                assert!(matches!(
+                    ws.next_text().await,
+                    Err(Error::Protocol("interleaved websocket fragments"))
+                ));
+            };
+            futures_util::join!(server, client);
+        });
+    }
+
     /// The event loop drops `next_text()` whenever any other branch wins. That
     /// must not cancel the transport read or forget a header already consumed:
     /// the old parser lost the frame boundary and desynced.
