@@ -759,6 +759,36 @@ mod tests {
         panic!("pipeline update for channel {channel} did not arrive");
     }
 
+    /// The handshake phase and the write half are one-way each: a provisional
+    /// attempt is cleared before the handshake can finish, and a taken writer
+    /// is in flight until a write hands it back.
+    #[test]
+    fn the_handshake_phase_and_writer_are_one_way() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(client);
+            let server = compio::net::UnixStream::from_std(server).unwrap();
+            let mut stream = AdminStream::pipe(server);
+            stream.provisional = Some(Provisional {
+                sas: "ABC-123".to_owned(),
+                spki: "ee".repeat(32),
+                expires_ms: 1,
+            });
+            let mut conn = Conn::new(stream);
+            assert!(!conn.is_ready());
+            assert_eq!(conn.provisional().map(|p| p.sas.as_str()), Some("ABC-123"));
+
+            assert!(conn.take_writer().is_some());
+            assert!(conn.take_writer().is_none(), "the write half is in flight");
+
+            conn.clear_provisional();
+            assert!(conn.provisional().is_none());
+            assert!(!conn.is_ready(), "clearing the attempt is not the welcome");
+            conn.mark_ready();
+            assert!(conn.is_ready());
+        });
+    }
+
     #[test]
     fn record_and_stop_round_trip_over_the_admin_socket() {
         let dir = scratch_dir("pipe");
