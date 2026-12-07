@@ -710,6 +710,27 @@ mod tests {
         assert_eq!(store.data(audio_sample), &[0xAA]);
     }
 
+    /// `open` is the whole state: append cannot start a packet, and both flush
+    /// and reset close it.
+    #[test]
+    fn the_pes_buffer_is_open_or_not() {
+        let mut buffer = PesBuffer::default();
+        buffer.append(b"ignored");
+        assert!(buffer.flush().is_none(), "append does not open a packet");
+
+        let pes = video_pes(90_000, &[1, 2, 3]);
+        buffer.start(&pes[..9]);
+        buffer.append(&pes[9..]);
+        let (pts, _, header_end, data) = buffer.flush().expect("a complete packet");
+        assert_eq!(pts, 90_000);
+        assert_eq!(&data[header_end..], &[1, 2, 3]);
+        assert!(buffer.flush().is_none(), "flush closes it");
+
+        buffer.start(&pes);
+        buffer.reset();
+        assert!(buffer.flush().is_none(), "reset closes it");
+    }
+
     #[test]
     fn decodes_a_pes_timestamp() {
         let pts = 0x0001_F000_i64;
