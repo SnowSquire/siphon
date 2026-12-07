@@ -922,6 +922,27 @@ https://cdn/1080p-portrait/index-dvr.m3u8
     }
 
     #[test]
+    fn find_covers_every_segment_and_rejects_the_edge() {
+        let timeline = DvrTimeline::parse("http://host/index-dvr.m3u8", DVR);
+        for (index, segment) in timeline.segments.iter().enumerate() {
+            for offset in [
+                0,
+                1,
+                segment.meta.duration_ms / 2,
+                segment.meta.duration_ms - 1,
+            ] {
+                let position = segment.meta.start_ms.get() + offset;
+                assert_eq!(timeline.find(position), Some(index), "position {position}");
+            }
+        }
+        assert_eq!(
+            timeline.find(timeline.end_ms),
+            None,
+            "the live edge is past the window"
+        );
+    }
+
+    #[test]
     fn tracks_map_changes() {
         const MAPS: &str = "\
 #EXTM3U

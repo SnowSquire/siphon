@@ -1820,6 +1820,24 @@ mod tests {
         }
     }
 
+    /// The main select rebuilds its receive branches every pass, so dropping a
+    /// pending receive must not drop a job queued afterwards.
+    #[test]
+    fn a_canceled_job_receive_keeps_the_job() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (tx, rx) = kanal::unbounded();
+            let rx = rx.to_async();
+            assert!(
+                futures_util::future::poll_immediate(rx.recv())
+                    .await
+                    .is_none(),
+                "nothing queued yet"
+            );
+            tx.send(7).expect("send");
+            assert_eq!(rx.recv().await.expect("job"), 7);
+        });
+    }
+
     /// A change that arrives mid-write does not start a second write; it marks
     /// the running one dirty and the completion starts exactly one more.
     #[test]

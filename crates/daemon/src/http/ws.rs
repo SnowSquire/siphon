@@ -660,6 +660,29 @@ mod tests {
         });
     }
 
+    /// Every split of one frame across transport reads parses to the same
+    /// message: the parser consumes nothing until the whole frame is buffered.
+    #[test]
+    fn every_frame_split_parses_to_the_same_message() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut ws, _server) = test_loopback().await;
+            let frame = server_frame(true, OP_TEXT, b"hello");
+            for split in 0..=frame.len() {
+                ws.buffered.clear();
+                ws.buffered.extend_from_slice(&frame[..split]);
+                if split < frame.len() {
+                    assert!(ws.parse_frame().unwrap().is_none(), "split {split}");
+                }
+                ws.buffered.extend_from_slice(&frame[split..]);
+                assert_eq!(
+                    ws.parse_frame().unwrap(),
+                    Some(Frame::Text("hello".to_owned())),
+                    "split {split}"
+                );
+            }
+        });
+    }
+
     /// A control frame between fragments is not part of the message: the ping
     /// is answered and the assembly continues where it left off.
     #[test]

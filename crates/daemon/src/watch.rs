@@ -85,4 +85,21 @@ mod tests {
         *watch.borrow_mut() = 2;
         assert_eq!(*watch.borrow(), 2);
     }
+
+    /// Dropping a wait future after one poll must not lose a later signal: the
+    /// latch is checked before parking and again after.
+    #[test]
+    fn a_canceled_wait_keeps_the_signal() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let wake = ConsumerWake::new();
+            assert!(
+                futures_util::future::poll_immediate(wake.wait())
+                    .await
+                    .is_none(),
+                "nothing signaled yet"
+            );
+            wake.wake();
+            wake.wait().await;
+        });
+    }
 }
