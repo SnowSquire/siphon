@@ -6,7 +6,7 @@
 //! one [`Sample`] per PES access unit.
 
 use siphon_shared::riffle::AudioConfig;
-use siphon_shared::riffle::VideoConfig;
+use siphon_shared::riffle::StreamConfig;
 
 use crate::media::aac;
 use crate::media::h264;
@@ -135,15 +135,14 @@ impl TsDemuxer {
         }
     }
 
+    /// The one codec-config value this demuxer exposes: both shared configs in
+    /// the Riffle `StreamConfig` shape.
     #[must_use]
-    pub fn video_config(&self) -> Option<VideoConfig> {
-        self.h264.video_config(TS_TIMESCALE)
-    }
-
-    /// AAC configuration implied by the first ADTS header.
-    #[must_use]
-    pub const fn audio_config(&self) -> Option<&AudioConfig> {
-        self.audio_config.as_ref()
+    pub fn stream_config(&self) -> StreamConfig {
+        StreamConfig {
+            video: self.h264.video_config(TS_TIMESCALE),
+            audio: self.audio_config.clone(),
+        }
     }
 
     /// Forget codec-specific state after a discontinuity. The PMT is kept: the

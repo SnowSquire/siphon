@@ -23,6 +23,7 @@ use siphon_shared::riffle::VideoCodec;
 use siphon_shared::riffle::VideoConfig;
 
 use crate::media::aac;
+use crate::media::codec::CodecConfig;
 use crate::media::sample::Sample;
 use crate::media::sample::SampleStore;
 
@@ -78,20 +79,6 @@ pub enum Error {
     Unsupported(&'static str),
 }
 
-/// A track's codec record: the sum of the two shared configs.
-///
-/// This is the one place they are combined, so "a track is both video and
-/// audio" is not representable. It is the Riffle `StreamConfig` shape, not a
-/// parallel model of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TrackConfig {
-    /// Video: the raw `avcC`/`hvcC` record — bit for bit what `extradata` means
-    /// — plus the dimensions and the track timescale.
-    Video(VideoConfig),
-    /// Audio: the `esds` `AudioSpecificConfig` plus the sample rate and layout.
-    Audio(AudioConfig),
-}
-
 /// One track of the init segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackInfo {
@@ -100,7 +87,7 @@ pub struct TrackInfo {
     /// Bytes per NAL length prefix, from `avcC`/`hvcC`. Audio tracks carry the
     /// default and no audio path reads it.
     nal_length_size: u8,
-    config: TrackConfig,
+    config: CodecConfig,
 }
 
 impl TrackInfo {
@@ -113,35 +100,23 @@ impl TrackInfo {
     /// these units per second.
     #[must_use]
     pub const fn timescale(&self) -> u32 {
-        match &self.config {
-            TrackConfig::Video(config) => config.timescale,
-            TrackConfig::Audio(config) => config.timescale,
-        }
+        self.config.timescale()
     }
 
     /// The codec of a video track, `None` for audio.
     #[must_use]
     pub const fn codec(&self) -> Option<VideoCodec> {
-        match &self.config {
-            TrackConfig::Video(config) => Some(config.codec),
-            TrackConfig::Audio(_) => None,
-        }
+        self.config.codec()
     }
 
     #[must_use]
     pub const fn video(&self) -> Option<&VideoConfig> {
-        match &self.config {
-            TrackConfig::Video(config) => Some(config),
-            TrackConfig::Audio(_) => None,
-        }
+        self.config.video()
     }
 
     #[must_use]
     pub const fn audio(&self) -> Option<&AudioConfig> {
-        match &self.config {
-            TrackConfig::Video(_) => None,
-            TrackConfig::Audio(config) => Some(config),
-        }
+        self.config.audio()
     }
 
     /// Bytes per length prefix in the media segments, as `avcC`/`hvcC` declares
@@ -159,11 +134,11 @@ impl TrackInfo {
             track: self.id,
             timescale: self.timescale(),
             video: match &self.config {
-                TrackConfig::Video(config) => Some(VideoParams {
+                CodecConfig::Video(config) => Some(VideoParams {
                     codec: config.codec,
                     nal_length_size: self.nal_length_size,
                 }),
-                TrackConfig::Audio(_) => None,
+                CodecConfig::Audio(_) => None,
             },
         }
     }
@@ -864,7 +839,7 @@ fn parse_video_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<Trac
     Ok(TrackInfo {
         id,
         nal_length_size,
-        config: TrackConfig::Video(VideoConfig {
+        config: CodecConfig::Video(VideoConfig {
             codec,
             extradata: config.body.to_vec(),
             timescale,
@@ -894,7 +869,7 @@ fn parse_audio_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<Trac
     Ok(TrackInfo {
         id,
         nal_length_size: 4,
-        config: TrackConfig::Audio(AudioConfig {
+        config: CodecConfig::Audio(AudioConfig {
             timescale,
             ..config
         }),

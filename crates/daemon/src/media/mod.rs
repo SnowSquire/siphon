@@ -15,6 +15,7 @@ pub use segment::WallMs;
 
 #[allow(dead_code)]
 pub mod aac;
+pub mod codec;
 pub mod dvr;
 // The fMP4 demuxer's fixtures are the only thing exercising part of it, so the
 // allowance stops at the test build and a stale accessor does not hide behind
