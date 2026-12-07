@@ -133,8 +133,10 @@ fn the_phase_only_moves_its_live_side_inside_dvr() {
         },
     };
     phase.park(parked);
+    assert_eq!(phase.live(), Live::Draining, "parking keeps the live side");
     assert!(phase.parked().is_some());
-    assert!(phase.unpark().is_some());
+    assert_eq!(phase.unpark().map(|parked| parked.run), Some(3));
+    assert_eq!(phase.live(), Live::Draining, "unparking keeps it too");
     assert!(phase.unpark().is_none(), "a run is parked once");
 
     let mut promoted = Phase::Promoted;

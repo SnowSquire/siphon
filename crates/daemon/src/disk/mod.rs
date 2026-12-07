@@ -346,22 +346,57 @@ enum Phase {
     /// canonical yet.
     Discovering,
     /// The canonical is the DVR file.
-    Dvr { live: Live, parked: Option<Parked> },
+    Dvr(DvrCursor),
     /// No DVR ever appeared: the canonical is the live stream directly.
     Promoted,
+}
+
+/// Where the DVR cursor is: following the timeline, or held at a run until its
+/// hole is reserved. A parked run only exists in the second state, so "parked
+/// while following" is unrepresentable.
+#[derive(Clone, Debug)]
+enum DvrCursor {
+    Following { live: Live },
+    Parked { live: Live, parked: Parked },
+}
+
+impl DvrCursor {
+    const fn live(&self) -> Live {
+        match self {
+            Self::Following { live } | Self::Parked { live, .. } => *live,
+        }
+    }
+
+    fn park(&mut self, parked: Parked) {
+        let live = self.live();
+        *self = Self::Parked { live, parked };
+    }
+
+    fn unpark(&mut self) -> Option<Parked> {
+        let live = self.live();
+        match std::mem::replace(self, Self::Following { live }) {
+            Self::Parked { parked, .. } => Some(parked),
+            Self::Following { .. } => None,
+        }
+    }
+
+    const fn set_live(&mut self, next: Live) {
+        match self {
+            Self::Following { live } | Self::Parked { live, .. } => *live = next,
+        }
+    }
 }
 
 impl Phase {
     /// The DVR file owns the canonical and nothing is parked.
     const fn following() -> Self {
-        Self::Dvr {
+        Self::Dvr(DvrCursor::Following {
             live: Live::Recording,
-            parked: None,
-        }
+        })
     }
 
     const fn dvr(&self) -> bool {
-        matches!(self, Self::Dvr { .. })
+        matches!(self, Self::Dvr(_))
     }
 
     const fn promoted(&self) -> bool {
@@ -371,35 +406,35 @@ impl Phase {
     /// The live side's state; a non-DVR recording only ever records.
     const fn live(&self) -> Live {
         match self {
-            Self::Dvr { live, .. } => *live,
+            Self::Dvr(work) => work.live(),
             Self::Discovering | Self::Promoted => Live::Recording,
         }
     }
 
     const fn parked(&self) -> Option<&Parked> {
         match self {
-            Self::Dvr { parked, .. } => parked.as_ref(),
-            Self::Discovering | Self::Promoted => None,
+            Self::Dvr(DvrCursor::Parked { parked, .. }) => Some(parked),
+            Self::Dvr(DvrCursor::Following { .. }) | Self::Discovering | Self::Promoted => None,
         }
     }
 
     /// Park the DVR cursor at a run's trailing edge.
     fn park(&mut self, parked: Parked) {
-        if let Self::Dvr { parked: slot, .. } = self {
-            *slot = Some(parked);
+        if let Self::Dvr(work) = self {
+            work.park(parked);
         }
     }
 
-    const fn unpark(&mut self) -> Option<Parked> {
+    fn unpark(&mut self) -> Option<Parked> {
         match self {
-            Self::Dvr { parked, .. } => parked.take(),
+            Self::Dvr(work) => work.unpark(),
             Self::Discovering | Self::Promoted => None,
         }
     }
 
     const fn set_live(&mut self, live: Live) {
-        if let Self::Dvr { live: slot, .. } = self {
-            *slot = live;
+        if let Self::Dvr(work) = self {
+            work.set_live(live);
         }
     }
 }
@@ -811,10 +846,7 @@ impl Disk {
         if !self.options.live {
             // DVR-only: nothing will ever arrive from a live playlist, and the
             // cursor starts at the broadcast's first chunk.
-            self.phase = Phase::Dvr {
-                live: Live::Done,
-                parked: None,
-            };
+            self.phase = Phase::Dvr(DvrCursor::Following { live: Live::Done });
             self.dvr_next_start_ms = 0;
         }
         self.dvr_seen_url = true;
@@ -1197,7 +1229,7 @@ impl Disk {
         self.phase.park(parked);
     }
 
-    const fn unpark(&mut self) -> Option<Parked> {
+    fn unpark(&mut self) -> Option<Parked> {
         self.phase.unpark()
     }
 
@@ -1665,13 +1697,11 @@ impl Disk {
                 return Ok(());
             };
             // Direct field write: `canonical` is borrowed for `dst_offset` below.
-            if let Phase::Dvr { parked: slot, .. } = &mut self.phase {
-                *slot = Some(Parked {
-                    run,
-                    hole_start,
-                    crossing: chunk.clone(),
-                });
-            }
+            self.phase.park(Parked {
+                run,
+                hole_start,
+                crossing: chunk.clone(),
+            });
         }
         let dst_offset = canonical.segs_end;
         self.work.start(InFlightChunk {
