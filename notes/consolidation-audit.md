@@ -32,6 +32,8 @@ the review list is exhausted.
 | `Watch` value/generation/waiter | `klosmysl` |
 | PDT and unknown live edge as `Option` above formats | `qsxrkrzp`, `mvwsquuw` |
 | Unbounded channels bounded or documented | `rrmzmxvz`, `sntnwvnt`, `ummruztp` |
+| Timeline snapshot identity (shared `Rc<InitMap>`, no index across refreshes) | `4b4037c5` |
+| Identity: `PipelineId` vs `StreamKey`, disk `broadcast_id` | `ykvwowms`, `4414d5f8`, `2b2d5642` |
 
 ## Open
 
@@ -41,12 +43,8 @@ the review list is exhausted.
 - **Codec/init configuration**: only partially unified (shared `AudioConfig`,
   `H264Params::video_config`, documented projections). Multiple internal
   representations remain.
-- **Identity**: `StreamId`/`StreamKey` and disk `stream_id` vs broadcast id are
-  not fully collapsed.
 - **Sentinel zeros**: PDT and live edge are `Option`; `timestamp_ms == 0` and
   timeline-relative map indices still carry implicit meaning.
-- **Timeline snapshot identity**: derived values cross `DvrTimeline`
-  snapshots without a token.
 - **Property/sequence testing**: several state machines have sequence tests,
   but model-based/property tests are absent.
 - **Cancel-safety contract**: still comments, not types or tests.
@@ -55,11 +53,10 @@ the review list is exhausted.
 
 ## Suggested next steps
 
-1. Timeline snapshot token, so a derived map index or segment position cannot
-   outlive the snapshot it came from.
-2. `BroadcastMs`/`WallMs` newtypes at the disk plan and DVR boundaries.
-3. One internal codec-config representation with conversions only at the wire
+1. `BroadcastMs`/`WallMs` newtypes at the disk plan and DVR boundaries.
+2. One internal codec-config representation with conversions only at the wire
    and on-disk edges.
+3. Group the disk live side into one value.
 
 ## Last verified baseline
 
