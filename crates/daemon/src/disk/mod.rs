@@ -1,7 +1,7 @@
 //! Complete-broadcast disk recording.
 //!
 //! One broadcast becomes one directory with two append-only files:
-//! `<output>/<stream_id>/segs` (media) and `index` (v4 records, mirrored by
+//! `<output>/<broadcast_id>/segs` (media) and `index` (v4 records, mirrored by
 //! `index.hexpat`). The index read in order *is* the archive; the files are only
 //! ever written forward, plus the one hole a run leaves behind.
 //!
@@ -200,7 +200,7 @@ enum DiskOutcome {
 /// Options for one broadcast's disk output.
 pub struct DiskOptions {
     pub output: PathBuf,
-    pub stream_id: u64,
+    pub broadcast_id: u64,
     /// The variant being recorded, and the last path component: one broadcast
     /// can be recorded in both orientations, so the broadcast directory alone is
     /// not unique.
@@ -640,7 +640,7 @@ async fn run_disk(
 ) -> Result<(), DiskOutputError> {
     let dir = options
         .output
-        .join(options.stream_id.to_string())
+        .join(options.broadcast_id.to_string())
         .join(&*options.variant);
     compio::fs::create_dir_all(&dir).await?;
 
@@ -789,14 +789,14 @@ impl Disk {
     async fn startup(&mut self) -> Result<(), DiskOutputError> {
         let has_url = self.dvr.url().is_some();
         let snapshot =
-            read_canonical(&self.dir, self.options.stream_id, self.options.keep_runs).await?;
+            read_canonical(&self.dir, self.options.broadcast_id, self.options.keep_runs).await?;
 
         let Some(snapshot) = snapshot else {
             self.next_run = scan_run_number(&self.dir);
             if has_url {
                 // Discovery won the race with the disk task (debug, or a resume
                 // whose URL is already known): start the canonical immediately.
-                let canonical = create_canonical(&self.dir, self.options.stream_id).await?;
+                let canonical = create_canonical(&self.dir, self.options.broadcast_id).await?;
                 self.enter_dvr(canonical);
             }
             debug!(
@@ -822,7 +822,7 @@ impl Disk {
             let run = rename_canonical_to_run(&self.dir, self.next_run, &snapshot).await?;
             self.closed_runs.push_back(run);
             self.next_run = self.next_run.saturating_add(1);
-            let canonical = create_canonical(&self.dir, self.options.stream_id).await?;
+            let canonical = create_canonical(&self.dir, self.options.broadcast_id).await?;
             self.enter_dvr(canonical);
             self.dvr_next_start_ms = 0;
         } else {
@@ -926,7 +926,7 @@ impl Disk {
         }
         self.dvr_seen_url = true;
         if matches!(self.phase, Phase::Discovering) {
-            let canonical = create_canonical(&self.dir, self.options.stream_id).await?;
+            let canonical = create_canonical(&self.dir, self.options.broadcast_id).await?;
             self.enter_dvr(canonical);
             info!("disk: DVR playlist discovered, switching to the canonical DVR file");
         } else if self.phase.promoted() {
@@ -1175,7 +1175,7 @@ impl Disk {
 
     async fn open_run(&mut self, number: u32) -> Result<(), DiskOutputError> {
         let (segs_path, index_path) = run_paths(&self.dir, number);
-        let (segs, index) = create_pair(&segs_path, &index_path, self.options.stream_id).await?;
+        let (segs, index) = create_pair(&segs_path, &index_path, self.options.broadcast_id).await?;
 
         self.options
             .metrics
@@ -1287,7 +1287,7 @@ impl Disk {
             );
             self.discontinuities.clear();
         }
-        let mut canonical = create_canonical(&self.dir, self.options.stream_id).await?;
+        let mut canonical = create_canonical(&self.dir, self.options.broadcast_id).await?;
         let runs: Vec<RunData> = self.closed_runs.drain(..).collect();
 
         for run in &runs {

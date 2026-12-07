@@ -12,7 +12,7 @@ The control state is `Phase` (`Discovering` / `Dvr` / `Promoted`) crossed with
 represented.
 
 Goal: with a recording directory set, produce one **contiguous, ad-free archive** of a
-broadcast at `<dir>/<stream_id>/<variant>/segs` + `.../index` (debug uses stream
+broadcast at `<dir>/<broadcast_id>/<variant>/segs` + `.../index` (debug uses stream
 id `0`); the variant is a directory because one broadcast can be recorded in both
 orientations: the part before the client joined, every ad break, and any live
 downtime are all filled from the DVR playlist.  The recording has no gaps and no
@@ -119,7 +119,7 @@ v3 index (or any header mismatch) on the target stream is a **fatal** error and
 the program exits.
 
 ```
-Header { magic: "OZENIKEN", version: u32 = 4, stream_id: u64 }
+Header { magic: "OZENIKEN", version: u32 = 4, broadcast_id: u64 }
 ```
 
 | tag | record |
@@ -231,7 +231,7 @@ hash-verified (there are few), so a torn map is detected rather than played.
 
 ## Resume
 
-1. Parse the header.  Magic/version/stream_id mismatch → fatal, exit.
+1. Parse the header.  Magic/version/broadcast_id mismatch → fatal, exit.
 2. Repair a torn tail: truncate the index to the last complete record, truncate
    `segs` to `max(byte_offset + byte_length)` over the surviving records *and*
    `max(dst_segs_offset + segs_len)` over surviving `Run` markers (not to the file

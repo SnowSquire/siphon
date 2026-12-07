@@ -359,7 +359,7 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     let disk = disk::spawn_disk_output(
         disk::DiskOptions {
             output: output.clone(),
-            stream_id: if debug { 0 } else { broadcast_id },
+            broadcast_id: if debug { 0 } else { broadcast_id },
             variant: variant.id.clone(),
             keep_runs: args.keep_runs,
             notifier,

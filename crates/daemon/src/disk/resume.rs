@@ -50,7 +50,7 @@ pub(super) struct Snapshot {
 
 pub(super) async fn read_canonical(
     dir: &Path,
-    stream_id: u64,
+    broadcast_id: u64,
     keep_runs: bool,
 ) -> Result<Option<Snapshot>, DiskOutputError> {
     let segs_path = dir.join("segs");
@@ -85,7 +85,7 @@ pub(super) async fn read_canonical(
     result.0?;
 
     let header_stream = parse_header(&bytes)?;
-    if header_stream != stream_id {
+    if header_stream != broadcast_id {
         return Err(DiskOutputError::InvalidHeader);
     }
     let mut records = parse_records(&bytes)?;
@@ -368,7 +368,7 @@ pub(super) fn scan_run_number(dir: &Path) -> u32 {
 pub(super) async fn create_pair(
     segs_path: &Path,
     index_path: &Path,
-    stream_id: u64,
+    broadcast_id: u64,
 ) -> Result<(File, File), DiskOutputError> {
     let mut segs = OpenOptions::new()
         .read(true)
@@ -384,7 +384,7 @@ pub(super) async fn create_pair(
         .truncate(true)
         .open(index_path)
         .await?;
-    index.write_all_at(encode_header(stream_id), 0).await.0?;
+    index.write_all_at(encode_header(broadcast_id), 0).await.0?;
     // Touch `segs` so the file exists before the pair is ever a hole.
     segs.write_all_at(Vec::<u8>::new(), 0).await.0?;
     Ok((segs, index))
@@ -392,9 +392,9 @@ pub(super) async fn create_pair(
 
 pub(super) async fn create_canonical(
     dir: &Path,
-    stream_id: u64,
+    broadcast_id: u64,
 ) -> Result<Canonical, DiskOutputError> {
-    let (segs, index) = create_pair(&dir.join("segs"), &dir.join("index"), stream_id).await?;
+    let (segs, index) = create_pair(&dir.join("segs"), &dir.join("index"), broadcast_id).await?;
     Ok(Canonical {
         files: OpenPair { segs, index },
         segs_end: 0,

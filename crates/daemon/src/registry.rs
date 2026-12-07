@@ -898,7 +898,7 @@ impl Registry {
         let disk = Rc::new(crate::disk::spawn_disk_output(
             DiskOptions {
                 output,
-                stream_id: runtime.broadcast_id,
+                broadcast_id: runtime.broadcast_id,
                 variant: runtime.variant.clone(),
                 keep_runs: self.keep_runs,
                 notifier: self.notify.clone(),

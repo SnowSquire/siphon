@@ -66,7 +66,7 @@ struct Run {
 struct Header {
     char magic[8]; // "OZENIKEN"
     u32 version;   // 4
-    u64 stream_id;
+    u64 broadcast_id;
 } [[packed]];
 
 struct Record {

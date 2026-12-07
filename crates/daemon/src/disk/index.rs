@@ -308,11 +308,11 @@ pub(super) const fn body_len(tag: u8) -> Option<u32> {
     }
 }
 
-pub(super) fn encode_header(stream_id: u64) -> Vec<u8> {
+pub(super) fn encode_header(broadcast_id: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN);
     out.extend_from_slice(&INDEX_MAGIC);
     out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
-    out.extend_from_slice(&stream_id.to_le_bytes());
+    out.extend_from_slice(&broadcast_id.to_le_bytes());
     out
 }
 
@@ -324,11 +324,11 @@ pub(super) fn parse_header(bytes: &[u8]) -> Result<u64, DiskOutputError> {
         return Err(DiskOutputError::InvalidHeader);
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let stream_id = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+    let broadcast_id = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
     if version != INDEX_VERSION {
         return Err(DiskOutputError::InvalidHeader);
     }
-    Ok(stream_id)
+    Ok(broadcast_id)
 }
 
 /// One record and where it sits in the index file.
