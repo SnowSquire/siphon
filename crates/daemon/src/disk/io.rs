@@ -87,7 +87,7 @@ pub(super) async fn append_live_segment(
         hasher.digest128(),
     );
     *segs_end += written;
-    metrics.note_written(segment.meta.start_ms, written);
+    metrics.note_written(segment.meta.start_ms.get(), written);
     write_record(index, *index_end, &Record::Segment(record.clone())).await?;
     *index_end += u64::from(1 + SEGMENT_BODY);
     Ok(Some(record))

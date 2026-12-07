@@ -116,6 +116,8 @@ use self::resume::run_paths;
 use self::resume::scan_run_number;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
+use crate::media::BroadcastMs;
+use crate::media::WallMs;
 use crate::media::dvr::Dvr;
 use crate::media::dvr::DvrChunk;
 use crate::media::dvr::DvrTimeline;
@@ -516,9 +518,12 @@ impl RunData {
     }
 
     fn origin(&self) -> Option<i64> {
-        self.first_segment
-            .as_ref()
-            .and_then(|record| origin_of(record.pdt(), u64::from(record.elapsed_ms)))
+        self.first_segment.as_ref().and_then(|record| {
+            origin_of(
+                record.pdt().map(WallMs::new),
+                BroadcastMs::new(record.elapsed_ms.into()),
+            )
+        })
     }
 }
 
@@ -981,8 +986,8 @@ impl Disk {
                     // segment's timestamp is where the new domain starts.
                     self.live.pending_discontinuity = false;
                     self.live.discontinuities.push(DiscontinuityMark {
-                        pdt_ms: segment.meta.pdt_ms,
-                        elapsed_ms: segment.meta.start_ms,
+                        pdt_ms: segment.meta.pdt_ms.map(WallMs::get),
+                        elapsed_ms: segment.meta.start_ms.get(),
                     });
                 }
                 if self.phase.promoted() {
@@ -1076,7 +1081,7 @@ impl Disk {
         write_discontinuities(
             canonical,
             &mut self.live.discontinuities,
-            pdt.unwrap_or(elapsed),
+            pdt.map_or_else(|| elapsed.get(), WallMs::get),
             clock,
             self.live.origin,
         )
@@ -1102,13 +1107,13 @@ impl Disk {
 
     /// A jump in the live timestamps means content the live playlist never
     /// carried: an ad break or a reconnect. It closes the run.
-    const fn is_gap(&self, pdt: Option<u64>, elapsed: u64) -> bool {
+    const fn is_gap(&self, pdt: Option<WallMs>, elapsed: BroadcastMs) -> bool {
         let Some(edge) = self.live.edge else {
             return false;
         };
         let start = match (edge.clock, pdt) {
-            (Clock::Pdt, Some(pdt)) => pdt,
-            (Clock::Pdt | Clock::Elapsed, _) => elapsed,
+            (Clock::Pdt, Some(pdt)) => pdt.get(),
+            (Clock::Pdt | Clock::Elapsed, _) => elapsed.get(),
         };
         start > edge.end_ms.saturating_add(GAP_TOLERANCE_MS)
             || start.saturating_add(GAP_TOLERANCE_MS) < edge.start_ms
@@ -1175,7 +1180,7 @@ impl Disk {
         if let Some(origin) = origin_of(pdt, elapsed) {
             self.live.origin = Some(origin);
         }
-        let start = pdt.unwrap_or(elapsed);
+        let start = pdt.map_or_else(|| elapsed.get(), WallMs::get);
         self.live.edge = Some(LiveEdge {
             start_ms: start,
             end_ms: start.saturating_add(duration),
@@ -1418,8 +1423,8 @@ impl Disk {
                 // the run and let the DVR's later chunks supply what they can.
                 self.abandon_run(
                     run,
-                    in_flight.chunk.meta.start_ms,
-                    in_flight.chunk.meta.start_ms,
+                    in_flight.chunk.meta.start_ms.get(),
+                    in_flight.chunk.meta.start_ms.get(),
                 )
                 .await?;
             }
@@ -1427,6 +1432,7 @@ impl Disk {
                 .chunk
                 .meta
                 .start_ms
+                .get()
                 .saturating_add(in_flight.chunk.meta.duration_ms);
             return Ok(());
         }
@@ -1440,6 +1446,7 @@ impl Disk {
                 .chunk
                 .meta
                 .start_ms
+                .get()
                 .saturating_add(in_flight.chunk.meta.duration_ms);
             return Ok(());
         }
@@ -1474,6 +1481,7 @@ impl Disk {
             .chunk
             .meta
             .start_ms
+            .get()
             .saturating_add(in_flight.chunk.meta.duration_ms);
         self.work.progress();
         debug!(
@@ -1685,7 +1693,7 @@ impl Disk {
         }
         let index = timeline
             .segments
-            .partition_point(|chunk| chunk.meta.start_ms < self.dvr_next_start_ms);
+            .partition_point(|chunk| chunk.meta.start_ms.get() < self.dvr_next_start_ms);
         timeline.segments.get(index).cloned()
     }
 
@@ -1701,7 +1709,7 @@ impl Disk {
         if let Some(resume) = self.resume.take() {
             // Only apply the resume cursor once.
             self.clock = resume.clock.or(self.clock);
-            self.dvr_next_start_ms = chunk.meta.start_ms;
+            self.dvr_next_start_ms = chunk.meta.start_ms.get();
         }
         if crossing {
             let clock = self.clock.unwrap_or(Clock::Elapsed);
@@ -2012,7 +2020,7 @@ impl Disk {
             .iter()
             .position(|chunk| chunk_time_of(chunk, clock, self.dvr_origin) >= time)
         {
-            self.dvr_next_start_ms = timeline.segments[index].meta.start_ms;
+            self.dvr_next_start_ms = timeline.segments[index].meta.start_ms.get();
         } else {
             self.dvr_next_start_ms = timeline.end_ms;
         }

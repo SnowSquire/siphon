@@ -17,7 +17,9 @@ use std::str::Lines;
 
 use thiserror::Error;
 
+use crate::media::BroadcastMs;
 use crate::media::SegmentMeta;
+use crate::media::WallMs;
 use crate::utils::attribute;
 use crate::utils::float_string_to_millis;
 use crate::utils::parse_iso8601_millis;
@@ -125,11 +127,11 @@ impl<'a> Iterator for Playlist<'a> {
                     uri: line,
                     meta: SegmentMeta {
                         sequence: self.sequence,
-                        start_ms: self.timestamp_ms,
+                        start_ms: BroadcastMs::new(self.timestamp_ms),
                         duration_ms,
                         // Absolute PDT of the segment, or extrapolated from
                         // the previous one; `None` before the first PDT.
-                        pdt_ms,
+                        pdt_ms: pdt_ms.map(WallMs::new),
                     },
                     is_ad,
                 };
@@ -226,7 +228,7 @@ mod tests {
         Playlist::new(text)
             .filter_map(|event| match event.unwrap() {
                 Event::Media(media) => {
-                    Some((media.meta.sequence, media.meta.start_ms, media.is_ad))
+                    Some((media.meta.sequence, media.meta.start_ms.get(), media.is_ad))
                 }
                 _ => None,
             })
@@ -364,7 +366,7 @@ https://a/3.ts
 ";
         let segments: Vec<_> = Playlist::new(text)
             .filter_map(|event| match event.unwrap() {
-                Event::Media(media) => Some(media.meta.pdt_ms),
+                Event::Media(media) => Some(media.meta.pdt_ms.map(WallMs::get)),
                 _ => None,
             })
             .collect();

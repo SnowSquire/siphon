@@ -55,8 +55,8 @@ impl SegmentRecord {
         Self {
             source,
             sequence: meta.sequence,
-            elapsed_ms: ms_u32(meta.start_ms),
-            pdt_ms: meta.pdt_ms.unwrap_or_default(),
+            elapsed_ms: ms_u32(meta.start_ms.get()),
+            pdt_ms: meta.pdt_ms.map_or(0, crate::media::WallMs::get),
             duration_ms: ms_u32(meta.duration_ms),
             byte_offset,
             byte_length,

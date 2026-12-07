@@ -33,6 +33,8 @@ use super::plan::Clock;
 use super::plan::Resume;
 use super::plan::RunRecordMeta;
 use super::plan::origin_of;
+use crate::media::BroadcastMs;
+use crate::media::WallMs;
 
 // Canonical open/create and resume repair
 
@@ -270,8 +272,13 @@ pub(super) async fn read_canonical(
         }
     }
 
-    let live_origin = (live_first_pdt != 0)
-        .then(|| origin_of(Some(live_first_pdt), live_first_elapsed).unwrap_or(0));
+    let live_origin = (live_first_pdt != 0).then(|| {
+        origin_of(
+            Some(WallMs::new(live_first_pdt)),
+            BroadcastMs::new(live_first_elapsed),
+        )
+        .unwrap_or(0)
+    });
     // Every `Init` is top-level (a run's leading map is inserted before its
     // marker), so the last one is the map in effect at the tail. Verify them all:
     // there are few, and a torn init must not be played as garbage.

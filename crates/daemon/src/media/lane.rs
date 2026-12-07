@@ -833,7 +833,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // The iterator borrows the source, which is out of `self` for exactly
         // this reason: packing needs `self` mutably.
         let outcome = self
-            .feed_units(source.access_units(), meta.start_ms, align)
+            .feed_units(source.access_units(), meta.start_ms.get(), align)
             .await;
         self.demux.restore(source);
         match outcome {
@@ -1118,7 +1118,7 @@ mod tests {
         LiveSegment {
             meta: SegmentMeta {
                 sequence: sequence_num,
-                start_ms: timestamp_ms,
+                start_ms: crate::media::BroadcastMs::new(timestamp_ms),
                 duration_ms: 2_000,
                 pdt_ms: None,
             },

@@ -1646,7 +1646,7 @@ mod tests {
         crate::scheduler::LiveSegment {
             meta: SegmentMeta {
                 sequence: sequence_num,
-                start_ms: timestamp_ms,
+                start_ms: crate::media::BroadcastMs::new(timestamp_ms),
                 duration_ms: 2_000,
                 pdt_ms: None,
             },

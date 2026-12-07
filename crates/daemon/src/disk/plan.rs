@@ -3,6 +3,8 @@
 use super::index::Located;
 use super::index::SegmentRecord;
 use super::index::add_signed;
+use crate::media::BroadcastMs;
+use crate::media::WallMs;
 use crate::media::dvr::DvrChunk;
 use crate::media::dvr::DvrTimeline;
 
@@ -44,8 +46,8 @@ pub(super) fn record_duration(record: &SegmentRecord) -> u64 {
     u64::from(record.duration_ms)
 }
 
-pub(super) fn origin_of(pdt: Option<u64>, elapsed: u64) -> Option<i64> {
-    Some(i64::try_from(pdt?).ok()? - i64::try_from(elapsed).ok()?)
+pub(super) fn origin_of(pdt: Option<WallMs>, elapsed: BroadcastMs) -> Option<i64> {
+    Some(pdt?.as_i64() - i64::try_from(elapsed.get()).ok()?)
 }
 
 /// Start of the DVR chunk containing `time`, i.e. where the DVR resumes after a
@@ -69,12 +71,16 @@ pub(super) fn hole_end(
 
 pub(super) fn chunk_time_of(chunk: &DvrChunk, clock: Clock, dvr_origin: Option<i64>) -> u64 {
     match clock {
-        Clock::Pdt => chunk.meta.pdt_ms.unwrap_or_else(|| {
-            dvr_origin.map_or(chunk.meta.start_ms, |origin| {
-                add_signed(chunk.meta.start_ms, origin)
-            })
-        }),
-        Clock::Elapsed => chunk.meta.start_ms,
+        Clock::Pdt => chunk.meta.pdt_ms.map_or_else(
+            || {
+                dvr_origin.map_or_else(
+                    || chunk.meta.start_ms.get(),
+                    |origin| add_signed(chunk.meta.start_ms.get(), origin),
+                )
+            },
+            WallMs::get,
+        ),
+        Clock::Elapsed => chunk.meta.start_ms.get(),
     }
 }
 

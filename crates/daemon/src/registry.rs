@@ -335,10 +335,10 @@ impl StreamRuntime {
     pub(crate) fn place(&self) -> LanePlace {
         let (position_ms, live_start_ms, sequence) = {
             let window = self.live_window.borrow();
-            let first = window.first().map(|segment| segment.meta.start_ms);
+            let first = window.first().map(|segment| segment.meta.start_ms.get());
             let last = window.last();
             (
-                last.map_or(0, |segment| segment.meta.end_ms()),
+                last.map_or(0, |segment| segment.meta.end_ms().get()),
                 first,
                 last.map_or(0, |segment| segment.meta.sequence),
             )
@@ -347,7 +347,7 @@ impl StreamRuntime {
             timeline
                 .segments
                 .first()
-                .map(|segment| segment.meta.start_ms)
+                .map(|segment| segment.meta.start_ms.get())
         });
         let window_start_ms = match (dvr_start_ms, live_start_ms) {
             (Some(dvr), Some(live)) => dvr.min(live),
@@ -397,7 +397,7 @@ pub async fn seek_point(
     wakes: &Rc<WakeSet>,
 ) -> Option<SeekPoint> {
     let oldest = window.first()?;
-    let window_start = oldest.meta.start_ms;
+    let window_start = oldest.meta.start_ms.get();
     let trimmed = target_ms < window_start;
     let target_ms = target_ms.max(window_start);
 
@@ -409,7 +409,7 @@ pub async fn seek_point(
     let mut bytes = Vec::new();
     let mut init_bytes = Vec::new();
     for segment in window.iter().rev() {
-        if segment.meta.start_ms > target_ms || !segment.reader.is_closed() {
+        if segment.meta.start_ms.get() > target_ms || !segment.reader.is_closed() {
             continue;
         }
         bytes.clear();
@@ -430,7 +430,7 @@ pub async fn seek_point(
         let Ok(source) = SegmentSource::open(&bytes, map) else {
             continue;
         };
-        if let Some(pts_ms) = source.seek_keyframe(segment.meta.start_ms, target_ms) {
+        if let Some(pts_ms) = source.seek_keyframe(segment.meta.start_ms.get(), target_ms) {
             return Some(StreamStarted {
                 start_pts_ms: pts_ms,
                 start_sequence: segment.meta.sequence,
@@ -1409,7 +1409,7 @@ impl Registry {
             .live_window
             .borrow()
             .last()
-            .map(|segment| segment.meta.end_ms());
+            .map(|segment| segment.meta.end_ms().get());
         let state = if metrics.segment_tail.get() > 0 {
             PipelineState::Live
         } else if last_error.is_some() {
@@ -1643,7 +1643,7 @@ mod tests {
         LiveSegment {
             meta: SegmentMeta {
                 sequence,
-                start_ms: timestamp_ms,
+                start_ms: crate::media::BroadcastMs::new(timestamp_ms),
                 duration_ms,
                 pdt_ms: None,
             },

@@ -137,9 +137,9 @@ async fn worker(
         if let Some(stats) = stats {
             stats.metrics.push_segment(SegmentRecord {
                 sequence: stats.meta.sequence,
-                timestamp_ms: stats.meta.start_ms,
+                timestamp_ms: stats.meta.start_ms.get(),
                 duration_ms: stats.meta.duration_ms,
-                pdt_ms: stats.meta.pdt_ms.unwrap_or(0),
+                pdt_ms: stats.meta.pdt_ms.map_or(0, crate::media::WallMs::get),
                 bytes: u64::try_from(writer.published()).unwrap_or(u64::MAX),
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 retries: attempt,

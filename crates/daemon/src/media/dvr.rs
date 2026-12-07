@@ -155,7 +155,7 @@ impl DvrTimeline {
                 }
                 Event::Media(media) => {
                     let url = resolve_url(base_url, media.uri);
-                    self.end_ms = media.meta.end_ms();
+                    self.end_ms = media.meta.end_ms().get();
                     self.segments.push(DvrChunk {
                         meta: media.meta,
                         url,
@@ -172,10 +172,10 @@ impl DvrTimeline {
     pub fn find(&self, position_ms: u64) -> Option<usize> {
         let index = self
             .segments
-            .partition_point(|segment| segment.meta.start_ms <= position_ms);
+            .partition_point(|segment| segment.meta.start_ms.get() <= position_ms);
         let index = index.checked_sub(1)?;
         let segment = &self.segments[index];
-        (position_ms < segment.meta.end_ms()).then_some(index)
+        (position_ms < segment.meta.end_ms().get()).then_some(index)
     }
 
     /// `pdt - elapsed` for the segment at `index`, the broadcast's wall-clock
@@ -184,7 +184,7 @@ impl DvrTimeline {
     pub fn origin_ms(&self, index: usize) -> Option<i64> {
         let segment = self.segments.get(index)?;
         let pdt = segment.meta.pdt_ms?;
-        Some(i64::try_from(pdt).ok()? - i64::try_from(segment.meta.start_ms).ok()?)
+        Some(pdt.as_i64() - i64::try_from(segment.meta.start_ms.get()).ok()?)
     }
 }
 
@@ -368,13 +368,13 @@ impl Dvr {
         let index = timeline.find(position_ms).or_else(|| {
             let index = timeline
                 .segments
-                .partition_point(|segment| segment.meta.start_ms < position_ms);
+                .partition_point(|segment| segment.meta.start_ms.get() < position_ms);
             (index < timeline.segments.len()).then_some(index)
         })?;
         let segment = timeline.segments.get(index)?;
         Some((
             segment.url.clone(),
-            segment.meta.start_ms,
+            segment.meta.start_ms.get(),
             segment.meta.duration_ms,
         ))
     }
@@ -914,7 +914,10 @@ https://cdn/1080p-portrait/index-dvr.m3u8
         let timeline = DvrTimeline::parse("http://127.0.0.2:8000/index-dvr.m3u8", DVR);
         assert_eq!(timeline.segments.len(), 3);
         assert_eq!(timeline.end_ms, 30_000);
-        assert_eq!(timeline.segments[1].meta.start_ms, 10_000);
+        assert_eq!(
+            timeline.segments[1].meta.start_ms,
+            crate::media::BroadcastMs::new(10_000)
+        );
         assert_eq!(timeline.segments[1].url, "http://127.0.0.2:8000/dvr/1.ts");
     }
 

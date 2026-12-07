@@ -9,7 +9,9 @@
 //! access unit into the objects the lane ships, and [`lane`] is the lane: a
 //! demuxer per lane, a datagram sender per connection.
 
+pub use segment::BroadcastMs;
 pub use segment::SegmentMeta;
+pub use segment::WallMs;
 
 #[allow(dead_code)]
 pub mod aac;

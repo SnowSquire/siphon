@@ -23,6 +23,7 @@ use crate::arena::ArenaSet;
 use crate::constants::MAX_MANIFEST;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
+use crate::media::BroadcastMs;
 use crate::media::SegmentMeta;
 use crate::metrics::FetchStats;
 use crate::metrics::StreamMetrics;
@@ -618,13 +619,17 @@ impl StreamScheduler {
         let span = debug_span!("prefetch segment", sequence_id = expected_sequence);
         let url = Rc::<str>::from(url);
         let duration_ms = u64::try_from(self.last_segment_dur.as_millis()).unwrap_or(0);
-        let timestamp_ms = self.window.segments.last().map_or(0, |segment| {
-            let offset = expected_sequence.saturating_sub(segment.meta.sequence + 1);
-            segment
-                .meta
-                .start_ms
-                .saturating_add(duration_ms.saturating_mul(offset + 1))
-        });
+        let timestamp_ms = self
+            .window
+            .segments
+            .last()
+            .map_or(BroadcastMs::ZERO, |segment| {
+                let offset = expected_sequence.saturating_sub(segment.meta.sequence + 1);
+                segment
+                    .meta
+                    .start_ms
+                    .saturating_add(duration_ms.saturating_mul(offset + 1))
+            });
         let meta = SegmentMeta {
             sequence: expected_sequence,
             start_ms: timestamp_ms,
@@ -756,7 +761,7 @@ impl StreamScheduler {
                     // downloaded. Announce the span before skipping it: the
                     // recorder closes its run here, so the DVR fills the hole.
                     if media.is_ad {
-                        self.broadcast_ad(media.meta.start_ms, media.meta.end_ms());
+                        self.broadcast_ad(media.meta.start_ms.get(), media.meta.end_ms().get());
                         continue;
                     }
 

@@ -6,7 +6,9 @@ use std::time::UNIX_EPOCH;
 use super::index::*;
 use super::plan::*;
 use super::*;
+use crate::media::BroadcastMs;
 use crate::media::SegmentMeta;
+use crate::media::WallMs;
 
 fn segment(
     source: u8,
@@ -74,9 +76,9 @@ fn v4_records_round_trip() {
 fn a_segment_meta_projects_into_its_record() {
     let meta = SegmentMeta {
         sequence: 7,
-        start_ms: 1_500,
+        start_ms: BroadcastMs::new(1_500),
         duration_ms: 2_000,
-        pdt_ms: Some(1_700_000_000_000),
+        pdt_ms: Some(WallMs::new(1_700_000_000_000)),
     };
     let record = SegmentRecord::new(SOURCE_DVR, &meta, 100, 200, 42);
     assert_eq!(record.sequence, 7);
@@ -124,7 +126,7 @@ fn the_phase_only_moves_its_live_side_inside_dvr() {
         crossing: DvrChunk {
             meta: SegmentMeta {
                 sequence: 4,
-                start_ms: 900,
+                start_ms: BroadcastMs::new(900),
                 duration_ms: 200,
                 pdt_ms: None,
             },
@@ -152,9 +154,9 @@ fn prefill_and_hole_boundaries_follow_chunk_edges() {
         segments: vec![
             DvrChunk {
                 meta: SegmentMeta {
-                    start_ms: 0,
+                    start_ms: BroadcastMs::new(0),
                     duration_ms: 10_000,
-                    pdt_ms: Some(1_000_000),
+                    pdt_ms: Some(WallMs::new(1_000_000)),
                     sequence: 0,
                 },
                 url: "a".into(),
@@ -162,9 +164,9 @@ fn prefill_and_hole_boundaries_follow_chunk_edges() {
             },
             DvrChunk {
                 meta: SegmentMeta {
-                    start_ms: 10_000,
+                    start_ms: BroadcastMs::new(10_000),
                     duration_ms: 10_000,
-                    pdt_ms: Some(1_010_000),
+                    pdt_ms: Some(WallMs::new(1_010_000)),
                     sequence: 1,
                 },
                 url: "b".into(),
@@ -172,9 +174,9 @@ fn prefill_and_hole_boundaries_follow_chunk_edges() {
             },
             DvrChunk {
                 meta: SegmentMeta {
-                    start_ms: 20_000,
+                    start_ms: BroadcastMs::new(20_000),
                     duration_ms: 10_000,
-                    pdt_ms: Some(1_020_000),
+                    pdt_ms: Some(WallMs::new(1_020_000)),
                     sequence: 2,
                 },
                 url: "c".into(),
