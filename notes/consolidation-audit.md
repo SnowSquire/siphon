@@ -35,28 +35,25 @@ the review list is exhausted.
 | Timeline snapshot identity (shared `Rc<InitMap>`, no index across refreshes) | `4b4037c5` |
 | Identity: `PipelineId` vs `StreamKey`, disk `broadcast_id` | `ykvwowms`, `4414d5f8`, `2b2d5642` |
 | Disk live side grouped (`LiveSide`) | `04a2c932` |
+| Time/position newtypes (`BroadcastMs`, `WallMs`) | `2098d540` |
+| Sentinel zeros: PDT is `Option<WallMs>`, live edge `Option`, maps are `Rc<InitMap>` | `qsxrkrzp`, `mvwsquuw`, `4b4037c5`, `2098d540` |
 
 ## Open
 
-- **Time/position newtypes** (`BroadcastMs`/`WallMs`): not done. `Clock`,
-  `Resume` and origins are grouped, but millisecond fields remain bare
-  `u64`/`i64`.
 - **Codec/init configuration**: only partially unified (shared `AudioConfig`,
   `H264Params::video_config`, documented projections). Multiple internal
   representations remain.
-- **Sentinel zeros**: PDT and live edge are `Option`; `timestamp_ms == 0` and
-  timeline-relative map indices still carry implicit meaning.
 - **Property/sequence testing**: several state machines have sequence tests,
   but model-based/property tests are absent.
 - **Cancel-safety contract**: still comments, not types or tests.
 
 ## Suggested next steps
 
-1. `BroadcastMs`/`WallMs` newtypes at the disk plan and DVR boundaries.
-2. One internal codec-config representation with conversions only at the wire
+1. One internal codec-config representation with conversions only at the wire
    and on-disk edges.
-3. A property-style sequence test that splits frames and playlists at every
+2. A property-style sequence test that splits frames and playlists at every
    boundary.
+3. Make the main select's cancel-safety an explicit contract with a test.
 
 ## Last verified baseline
 
