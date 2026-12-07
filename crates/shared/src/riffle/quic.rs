@@ -1995,6 +1995,17 @@ mod tests {
         assert!(!shared.replace(changed), "and only once");
     }
 
+    /// Why this is a mutex snapshot and not the daemon's `Watch`: the QUIC
+    /// verifier is handed the shared value from the handshake path, which may
+    /// run off the daemon thread, so it must be `Send + Sync`. `Watch` is
+    /// `Rc`/`Cell`-based and deliberately not.
+    #[test]
+    fn the_shared_trust_is_sync_for_the_verifier() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SharedTrust>();
+        assert_send_sync::<TrustSnapshot>();
+    }
+
     /// The verifier answers from the snapshot and the snapshot follows the
     /// files: a refresh admits a key that was added and refuses one that was
     /// revoked, without a restart in between.
