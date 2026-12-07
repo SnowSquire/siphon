@@ -37,25 +37,21 @@ the review list is exhausted.
 | Disk live side grouped (`LiveSide`) | `04a2c932` |
 | Time/position newtypes (`BroadcastMs`, `WallMs`) | `2098d540` |
 | Sentinel zeros: PDT is `Option<WallMs>`, live edge `Option`, maps are `Rc<InitMap>` | `qsxrkrzp`, `mvwsquuw`, `4b4037c5`, `2098d540` |
+| One codec-config value (`CodecConfig`, shared `StreamConfig`) | `200de61f` |
+| Property/sequence tests (every frame split, every timeline segment) | `e8143178` |
+| Cancel-safety of the wake latch and the job receive | `e8143178` |
 
 ## Open
 
-- **Codec/init configuration**: only partially unified (shared `AudioConfig`,
-  `H264Params::video_config`, documented projections). Multiple internal
-  representations remain.
-- **Property/sequence testing**: several state machines have sequence tests,
-  but model-based/property tests are absent.
-- **Cancel-safety contract**: still comments, not types or tests.
+None. Every reviewed item is closed above. The remaining splits that stay are
+format boundaries (wire protocol, on-disk index, UI state) or documented
+projections (per-`traf` params, SPS/PPS accumulator), not parallel models.
 
 ## Suggested next steps
 
-1. One internal codec-config representation with conversions only at the wire
-   and on-disk edges.
-2. A property-style sequence test that splits frames and playlists at every
-   boundary.
-3. Make the main select's cancel-safety an explicit contract with a test.
+None for this audit; a new review would start a new list.
 
 ## Last verified baseline
 
-At the time of writing: daemon 210 passed / 1 ignored, shared 52, UI 29;
+At the time of writing: daemon 213 passed / 1 ignored, shared 52, UI 29;
 `cargo clippy --workspace --all-targets -- -D warnings` clean.
