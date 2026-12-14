@@ -32,7 +32,7 @@ where it is free, because Twitch already moved the goalposts once (Oct 2026)
 and the next move would most plausibly extend the playback-session
 requirement from Drops to points. Genuine pipeline watching satisfies the
 playback side with real segment GETs either way — provided the playback
-token is user-bound (it is, when an auth token is stored:
+token is user-bound (it is, when the TV access token is sent:
 `variant.rs` sends `Authorization` on `PlaybackAccessToken`).
 
 Never trust a `204` (Spade, `sendSpadeEvents`, rufio all accept events they
@@ -53,8 +53,9 @@ From the measurements, all in `constants.rs` when implemented:
 - **Points:** `+10` in 5-minute steps per credited channel.
 - **Streak attempts:** rounds of 15 events, 30 min rest between rounds, max
   3 rounds per broadcast, 24 h retry reset. Confirm window 10 min after the
-  last event; while awaiting confirmation the streak list is re-read every
-  45 s instead of the ordinary 5 min. Ordering: in-round attempts first,
+  last event; confirmation normally arrives as a `viewer-milestones` push,
+  with the streak list re-read every 45 s (instead of the ordinary 5 min)
+  only as a fallback. Ordering: in-round attempts first,
   then highest streak count, then the user's channel order. One attempt is
   kept per channel; a new broadcast or a newer Twitch stamp restarts it.
 - **HLS watcher:** media playlist poll every 10 s, HEADs the newest ≤6
@@ -64,63 +65,105 @@ From the measurements, all in `constants.rs` when implemented:
   playback session is spent: re-resolve next poll. Segment 404 alone is
   edge roll-off and does not invalidate the session.
 
-## Auth: two credentials, deliberately separate
+## Auth: TV credential only, via the UI login
 
-- **Web session token** (existing `auth.rs`, DPAPI-wrapped `auth.json`, no
-  refresh path) for: Hermes `authenticate`, `BatchGetWatchStreaks`,
-  `SendEvents`/Spade telemetry, `PlaybackAccessToken`. None of these needs a
-  `Client-Integrity` token — measured, including with the token omitted from
-  point-earning requests entirely.
+Decision (2026-12-14, superseding the earlier web-first draft): the
+traditional web session token is **not needed at all** — not for this
+subsystem, and not as a fallback. Every login goes through the TV
+device-flow path, initiated from the UI (login button, below). One
+credential to store and refresh, no Kasada anywhere, and every operation
+below has now been exercised under the TV credential live. The web token
+field remains in `auth.json` v2 only as legacy carry-over for installs that
+already have one (see the migrated-schema paragraph); nothing new should
+mint, prompt for, or depend on it.
+
+- **Legacy web session token** (existing `auth.rs` `token` field, no refresh
+  path): **not required by anything in this note.** It stays loadable only so
+  installs that already stored one keep today's behaviour (Hermes OAuth
+  topics, authed playback) until TV enrollment replaces it; the UI never
+  prompts for one again. (It was measured accepted by Hermes,
+  `BatchGetWatchStreaks`, `SendEvents`/Spade telemetry and
+  `PlaybackAccessToken` with no `Client-Integrity` token — now superseded:
+  the TV credential below has been probed live against the same surfaces.)
 - **TV device-flow credential** (new; refresh token stored alongside the web
-  token in the one `auth.json` — schema v2, see below) for the claim mutations under the TV
-  client id `ue6666qo983tsx6so1t0vnawi233wa`, which has no integrity gate:
-  `ClaimCommunityPoints` and `ClaimDropRewards`. This is the route the vendor
+  token in the one `auth.json` — schema v2, see below): the primary credential
+  for Hermes `authenticate`, all points/streak GQL (`BatchGetWatchStreaks`,
+  `RewardList`, `ChannelPointsContext`, `SendEvents`), `PlaybackAccessToken`
+  minting, and the claim mutations, under the TV client id
+  `ue6666qo983tsx6so1t0vnawi233wa`, which has no integrity gate:
+  `ClaimCommunityPoints` and `ClaimDropRewards`. Probed live 2026-12-14: the
+  TV token also authenticates Hermes (web client id in the socket URL) and
+  subscribes to `viewer-milestones`/`community-points-user-v1`, its validate
+  shows `expires_in: 0` with a refresh token issued, and its heartbeat credits
+  points — so Hermes authenticates with the TV credential: refresh once on
+  auth failure, and on continued failure fall back to public topics only
+  until the user logs in again. The access token itself is runtime-only
+  (exchanged from the stored refresh token at daemon start and on expiry);
+  only the refresh token persists, in `auth.json`.
+  This is the route the vendor
   Channel Points Miner v2 and the current miners converged on after Kasada
   made web-client claims require a browser-minted token (minting from Node
-  returns a flagged `is_bad_bot` token Twitch rejects). The manual
-  browser-captured `Client-Integrity` file stays as a fallback for web-client
-  claims. **Verify live before relying on this**: one real bonus claim and
-  one real Drop claim under the TV token, confirmed by balance/inventory
-  reads, is the acceptance test (see Testing).
+  returns a flagged `is_bad_bot` token Twitch rejects). No
+  `Client-Integrity` token is minted, captured or needed anywhere in this
+  subsystem. **Live-verified 2026-12-14**: bonus claims under the TV token
+  (persisted mutation `46aaeebe…`, payload
+  `{claim {id pointsEarnedTotal} currentPoints error}` — there is no
+  `status` field) succeeded on caedrel and notdianalim, +50 each, no
+  integrity token. A real Drop claim under the TV token is still the
+  outstanding acceptance test (see Testing).
 - **Device id:** one stable `X-Device-Id` per install, stored in the points
   state file and sent on every authed GQL request and every playback-token
   request of a farm session. (Today `variant.rs` generates a random device
   id per fetch; that is fine for anonymous playback but farm sessions must
   keep one per session, and the heartbeat must use the configured one.)
 
-**One file, migrated schema.** Both credentials live in `auth.json` — there
-is no second credential file. `auth.rs` schema v1 (`{version, protection,
-token}`) becomes v2 by adding `tvRefresh` (additive: v1 files parse as v2
-with it absent, next save of either credential rewrites at v2). Each value
-keeps its own DPAPI wrapping (0600 fallback) under the file-wide
-`protection` flag, so one unreadable blob loses only its own credential,
-and saving one token preserves the other. This storage half is implemented;
-the device-flow enrollment that produces the refresh token is phase-1 work.
+**One file, migrated schema.** The TV refresh token lives in `auth.json` —
+there is no second credential file, and no web token is ever written there
+again. `auth.rs` schema v1 (`{version, protection, token}`) became v2 by
+adding `tvRefresh` (additive: v1 files parse as v2 with it absent, next
+save rewrites at v2; the legacy `token` field is retained in the format
+only so v1 files load, and new saves write it empty). Each value keeps its
+own DPAPI wrapping (0600 fallback) under the file-wide `protection` flag,
+so one unreadable blob loses only its own credential, and saving the TV
+token preserves whatever legacy web token an old file carried. This
+storage half is implemented; the device-flow enrollment behind the UI
+login button (below) is phase-1 work.
 
-No token, no account (`config.account` unset): every feature in this note
-stays off and the daemon behaves exactly as today. That degradation rule
-already exists in `auth.rs`; keep it.
+No TV credential, no account (`config.account` unset): every feature in this
+note stays off and the daemon behaves exactly as today. That degradation
+rule already exists in `auth.rs`; keep it.
 
 ## Hermes changes (`hermes.rs`)
 
-1. New `Topic::CommunityPointsUser(user_id)`, subscribed only when an auth
-   token and account user id are present.
-2. `authenticate` on `welcome`, before subscribing the OAuth topic, and gate
-   that topic's subscribe on `authenticateResponse: ok`. Public topics keep
+1. New `Topic::CommunityPointsUser(user_id)` and
+   `Topic::ViewerMilestones(user_id)` (`viewer-milestones.<user_id>`, OAuth),
+   subscribed only when a TV credential and account user id are present.
+2. `authenticate` on `welcome`, before subscribing the OAuth topics, and gate
+   those subscribes on `authenticateResponse: ok`. Public topics keep
    today's immediate-subscribe behaviour. (Protocol reference:
    `../twitch-hermes-docs/docs/protocol.md`.)
-3. `handle_notification` arm for the new topic: `points-earned`
-   (`WATCH` = ledger + slot evidence; `WATCH_STREAK` = confirm the attempt
-   immediately), `points-spent` (ledger), `claim-available` (enqueue a claim
-   job; idempotent by claim id, persisted like the TS CLI's `claim_events`).
+3. `handle_notification` arms for the new topics:
+   - `community-points-user-v1`: `points-earned` (`WATCH` = ledger + slot
+     evidence; `WATCH_STREAK` = confirm the attempt immediately),
+     `points-spent` (ledger), `claim-available` (enqueue a claim job;
+     idempotent by claim id, persisted like the TS CLI's `claim_events`).
+   - `viewer-milestones`: this is what updates the web client's streak list
+     live (verified in the client bundle, `useViewerWatchStreaks`):
+     `viewer-milestones-update` with `event_type: "achieved"`, `channel_id`,
+     `watch_streak_value` — remove the channel from `NEEDS_PROGRESS`, or set
+     its row to `{value: watch_streak_value, achievedAt: now, state: ACTIVE,
+     isSuspended: false, expiresAt: null}` in `ALL`; and `streak-recovered`
+     with the same value fields after a break. Subscribing here makes streak
+     confirmation a push, so the 45 s confirm re-reads of the list are only a
+     fallback for a dead socket, not the normal path.
    Skip `onsite-notifications` in v1: the streak list supersedes break
    notices, and the TS CLI's notice-regex path was the brittle part.
 
 ## GQL additions (`gql.rs`)
 
-Generalise `post()` into an authed variant (headers: `Client-ID`,
-`Authorization: OAuth …`, `X-Device-Id`, optional `Client-Integrity` from the
-manual file). Operations, all raw query strings except where a persisted
+Generalise `post()` into an authed variant (headers: TV `Client-ID`,
+`Authorization: OAuth <TV access token>`, `X-Device-Id` — no
+`Client-Integrity` header anywhere). Operations, all raw query strings except where a persisted
 hash already exists in-tree:
 
 - `BatchGetWatchStreaks($filter)` — filters `ALL` and `NEEDS_PROGRESS`.
@@ -175,15 +218,23 @@ new polling path. Farm mode (no pipeline) is driven by the tick alone.
 Persistence: one `points.json` in the state dir (`siphon_shared::store`),
 holding the stable device id, per-channel attempts, and claim ids. Writes are
 low-frequency (per event/round/claim) and go through the existing async
-save pattern. No secrets live there: both tokens are in `auth.json` (v2,
-above), and `points.json` holds only the device id, attempts and claim ids.
+save pattern. No secrets live there: the TV refresh token is in `auth.json`
+(v2, above; legacy web-token field aside), and `points.json` holds only the
+device id, attempts and claim ids.
 
 ## The HLS farm watcher (`hlsWatch` equivalent, inside `watchpoints.rs`)
 
 For credited channels with no pipeline:
 
 - Resolve once per broadcast: `PlaybackAccessToken` (authed) → usher v2
-  master (`allow_audio_only=true&allow_source=true`) → lowest-bandwidth
+  master with `variant.rs`'s full web-player parameter set
+  (`supported_codecs`, `transcode_mode=cbr_v1`, `include_unavailable`, … —
+  a bare `sig`/`token` URL can hide renditions) → lowest-bandwidth.
+  Quality entitlement rides on the user-bound playback token and is
+  preserved under the TV credential: tested 2026-12-14, a Turbo/Prime-class
+  account's TV token returns the `1440p60` variant on recrent and caedrel
+  where anonymous returns capped at `1080p60`, with identical lists
+  otherwise. Do not "simplify" the usher URL or drop the auth header.
   *video* variant. `Variant` has no bandwidth field today; add one to the
   parse (or choose by kind/resolution) — do not take the last line, usher's
   order is not by quality.
@@ -211,8 +262,10 @@ For credited channels with no pipeline:
   (the reference miners' "not crediting" fast-switch): rotate channel
   before rotating transport.
 - **Phase 3:** campaign discovery/selection (`Inventory`), priority rules,
-  and UI. This is a product feature, not a transport one; keep it out of the
-  watchpoints module's first cut.
+  and the points/Drops UI (streaks, balance, next-claim). This is a product
+  feature, not a transport one; keep it out of the watchpoints module's
+  first cut. (The login button is phase 1, above — it is the prerequisite
+  for the credential, not part of this UI.)
 
 ## Config, settings, UI
 
@@ -222,6 +275,20 @@ belongs in `points.json`, not a `Channel` schema migration. UI exposure
 in `siphon-shared`'s riffle protocol, both sides together, plus settings
 switches. Phase 1 surfaces only channel log lines through the existing bus,
 like every other per-channel event.
+
+**Login button (phase 1 — it is the prerequisite, not phase-2 UI).** Top
+right of the header. Signed out it reads "Log in" and starts TV device-flow
+enrollment: a daemon intent returns the device code and verification URL,
+the button/panel displays the code and polls status over the existing
+update bus, and completion caches `config.account` (validate under the new
+access token) and stores the refresh token in `auth.json`. Signed in it
+shows the account's display name (avatar when cached — the snapshot
+already carries `config.account`, so display needs no protocol change);
+clicking opens a small account menu: who is logged in, credential
+presence/refresh state, and Log out, which clears `tvRefresh` and
+`config.account`. Login start/status/logout intents are new Riffle protocol
+surface, landed both-sides-together in `siphon-shared` when implemented.
+No web-token prompt exists anywhere in the UI.
 
 ## Testing
 
@@ -238,8 +305,7 @@ like every other per-channel event.
   1. Spade-only: `WATCH +10` push within ~5 min on one credited channel.
   2. Streak: `BatchGetWatchStreaks` count moves after 3–5 events on a due
      channel; a second channel credited concurrently; a third earns nothing.
-  3. Bonus claim: `+50 CLAIM` under the TV credential (fallback: manual
-     integrity file under the web credential).
+  3. Bonus claim: `+50 CLAIM` under the TV credential, no integrity token.
   4. Drops A/B: `CurrentDrop` minutes flat with telemetry only, advancing
      with the HEAD watcher on; then a real claim lands in Inventory.
   5. Genuine watch: watch/record a channel in Siphon, confirm points accrue
@@ -261,6 +327,7 @@ like every other per-channel event.
   above); `get_variants`' authed token path already exists for genuine
   watching.
 - Account safety: this is the same grey area as every miner referenced
-  above. Everything is gated on the user having stored a token at all, and
-  bonus/Drops claims stay behind the TV credential or an explicitly supplied
-  integrity file — never a minted-from-Rust Kasada token.
+  above. Everything is gated on the user having logged in via the TV
+  device flow at all, and bonus/Drops claims stay behind the TV credential
+  only — never a minted-from-Rust Kasada token, and no web-token or
+  manual-integrity fallback path to retain.
