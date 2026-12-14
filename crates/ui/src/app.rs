@@ -618,7 +618,12 @@ fn App(
                     window.set_visible(true);
                     window.focus();
                 }
-                TrayAction::Quit => windows.quit(),
+                TrayAction::Quit => {
+                    // Quit means quit: the daemon goes down with the UI
+                    // instead of outliving it headless.
+                    crate::service::stop();
+                    windows.quit()
+                }
                 TrayAction::Restart => {
                     if let Err(error) = std::thread::Builder::new()
                         .name("service restart".to_owned())
@@ -1007,7 +1012,12 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                 release_hidden_memory();
             }
             #[cfg(not(windows))]
-            window.close();
+            {
+                // No tray here: closing the window is quitting, so the
+                // daemon goes down first (see tray Quit on Windows).
+                crate::service::stop();
+                window.close();
+            }
         }
     };
 

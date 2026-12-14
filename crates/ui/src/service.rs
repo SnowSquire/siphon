@@ -50,6 +50,34 @@ pub fn ensure_running() {
     }
 }
 
+/// Stops the daemon for good: tray Quit and window-close exit run this
+/// synchronously before the UI goes away, so the daemon is down (or
+/// force-killed) by the time the process exits — quitting the UI never
+/// leaves a headless daemon holding the recordings. The common case is
+/// one probe: SIGTERM lands and the endpoint closes within a beat; the
+/// waits are only for a frozen daemon, which gets the by-name kill.
+pub fn stop() {
+    tracing::info!(target: "service", "stopping the daemon");
+    terminate();
+    for _ in 0..STOP_WAITS {
+        if !reachable() {
+            tracing::info!(target: "service", "daemon stopped");
+            return;
+        }
+        std::thread::sleep(RETRY);
+    }
+    tracing::warn!(target: "service", "daemon still listening, killing by name");
+    kill_by_name();
+    for _ in 0..KILL_WAITS {
+        if !reachable() {
+            tracing::info!(target: "service", "daemon stopped");
+            return;
+        }
+        std::thread::sleep(RETRY);
+    }
+    tracing::error!(target: "service", "daemon did not stop");
+}
+
 /// Force-restarts the daemon. Runs on its own thread: the UI thread must never
 /// block, and a frozen daemon may take a few seconds to go away.
 pub fn restart() {
