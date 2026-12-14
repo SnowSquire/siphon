@@ -19,6 +19,7 @@ clap = { version = "4.6.6", features = ["derive"] }
 compio = { workspace = true, features = ["macros", "net", "fs", "time", "signal"] }
 dirs = { workspace = true }
 eros = { workspace = true, features = ["alloc"] }
+flate2 = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 http = "1"
 httparse = "1"

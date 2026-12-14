@@ -2,8 +2,9 @@ import { readFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
-import { startHermes } from "./hermes.ts";
+import { notifyPointsEarned, startHermes } from "./hermes.ts";
 
 // The legacy TS fixtures are one flat segment set shared by both advertised
 // groups. fMP4 fixtures carry a real init + fragment set per group, so the mock
@@ -759,6 +760,57 @@ function oauthValidate(req: import("node:http").IncomingMessage, res: import("no
   }
 }
 
+/** Mock points ledger: SendEvents heartbeats credit +10 each, a streak
+ * counts at 4 events on the mock channel, the bonus chest opens at 3
+ * events and pays +50 once. Deliberately simpler than Twitch's slot
+ * gate — the mock proves the daemon's loop, not Twitch's rules. */
+let mockBalance = 1000;
+let mockClaimed = false;
+const minuteWatchedByChannel = new Map<string, number>();
+
+function totalMinuteWatched(): number {
+  let total = 0;
+  for (const count of minuteWatchedByChannel.values()) total += count;
+  return total;
+}
+
+function mockStreakRow(counted: boolean) {
+  return {
+    channel: {
+      id: MOCK_CHANNEL_ID,
+      owner: { login: MOCK_LOGIN },
+      stream: { id: MOCK_BROADCAST_ID, createdAt: new Date(Date.now() - 60_000).toISOString() },
+    },
+    value: counted ? 1 : 0,
+    achievedAt: counted ? new Date().toISOString() : null,
+    isSuspended: false,
+    state: "ACTIVE",
+    expiresAt: null,
+  };
+}
+
+function creditSendEvents(variables: any): void {
+  try {
+    const data = String(variables?.input?.data ?? "");
+    const events = JSON.parse(gunzipSync(Buffer.from(data, "base64")).toString("utf8")) as any[];
+    for (const entry of events) {
+      const props = entry?.properties ?? {};
+      const channelId = String(props.channel_id ?? "");
+      minuteWatchedByChannel.set(channelId, (minuteWatchedByChannel.get(channelId) ?? 0) + 1);
+      mockBalance += 10;
+      console.log(`points: minute-watched ${props.channel} (+10 -> ${mockBalance})`);
+      notifyPointsEarned("424242", {
+        type: "points-earned",
+        reason: "WATCH",
+        channel_id: Number(channelId) || channelId,
+        balance: mockBalance,
+      });
+    }
+  } catch (error) {
+    console.log(`points: undecodable SendEvents payload: ${String(error)}`);
+  }
+}
+
 function gqlResponse(operation: string | undefined, variables: any, origin: string) {
   switch (operation) {
     case "UserByLogin": {
@@ -780,6 +832,53 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
           users: ids.map((id) =>
             String(id) === "424242" ? account : String(id) === user.id ? user : null,
           ),
+        },
+      };
+    }
+    case "SendEvents": {
+      creditSendEvents(variables);
+      return { data: { sendSpadeEvents: { statusCode: 204 } } };
+    }
+    case "BatchGetWatchStreaks": {
+      const counted = (minuteWatchedByChannel.get(MOCK_CHANNEL_ID) ?? 0) >= 4;
+      const row = mockStreakRow(counted);
+      const rows = variables?.filter === "NEEDS_PROGRESS" ? (counted ? [] : [row]) : [row];
+      return { data: { batchGetWatchStreaks: rows } };
+    }
+    case "ChannelPointsContext": {
+      const availableClaim =
+        !mockClaimed && totalMinuteWatched() >= 3 ? { id: "mock-claim-1" } : null;
+      return {
+        data: {
+          community: {
+            channel: {
+              self: { communityPoints: { balance: mockBalance, availableClaim } },
+            },
+          },
+        },
+      };
+    }
+    case "ClaimCommunityPoints": {
+      if (mockClaimed) {
+        return {
+          data: {
+            claimCommunityPoints: {
+              claim: null,
+              currentPoints: mockBalance,
+              error: { code: "ALREADY_CLAIMED" },
+            },
+          },
+        };
+      }
+      mockClaimed = true;
+      mockBalance += 50;
+      return {
+        data: {
+          claimCommunityPoints: {
+            claim: { id: "mock-claim-1", pointsEarnedTotal: 50 },
+            currentPoints: mockBalance,
+            error: null,
+          },
         },
       };
     }

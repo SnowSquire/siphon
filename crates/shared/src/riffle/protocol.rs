@@ -288,6 +288,46 @@ pub struct AuthView {
     pub login_again: bool,
 }
 
+/// One watch-streak attempt's persisted progress.
+///
+/// Heartbeats sent toward counting this channel's streak on one
+/// broadcast, the round/rest state machine over them (rounds of 15
+/// events, 30 min rests, at most 3 rounds), and the last streak stamp
+/// Twitch confirmed, against which a newer stamp restarts the attempt
+/// instead of settling it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StreakAttempt {
+    pub channel_id: u64,
+    /// The broadcast this attempt belongs to; a different live broadcast
+    /// restarts it. `None` before the first heartbeat names one.
+    pub broadcast_id: Option<u64>,
+    /// Minute-watched events sent in the current round.
+    pub events_in_round: u32,
+    /// Rounds already completed on this broadcast (0-based count).
+    pub round: u32,
+    /// Ms epoch until which this channel rests (0 = not resting).
+    pub rest_until_ms: i64,
+    /// Ms epoch of the last heartbeat sent for this attempt.
+    pub last_event_ms: i64,
+    /// The last streak value Twitch confirmed for this channel.
+    pub last_value: u32,
+    /// Its `achievedAt`, ms epoch (0 = never confirmed).
+    pub last_achieved_ms: i64,
+}
+
+/// Persisted watchpoints state.
+///
+/// Streak attempts in flight and bonus claim ids already redeemed (a
+/// claim is one-shot; the id set is what stops a catch-up read from
+/// claiming the same chest twice).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WatchpointsState {
+    pub attempts: Vec<StreakAttempt>,
+    pub claimed: Vec<String>,
+}
+
 /// How the admin surface may be reached beyond the local pipe/socket.
 ///
 /// `listen` is empty by default: a local install has no network surface at all.
@@ -324,11 +364,17 @@ pub struct Config {
     pub account: Option<Account>,
     /// How the admin surface may be reached beyond the local pipe/socket.
     pub network: Network,
+    /// One stable device id per install, sent as `X-Device-Id` on authed
+    /// points/playback requests. Generated on first load when absent.
+    pub device_id: Option<String>,
+    /// Watch-streak attempts and redeemed claim ids (see
+    /// [`WatchpointsState`]).
+    pub watchpoints: WatchpointsState,
 }
 
 impl Config {
     /// Current on-disk schema.
-    pub const VERSION: u64 = 6;
+    pub const VERSION: u64 = 7;
 }
 
 impl Default for Config {
@@ -340,6 +386,8 @@ impl Default for Config {
             record_dual_format: false,
             account: None,
             network: Network::default(),
+            device_id: None,
+            watchpoints: WatchpointsState::default(),
         }
     }
 }
@@ -468,6 +516,26 @@ pub struct ChannelView {
     /// failures are carried by their own entities and merged in the UI.
     pub error: Option<String>,
     pub record: bool,
+    /// Watchpoints standing for this channel, when the daemon has any:
+    /// its streak count, whether the streak needs progress today,
+    /// whether this channel currently holds a credited slot, and
+    /// whether a bonus chest is waiting to be claimed on it.
+    pub points: Option<PointsChannelView>,
+}
+
+/// Per-channel points/streak standing, as far as the daemon knows it.
+/// Only present when something worth showing exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PointsChannelView {
+    /// Confirmed streak count from Twitch's streak list.
+    pub streak_value: Option<u32>,
+    /// The streak list says this channel needs progress today.
+    pub due: bool,
+    /// This channel currently holds one of the two credited slots.
+    pub credited: bool,
+    /// A bonus chest is available to claim on this channel.
+    pub claim_available: bool,
 }
 
 /// Lifecycle of a pipeline's scheduler.
@@ -652,6 +720,11 @@ pub struct Snapshot {
     /// auth surface yet) still parses as signed out.
     #[serde(default)]
     pub auth: AuthView,
+    /// The account's channel-points balance, when the daemon has read
+    /// one (a context read, a claim, or a points push). `None` while
+    /// signed out or before the first read lands.
+    #[serde(default)]
+    pub points_balance: Option<u64>,
 }
 
 /// One entity-level change after a snapshot. Values are complete entities,
@@ -686,6 +759,8 @@ pub enum Update {
     /// The login state moved: enrollment started/progressed/finished, or
     /// the credential stopped working.
     Auth(AuthView),
+    /// The account points balance moved.
+    PointsBalance(Option<u64>),
 }
 
 /// Detail for one pipeline, including its recent segment ring.
@@ -725,6 +800,12 @@ pub enum Request {
     LoginCancel,
     /// Sign out: clears the stored credential(s) and the cached account.
     Logout,
+    /// Claim the bonus chest waiting on this channel, if any. The daemon
+    /// resolves the claim id (context catch-up when none is known) and
+    /// reports the outcome as log lines and a balance update.
+    ClaimPoints {
+        channel: u64,
+    },
     ApplyUpdate,
     /// Stop serving; `force` also disconnects the viewers. The recording
     /// monitor (if any) stays desired.

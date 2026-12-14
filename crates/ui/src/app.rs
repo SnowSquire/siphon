@@ -1425,6 +1425,7 @@ fn ChannelRow(
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "No title".to_owned())
     });
+    let points_balance = state.points_balance;
     let meta = Signal::derive_local(move || {
         if let Some(error) = error.get() {
             return error;
@@ -1440,6 +1441,14 @@ fn ChannelRow(
                 let mut parts = vec![game];
                 if let Some(viewers) = c.viewers {
                     parts.push(format!("{} viewers", format_count(viewers)));
+                }
+                if let Some(balance) = points_balance.get() {
+                    parts.push(format!("◆ {} pts", format_balance(balance)));
+                }
+                if let Some(points) = c.points
+                    && let Some(streak) = points.streak_value
+                {
+                    parts.push(format!("🔥 {streak}"));
                 }
                 if let Some(collab) = c.collaboration_viewers {
                     parts.push(format!("Collab {}", format_count(collab)));
@@ -2641,6 +2650,41 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             .filter(|id| members.contains(id))
             .or_else(|| members.first().copied())
     });
+    let points_balance = state.points_balance;
+    let active_points = Signal::derive_local(move || {
+        let id = active_chat.get()?;
+        channels
+            .get()
+            .iter()
+            .find(|row| row.with(|channel| channel.id) == id)
+            .and_then(|row| row.with(|channel| channel.points))
+    });
+    let active_streak =
+        Signal::derive_local(move || active_points.get().and_then(|points| points.streak_value));
+    let balance_label = Signal::derive_local(move || {
+        points_balance
+            .get()
+            .map(|balance| format!("◆ {}", format_balance(balance)))
+    });
+    let claimable = Signal::derive_local(move || {
+        channels.get().iter().find_map(|row| {
+            let (id, claim) = row.with(|channel| {
+                (
+                    channel.id,
+                    channel.points.is_some_and(|points| points.claim_available),
+                )
+            });
+            claim.then_some(id)
+        })
+    });
+    let claim_points: Rc<dyn Fn()> = {
+        let intents = Rc::clone(&view.intents);
+        Rc::new(move || {
+            if let Some(channel) = claimable.get_untracked() {
+                intents.send(Request::ClaimPoints { channel });
+            }
+        })
+    };
     let candidates = Signal::derive_local({
         move || {
             let members = members.get();
@@ -2928,7 +2972,30 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         }
                     }
                     row(class = "points-bar") {
-                        text(class = "pb-guest") {"Points are not tracked yet."}
+                        if move || points_balance.get().is_none() {
+                            text(class = "pb-guest") {"Points are not tracked yet."}
+                        }
+                        if move || points_balance.get().is_some() {
+                            text(class = "pb-balance") {{move || balance_label.get().unwrap_or_default()}}
+                        }
+                        if move || active_streak.get().is_some() {
+                            text(class = "pb-streak") {{move || format!("🔥 {}", active_streak.get().unwrap_or_default())}}
+                        }
+                        if move || points_balance.get().is_some() {
+                            text(class = "pb-earning") {
+                                {move || if active_points.get().is_some_and(|points| points.credited) { "Earning" } else { "Not earning" }}
+                            }
+                        }
+                        if move || claimable.get().is_some() {
+                            control(
+                                class = "btn",
+                                tabindex = Focus::Sequential,
+                                on:click = {
+                                    let claim_points = Rc::clone(&claim_points);
+                                    move |_| claim_points()
+                                }
+                            ) {"Claim bonus"}
+                        }
                     }
                     column(class = "chat-messages") {
                         text(class = "chat-empty") {"Chat is not connected yet."}
@@ -3639,6 +3706,19 @@ const fn hdr_from_label(label: &str) -> HdrMode {
         b"On" => HdrMode::On,
         _ => HdrMode::Auto,
     }
+}
+
+/// Comma-grouped points balance: `12,340`.
+fn format_balance(amount: u64) -> String {
+    let digits = amount.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 const fn preferred_quality_from_label(label: &str) -> PreferredQuality {

@@ -27,6 +27,8 @@ mod lane;
 mod logging;
 #[allow(clippy::future_not_send)]
 mod login;
+#[allow(clippy::future_not_send)]
+mod watchpoints;
 
 #[allow(dead_code, clippy::future_not_send)]
 mod metrics;

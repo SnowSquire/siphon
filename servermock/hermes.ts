@@ -173,6 +173,12 @@ function handleMessage(client: Client, text: string, ended: () => boolean): void
     case "subscribe":
       handleSubscribe(client, message, ended);
       return;
+    case "authenticate":
+      sendText(client, {
+        type: "authenticateResponse",
+        authenticateResponse: { result: "ok" },
+      });
+      return;
     default:
       return;
   }
@@ -257,9 +263,32 @@ function drain(client: Client, ended: () => boolean): void {
   }
 }
 
+/** Every live socket, for server-side pushes (points-earned below). */
+const liveClients = new Set<Client>();
+
+/** Pushes one `community-points-user-v1` notification to whichever
+ * sockets subscribed to that user's topic (`main.ts` calls this when a
+ * decoded SendEvents heartbeat credits mock points). */
+export function notifyPointsEarned(userId: string, payload: object): void {
+  const topic = `community-points-user-v1.${userId}`;
+  for (const client of liveClients) {
+    for (const sub of client.subs.values()) {
+      if (sub.topic === topic) {
+        sendText(client, {
+          type: "notification",
+          notification: {
+            subscription: { id: sub.id, topic: sub.topic },
+            pubsub: JSON.stringify(payload),
+          },
+        });
+      }
+    }
+  }
+}
+
 /** Starts the websocket server on 127.0.0.1:8001/v1. */
 export function startHermes(ended: () => boolean): void {
-  const clients = new Set<Client>();
+  const clients = liveClients;
   const server = createServer();
 
   server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {

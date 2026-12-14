@@ -2075,6 +2075,15 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
     font-size: 12.5px;
 }
+.pb-balance {
+    font-weight: 700;
+}
+.pb-streak {
+    color: var(--ink-2);
+}
+.pb-earning {
+    color: var(--ink-3);
+}
 .chat-messages {
     flex: 1;
     min-height: 0;

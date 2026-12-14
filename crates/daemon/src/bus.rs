@@ -162,6 +162,7 @@ enum Key {
     Downloader,
     Error,
     Update,
+    PointsBalance,
 }
 
 impl Key {
@@ -182,6 +183,7 @@ impl Key {
             Update::Downloader(_) => Some(Self::Downloader),
             Update::Error(_) => Some(Self::Error),
             Update::Update(_) => Some(Self::Update),
+            Update::PointsBalance(_) => Some(Self::PointsBalance),
             // The segment ring, the event log and stream events are
             // append-only; coalescing would lose entries, and for a stream
             // event the transition *is* the value. Lanes are per connection and

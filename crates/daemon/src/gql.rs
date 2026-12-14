@@ -39,6 +39,9 @@ pub enum GqlError {
 }
 
 /// One resolved channel, including the stream identity the disk output needs.
+// The points flags are four independent bits of watchpoints standing;
+// grouping them would not make the states any clearer.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct ChannelDetail {
     pub id: u64,
@@ -85,6 +88,14 @@ pub struct ChannelDetail {
     /// successful refresh. Not part of the GQL payload: it is set by the app
     /// when a refresh for this id fails.
     pub error: Option<String>,
+    /// Watchpoints standing synced onto this row by the app loop (streak
+    /// count, due-ness, credited slot, claim waiting). Not GQL payload:
+    /// the watchpoints module writes these and `view` carries them out,
+    /// so every publish path shows fresh points without new plumbing.
+    pub points_streak: Option<u32>,
+    pub points_due: bool,
+    pub points_credited: bool,
+    pub points_claim: bool,
 }
 
 /// The game a broadcast is categorized under.
@@ -151,6 +162,16 @@ impl ChannelDetail {
             stream_id: self.stream_id,
             error: self.error.clone(),
             record: channel.is_some_and(|channel| channel.record),
+            points: (self.points_streak.is_some()
+                || self.points_due
+                || self.points_credited
+                || self.points_claim)
+                .then_some(siphon_shared::riffle::PointsChannelView {
+                    streak_value: self.points_streak,
+                    due: self.points_due,
+                    credited: self.points_credited,
+                    claim_available: self.points_claim,
+                }),
         }
     }
 }
@@ -427,6 +448,10 @@ impl GqlUser {
                 viewers,
                 live,
                 error: None,
+                points_streak: None,
+                points_due: false,
+                points_credited: false,
+                points_claim: false,
             }),
             None,
         )

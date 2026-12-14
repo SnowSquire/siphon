@@ -209,6 +209,10 @@ pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
 pub enum Topic {
     BroadcastSettingsUpdate(u64),
     VideoPlaybackById(u64),
+    /// The signed-in account's points ledger (`community-points-user-v1`).
+    CommunityPointsUser(u64),
+    /// The signed-in account's streak milestones (`viewer-milestones`).
+    ViewerMilestones(u64),
 }
 
 impl Topic {
@@ -218,6 +222,15 @@ impl Topic {
             Self::VideoPlaybackById(id),
         ]
     }
+
+    /// Whether subscribing needs an authenticated session first: the
+    /// server rejects OAuth topics before `authenticate` answers ok.
+    pub const fn is_oauth(&self) -> bool {
+        matches!(
+            self,
+            Self::CommunityPointsUser(_) | Self::ViewerMilestones(_)
+        )
+    }
 }
 
 impl core::fmt::Display for Topic {
@@ -225,6 +238,8 @@ impl core::fmt::Display for Topic {
         match self {
             Self::BroadcastSettingsUpdate(id) => write!(f, "broadcast-settings-update.{id}"),
             Self::VideoPlaybackById(id) => write!(f, "video-playback-by-id.{id}"),
+            Self::CommunityPointsUser(id) => write!(f, "community-points-user-v1.{id}"),
+            Self::ViewerMilestones(id) => write!(f, "viewer-milestones.{id}"),
         }
     }
 }
@@ -430,12 +445,16 @@ impl App {
                 let seen: HashSet<u64> = fresh.iter().map(|channel| channel.id).collect();
                 for channel in fresh {
                     let id = channel.id;
+                    let live = channel.live;
                     self.track_channel(channel);
                     self.ensure_subs(id);
                     // A baseline that lands after `welcome` must send its own
                     // subscribes, or the topics would sit Pending forever.
                     if self.hermes.welcomed() {
                         self.subscribe_channel(id).await;
+                    }
+                    if live {
+                        self.spawn_points_context(id);
                     }
                 }
                 let missing: Vec<u64> = ids
@@ -671,6 +690,7 @@ impl App {
             self.adopt_pending(*pending);
             return;
         }
+        self.hermes_authenticated = false;
         self.schedule_reconnect(up, attempt);
         self.bus.log(
             LogLevel::Error,
@@ -862,6 +882,7 @@ impl App {
         // Once Hermes is welcomed the deadline stays parked, however long the
         // socket lives.
         self.maybe_baseline_refresh();
+        self.watchpoints_tick();
         let keepalive_misses = match &self.hermes {
             Hermes::Open(open) if !open.welcomed => {
                 (open.last_message.elapsed() > WELCOME_TIMEOUT).then_some(None)
@@ -1018,6 +1039,8 @@ impl App {
                         target: "hermes",
                         "authenticated with the TV access token"
                     );
+                    self.hermes_authenticated = true;
+                    self.subscribe_oauth_pending().await;
                 } else {
                     tracing::warn!(
                         target: "hermes",
@@ -1252,7 +1275,8 @@ impl App {
         }
         // Authenticate before the subscription batch (the protocol's
         // order): a fresh session is not authenticated yet, and the
-        // OAuth topics Stage 3 adds gate on this.
+        // OAuth topics gate on this.
+        self.hermes_authenticated = false;
         self.send_authenticate().await;
         self.resubscribe_all().await;
         // A fresh session owes a successful GQL baseline: live events alone
@@ -1331,6 +1355,7 @@ impl App {
             if changed {
                 self.reset_subscription_ids();
             }
+            self.hermes_authenticated = false;
             self.send_authenticate().await;
             self.resubscribe_all().await;
             self.baseline = Baseline::Due { at: Instant::now() };
@@ -1344,9 +1369,12 @@ impl App {
     }
 
     async fn resubscribe_all(&mut self) {
+        // OAuth topics wait for the authenticate response; everything
+        // else replays immediately, as before.
         let pairs: Vec<(NanoId, Topic)> = self
             .sub_ids
             .iter()
+            .filter(|(topic, _)| !topic.is_oauth() || self.hermes_authenticated)
             .map(|(topic, entry)| (entry.sub_id, *topic))
             .collect();
         self.subscribe(&pairs).await;
@@ -1371,7 +1399,7 @@ impl App {
 
     /// Sends subscribes for already-registered topics and arms one confirmation
     /// deadline per topic.
-    async fn subscribe(&mut self, pairs: &[(NanoId, Topic)]) {
+    pub(crate) async fn subscribe(&mut self, pairs: &[(NanoId, Topic)]) {
         if !pairs.is_empty() {
             tracing::info!(
                 target: "hermes",
@@ -1493,6 +1521,12 @@ impl App {
             }
             Topic::VideoPlaybackById(id) => {
                 self.on_video_playback(id, &pubsub);
+            }
+            Topic::CommunityPointsUser(_) => {
+                self.on_points_notification(&pubsub);
+            }
+            Topic::ViewerMilestones(_) => {
+                self.on_milestones_notification(&pubsub);
             }
         }
     }
@@ -1835,6 +1869,7 @@ impl App {
                 // carries a broadcast id we have not announced yet, including
                 // first sight of a channel that was already live at startup.
                 self.track_channel(user);
+                self.spawn_points_context(id);
                 if lagged {
                     // GQL lagged `stream-up` again: the row keeps the
                     // announcement (ID-less) and gains a delayed re-ask so

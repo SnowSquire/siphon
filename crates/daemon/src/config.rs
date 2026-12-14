@@ -12,6 +12,7 @@ use siphon_shared::riffle::Account;
 use siphon_shared::riffle::Channel;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::Network;
+use siphon_shared::riffle::WatchpointsState;
 use siphon_shared::store;
 use siphon_shared::store::StoreError;
 use thiserror::Error;
@@ -66,6 +67,8 @@ struct RawConfig {
     record_dual_format: Option<bool>,
     account: Option<Account>,
     network: Option<Network>,
+    device_id: Option<String>,
+    watchpoints: Option<WatchpointsState>,
 }
 
 /// The config path under the platform config directory.
@@ -142,7 +145,9 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
     // new; recording stays off until a directory is set, and the second
     // orientation is opt-in. v5 -> v6: the notification switches, the word
     // filter and the per-channel notify switches move to the client's settings
-    // file, and `account` and `network` are new. Nothing here reads the old
+    // file, and `account` and `network` are new. v6 -> v7: `deviceId` and
+    // `watchpoints` are new; the device id is generated once here and
+    // stored explicitly on the next save. Nothing here reads the old
     // fields: serde ignores what it is not told to keep, and a client's first
     // run after the move starts with the defaults.
     // The recording directory: a stored path wins, an explicit null (or an
@@ -160,6 +165,12 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
         record_dual_format: raw.record_dual_format.unwrap_or(false),
         account: raw.account,
         network: raw.network.unwrap_or_default(),
+        device_id: Some(
+            raw.device_id
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(generate_device_id),
+        ),
+        watchpoints: raw.watchpoints.unwrap_or_default(),
     };
     if from < Config::VERSION {
         tracing::info!(
@@ -169,6 +180,17 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
         );
     }
     Ok(config)
+}
+
+/// A fresh stable device id for `X-Device-Id`: time-and-pid mixed into
+/// 128 bits of hex. Generated once per install (then stored); uniqueness
+/// across installs only needs to be overwhelmingly likely, not proven.
+pub fn generate_device_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let mixed = nanos ^ (u128::from(std::process::id()) << 64) ^ (nanos >> 64);
+    format!("{mixed:032x}")
 }
 
 /// Writes the config atomically enough for this app: one async write on the
@@ -319,6 +341,22 @@ mod tests {
                 .record_dir
                 .is_some_and(|dir| dir.ends_with("Siphon"))
         );
+    }
+
+    #[test]
+    fn a_device_id_is_generated_once_and_then_stable() {
+        let path = scratch_path("device-id");
+        std::fs::write(&path, r#"{"version":6,"channels":[]}"#).unwrap();
+        let first = load(&path);
+        let generated = first.device_id.clone().expect("device id generated");
+        assert_eq!(generated.len(), 32);
+        // Saving stores it explicitly; the next load keeps the same id
+        // instead of minting a new one per start.
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            save(&first, &path).await.unwrap();
+        });
+        assert_eq!(load(&path).device_id.as_deref(), Some(generated.as_str()));
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

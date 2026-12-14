@@ -373,6 +373,7 @@ mod tests {
             stream_id: None,
             error: None,
             record: false,
+            points: None,
         })
     }
 

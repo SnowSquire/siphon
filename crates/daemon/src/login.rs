@@ -177,6 +177,7 @@ impl App {
         self.auth.login_again = false;
         self.auth.account = None;
         self.config.account = None;
+        self.drop_oauth_subs();
         if let Err(error) = auth::clear() {
             tracing::error!(target: "auth", "could not clear stored credentials: {error}");
         }
@@ -334,6 +335,7 @@ impl App {
                 self.queue_save();
                 self.bus
                     .log(LogLevel::Info, "auth", format!("signed in as {login}"));
+                self.ensure_oauth_subs();
                 self.send_authenticate().await;
             }
             Err(error) => self.fail_login(format!("login failed: {error}")),
@@ -383,6 +385,7 @@ impl App {
                 self.auth.login_again = false;
                 self.auth.account.clone_from(&self.config.account);
                 self.publish_auth();
+                self.ensure_oauth_subs();
                 self.send_authenticate().await;
             }
             Err(error) => self.mark_login_again(&error).await,
@@ -401,6 +404,7 @@ impl App {
         }
         self.auth.login_again = true;
         self.auth.account = None;
+        self.drop_oauth_subs();
         if let Err(error) = auth::save_tv_refresh("") {
             tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
         }

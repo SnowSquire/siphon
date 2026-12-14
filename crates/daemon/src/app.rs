@@ -175,6 +175,19 @@ pub enum JobDone {
     LoginExchangeFinished(Generation, Result<crate::login::Enrollment, String>),
     /// A TV refresh-token exchange finished.
     TvRefreshed(Result<crate::auth::TokenGrant, String>),
+    /// A streak-list read finished.
+    StreaksFetched(Result<crate::watchpoints::StreaksData, String>),
+    /// One heartbeat attempt finished (transport only; credit reads
+    /// are authoritative, this just logs failures).
+    HeartbeatDone(u64, bool),
+    /// A points-context catch-up for one channel finished.
+    PointsContextFetched(u64, Result<crate::watchpoints::PointsContext, String>),
+    /// A bonus claim finished; the id rides along for the claimed set.
+    ClaimFinished(
+        u64,
+        Option<String>,
+        Result<crate::watchpoints::ClaimOutcome, String>,
+    ),
     SaveFinished(Result<(), ConfigError>),
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
@@ -320,6 +333,12 @@ pub struct App {
     pub(crate) tv_refresh_due: bool,
     /// The login state as published, cached for snapshots.
     pub(crate) auth: AuthView,
+    /// Runtime watchpoints state (slots, rows, balance); the persisted
+    /// attempts/claims live in `config.watchpoints`.
+    pub(crate) watchpoints: crate::watchpoints::Watchpoints,
+    /// The current Hermes session has answered `authenticate` ok, so
+    /// OAuth topics may be subscribed. Reset on every fresh session.
+    pub(crate) hermes_authenticated: bool,
     /// The session the current socket welcomed into, once it has welcomed.
     /// A replacement welcome reporting the same id resumes the session
     /// (subscriptions carry over server-side); a different one resets them.
@@ -427,6 +446,8 @@ impl App {
             tv_access: None,
             tv_refreshing: false,
             tv_refresh_due: crate::auth::load_tv_refresh().is_some(),
+            watchpoints: crate::watchpoints::Watchpoints::default(),
+            hermes_authenticated: false,
             auth,
             session_id: None,
             recovery_url: None,
@@ -640,6 +661,9 @@ impl App {
                 at = at.min(open.last_message + alive);
             }
             crate::hermes::Hermes::Connecting { .. } | crate::hermes::Hermes::Down { .. } => {}
+        }
+        if self.tv_access.is_some() {
+            at = at.min(self.watchpoints.next_cycle());
         }
         // A connected replacement waiting on its welcome gets the same
         // deadline the tick enforces for it.
@@ -1029,6 +1053,23 @@ impl App {
             JobDone::TvRefreshed(result) => {
                 self.on_tv_refreshed(result).await;
             }
+            JobDone::StreaksFetched(result) => {
+                self.on_streaks_fetched(result);
+            }
+            JobDone::HeartbeatDone(channel_id, ok) => {
+                if !ok {
+                    tracing::info!(
+                        target: "watchpoints",
+                        "heartbeat for channel {channel_id} failed to send"
+                    );
+                }
+            }
+            JobDone::PointsContextFetched(channel_id, result) => {
+                self.on_points_context_fetched(channel_id, result);
+            }
+            JobDone::ClaimFinished(channel_id, claim_id, result) => {
+                self.on_claim_finished(channel_id, claim_id, result);
+            }
             JobDone::SaveFinished(result) => {
                 let owed = self.save.finished();
                 if let Err(error) = result {
@@ -1146,6 +1187,10 @@ impl App {
             }
             Request::Logout => {
                 self.logout().await;
+                Ok(Response::Ack)
+            }
+            Request::ClaimPoints { channel } => {
+                self.spawn_points_context(channel);
                 Ok(Response::Ack)
             }
             Request::ClearError => {
@@ -1459,6 +1504,7 @@ impl App {
                     stream_id: None,
                     error: None,
                     record: channel.record,
+                    points: None,
                 },
                 |detail| detail.view(Some(channel)),
             );
@@ -1478,6 +1524,7 @@ impl App {
             error: self.error.clone(),
             update: self.update.as_ref().map(update_view),
             auth: self.auth.clone(),
+            points_balance: self.watchpoints.balance(),
         }
     }
 
@@ -2028,6 +2075,10 @@ mod tests {
             game: None,
             live: false,
             error: None,
+            points_streak: None,
+            points_due: false,
+            points_credited: false,
+            points_claim: false,
         }
     }
 

@@ -1361,6 +1361,7 @@ dependencies = [
  "compio",
  "dirs",
  "eros",
+ "flate2",
  "futures-util",
  "http",
  "httparse",

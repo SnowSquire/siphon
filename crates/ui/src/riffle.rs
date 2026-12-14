@@ -687,6 +687,8 @@ pub struct UiState {
     /// enrollment stands. Authoritative over `config.account` for the
     /// account rows, because it follows the credential, not the file.
     pub auth: RwSignal<AuthView, LocalStorage>,
+    /// The account points balance, when the daemon has read one.
+    pub points_balance: RwSignal<Option<u64>, LocalStorage>,
     /// The daemon's own configuration as last published: recording directory,
     /// dual-format capture, the cached account and the network surface.
     pub config: RwSignal<Config, LocalStorage>,
@@ -912,6 +914,7 @@ impl UiState {
             error: RwSignal::new_local(state.error),
             update: RwSignal::new_local(state.update),
             auth: RwSignal::new_local(state.auth),
+            points_balance: RwSignal::new_local(state.points_balance),
             config: RwSignal::new_local(state.config),
             channels: RwSignal::new_local(Rc::new(Vec::new())),
             settings,
@@ -941,6 +944,7 @@ impl UiState {
         self.error.set(state.error);
         self.update.set(state.update);
         self.auth.set(state.auth);
+        self.points_balance.set(state.points_balance);
         self.config.set(state.config);
         // A snapshot is a new connection, and its receiver starts its counters
         // from zero. The old numbers described a connection that is gone.
@@ -1190,6 +1194,7 @@ impl UiState {
             Update::Error(error) => self.error.set(error),
             Update::Update(update) => self.update.set(update),
             Update::Auth(auth) => self.auth.set(auth),
+            Update::PointsBalance(balance) => self.points_balance.set(balance),
             // The segment ring is queried on demand by the detail view.
             Update::Segment { .. } => {}
         }
@@ -1291,6 +1296,7 @@ mod tests {
             stream_id: None,
             error: None,
             record: false,
+            points: None,
         }
     }
 
