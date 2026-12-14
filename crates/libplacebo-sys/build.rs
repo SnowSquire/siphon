@@ -247,13 +247,19 @@ fn linux() {
 
     let deps = probe(source, link, "placebo");
 
-    let mut includes: Vec<PathBuf> = deps.all_include_paths().into_iter().cloned().collect();
+    let includes: Vec<PathBuf> = deps.all_include_paths().into_iter().cloned().collect();
     // The public headers include `vulkan/vulkan.h`; pkg-config knows where the
-    // distribution keeps it, and clang usually finds it anyway.
-    includes.extend(clang_include_dirs());
+    // distribution keeps it, and clang usually finds it anyway. Bindgen's
+    // libclang cannot derive its resource directory on this distro (see
+    // `clang_include_dirs`), so only bindgen gets the clang driver's own
+    // include directory: the C compilations must not see it, because a GCC
+    // `cc` would pick clang's builtin headers (`__has_feature` and friends)
+    // over its own and fail on the first `<stddef.h>` that matters.
+    let mut bindings_includes = includes.clone();
+    bindings_includes.extend(clang_include_dirs());
     let defines = deps.all_defines();
 
-    bindings(&includes, &defines);
+    bindings(&bindings_includes, &defines);
     shim(&includes, &defines);
     if feature("libav") {
         // libplacebo's libav glue includes the FFmpeg headers, which the caller
