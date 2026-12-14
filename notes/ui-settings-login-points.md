@@ -95,11 +95,12 @@ daemon side already exists and this port already calls it:
   path survives a daemon/UI restart. `None` or an empty string disables
   recording and makes `RecordOnce` fail with "recording needs an output
   directory" until a path is set.
-- **Default = the OS's native Videos directory**: the daemon resolves the
-  base through the platform's own mechanism and uses
-  `<resolved Videos>/Siphon` as the default recording root (created on first
-  use; drop the `Siphon` suffix if recordings are wanted directly in Videos).
-  Never assume `~/Videos` or `%USERPROFILE%\Videos` as the primary path: those
+- **Default = `<OS Videos>/Siphon`**: the daemon resolves the OS's native
+  Videos directory through the platform's own mechanism and appends `Siphon`
+  (capitalized, matching the app name and the prototype; created on first
+  use). It is Siphon, not Twitch: `/twitch` would collide with official Twitch
+  tooling and misattribute recordings made by this app. Never assume
+  `~/Videos` or `%USERPROFILE%\Videos` as the primary path: those
   are wrong when the Videos folder is relocated, localized, OneDrive-backed, or
   configured through XDG.
   - **Linux/BSD (XDG User Directories spec)**: read
