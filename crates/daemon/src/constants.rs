@@ -20,6 +20,24 @@ pub const HERMES_URL: &str = "wss://hermes.twitch.tv/v1?clientId=kimne78kx3ncx6b
 
 pub const DEFAULT_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 
+/// The Twitch TV app's client id: the device-flow login identity whose
+/// tokens carry no integrity (Kasada) gate on the claim mutations. See
+/// `notes/points-and-drops.md` (Auth).
+pub const TV_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
+/// This client is registered confidential: the token endpoint demands its
+/// secret at exchange/refresh time (`missing client secret`, probed live
+/// 2026-12-14 — the device-code request itself needs none). The secret is
+/// embedded in the shipped TV app; until it is filled in here, live
+/// enrollment fails at the exchange step with Twitch's own message and
+/// the mock remains the working path. Omitted from the form while empty.
+pub const TV_CLIENT_SECRET: &str = "";
+/// Scopes the TV enrollment requests: the set a working TV token was
+/// issued with (measured), space-delimited for the device endpoint.
+pub const TV_SCOPES: &str =
+    "channel_read chat:read user_blocks_edit user_blocks_read user_follows_edit user_read";
+pub const TWITCH_DEVICE_ENDPOINT: &str = "https://id.twitch.tv/oauth2/device";
+pub const TWITCH_TOKEN_ENDPOINT: &str = "https://id.twitch.tv/oauth2/token";
+
 // `--debug <base>` replays the mock edge instead of Twitch. Dev builds only: a
 // release binary has no such mode, and the addresses are the flag's, not these.
 // Only the names the mock pretends to serve live here.
@@ -136,6 +154,10 @@ static HLS_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 #[cfg(debug_assertions)]
 static PUBLIC_ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 #[cfg(debug_assertions)]
+static DEVICE_ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[cfg(debug_assertions)]
+static TOKEN_ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[cfg(debug_assertions)]
 static MOCK_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[must_use]
@@ -171,6 +193,28 @@ pub fn public_endpoint() -> &'static str {
     TWITCH_OAUTH_ENDPOINT
 }
 
+#[must_use]
+pub fn device_endpoint() -> &'static str {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(endpoint) = DEVICE_ENDPOINT.get() {
+            return endpoint;
+        }
+    }
+    TWITCH_DEVICE_ENDPOINT
+}
+
+#[must_use]
+pub fn token_endpoint() -> &'static str {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(endpoint) = TOKEN_ENDPOINT.get() {
+            return endpoint;
+        }
+    }
+    TWITCH_TOKEN_ENDPOINT
+}
+
 /// The base `--debug` named, for the paths that are not one endpoint: the mock's
 /// playlists and the archive route the registry recognizes. `None` when this
 /// build has no `--debug` or the flag was not given.
@@ -190,6 +234,8 @@ pub fn use_edge(base: &str) {
     let _ = GQL_ENDPOINT.set(format!("{base}/gql"));
     let _ = HLS_BASE.set(format!("{base}/api/v2/channel/hls"));
     let _ = PUBLIC_ENDPOINT.set(format!("{base}/oauth2/validate"));
+    let _ = DEVICE_ENDPOINT.set(format!("{base}/oauth2/device"));
+    let _ = TOKEN_ENDPOINT.set(format!("{base}/oauth2/token"));
 }
 
 /// Segments kept per pipeline for `ListSegments` and the UI ring.

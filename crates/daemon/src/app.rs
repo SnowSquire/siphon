@@ -18,12 +18,14 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use siphon_shared::riffle::ArenaSummary;
+use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::ConnStats;
 use siphon_shared::riffle::DownloaderSummary;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MAX_AVATAR;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::PlaybackPosition;
@@ -160,6 +162,19 @@ pub enum JobDone {
     /// A delayed re-ask for a broadcast `stream-up` announced but GQL had
     /// not caught up with yet; the generation is the scheduling token.
     LiveRefreshRetry(u64, Generation),
+    /// A device-code request finished (the login flow's first step).
+    LoginDeviceFinished(Generation, Result<crate::auth::DeviceCodeGrant, String>),
+    /// A poll timer woke; the handler polls once if still current.
+    LoginPollDue(Generation),
+    /// One device-token poll answered.
+    LoginPollFinished(
+        Generation,
+        Result<crate::auth::TokenGrant, crate::auth::LoginPollError>,
+    ),
+    /// The enrollment exchange (validate + avatar) finished.
+    LoginExchangeFinished(Generation, Result<crate::login::Enrollment, String>),
+    /// A TV refresh-token exchange finished.
+    TvRefreshed(Result<crate::auth::TokenGrant, String>),
     SaveFinished(Result<(), ConfigError>),
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
@@ -289,6 +304,22 @@ pub struct App {
     /// Epoch source for pending sockets: bumped per attempt, carried by the
     /// candidate and its jobs so a superseded one is recognizable.
     pub(crate) pending_epoch: Generation,
+    /// The TV device-flow login attempt in progress, if any.
+    pub(crate) login: crate::login::LoginFlow,
+    /// Epoch source for login attempts: bumped per start/cancel so a
+    /// superseded attempt's completions are ignored.
+    pub(crate) login_epoch: Generation,
+    /// The current TV access token, runtime only (the refresh token is
+    /// what's stored). `None` until enrollment or a startup refresh.
+    pub(crate) tv_access: Option<String>,
+    /// A TV refresh exchange is in flight.
+    pub(crate) tv_refreshing: bool,
+    /// A stored TV credential is owed its startup refresh; the loop
+    /// spawns it on its first pass (spawning in `new` would panic
+    /// outside a runtime, and tests construct `App` directly).
+    pub(crate) tv_refresh_due: bool,
+    /// The login state as published, cached for snapshots.
+    pub(crate) auth: AuthView,
     /// The session the current socket welcomed into, once it has welcomed.
     /// A replacement welcome reporting the same id resumes the session
     /// (subscriptions carry over server-side); a different one resets them.
@@ -359,7 +390,12 @@ impl App {
             ConnHealth::Connecting
         };
         let channels: HashMap<u64, ChannelDetail> = HashMap::new();
-        Self {
+        let auth = AuthView {
+            account: config.account.clone(),
+            phase: LoginPhase::Idle,
+            login_again: false,
+        };
+        let app = Self {
             config,
             config_path,
             client,
@@ -386,6 +422,12 @@ impl App {
             },
             pending_hermes: None,
             pending_epoch: Generation::default(),
+            login: crate::login::LoginFlow::Idle,
+            login_epoch: Generation::default(),
+            tv_access: None,
+            tv_refreshing: false,
+            tv_refresh_due: crate::auth::load_tv_refresh().is_some(),
+            auth,
             session_id: None,
             recovery_url: None,
             socket_closed_at: None,
@@ -413,7 +455,12 @@ impl App {
             trust_shared,
             trust_at: Instant::now(),
             media_wake: Rc::new(crate::media::lane::PipeSignal::default()),
-        }
+        };
+        // A stored TV credential refreshes once at startup (the loop's
+        // first pass spawns it, via `tv_refresh_due`), so the socket
+        // authenticates and points can credit from the first cycle; a
+        // dead one transitions to "log in again" exactly once.
+        app
     }
 
     pub async fn run(mut self) {
@@ -423,6 +470,10 @@ impl App {
         ops.push(bus_op(Rc::clone(&self.bus)));
 
         loop {
+            if self.tv_refresh_due {
+                self.tv_refresh_due = false;
+                self.request_tv_refresh();
+            }
             self.maybe_reconnect();
             if Instant::now() >= self.update_check_at {
                 self.push_update_check();
@@ -963,6 +1014,21 @@ impl App {
             JobDone::LiveRefreshRetry(id, epoch) => {
                 self.on_live_refresh_retry(id, epoch);
             }
+            JobDone::LoginDeviceFinished(epoch, result) => {
+                self.on_login_device_finished(epoch, result);
+            }
+            JobDone::LoginPollDue(epoch) => {
+                self.on_login_poll_due(epoch);
+            }
+            JobDone::LoginPollFinished(epoch, result) => {
+                self.on_login_poll_finished(epoch, result);
+            }
+            JobDone::LoginExchangeFinished(epoch, result) => {
+                self.on_login_exchange_finished(epoch, result).await;
+            }
+            JobDone::TvRefreshed(result) => {
+                self.on_tv_refreshed(result).await;
+            }
             JobDone::SaveFinished(result) => {
                 let owed = self.save.finished();
                 if let Err(error) = result {
@@ -1070,6 +1136,18 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::SetRecord { channel, record } => self.apply_set_record(channel, record),
+            Request::LoginStart => {
+                self.start_login();
+                Ok(Response::Ack)
+            }
+            Request::LoginCancel => {
+                self.cancel_login();
+                Ok(Response::Ack)
+            }
+            Request::Logout => {
+                self.logout().await;
+                Ok(Response::Ack)
+            }
             Request::ClearError => {
                 self.clear_error();
                 Ok(Response::Ack)
@@ -1399,6 +1477,7 @@ impl App {
             logs: self.bus.logs(),
             error: self.error.clone(),
             update: self.update.as_ref().map(update_view),
+            auth: self.auth.clone(),
         }
     }
 
@@ -1529,7 +1608,7 @@ impl App {
         self.bus.publish(Update::Conn(ConnHealth::NoChannels));
     }
 
-    fn queue_save(&mut self) {
+    pub(crate) fn queue_save(&mut self) {
         if self.save.queue() {
             self.spawn_save();
         }

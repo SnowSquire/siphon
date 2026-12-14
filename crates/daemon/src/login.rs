@@ -1,0 +1,450 @@
+//! TV device-flow login: the daemon-side enrollment behind the UI's
+//! Log in button.
+//!
+//! The flow is a small state machine on the app loop, like the GQL
+//! baseline: jobs do the HTTP (device code request, one poll, the
+//! exchange+validate), completions land as `JobDone`s, and every
+//! generation is epoch-tagged so a cancel really cancels — a late
+//! completion from a superseded attempt changes nothing. The refresh
+//! token is the only credential stored (in `auth.json`, via `auth`);
+//! the access token lives in memory on the app and is refreshed at
+//! startup and whenever Twitch rejects it (see `request_tv_refresh`).
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use siphon_shared::riffle::Account;
+use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LoginPhase;
+use siphon_shared::riffle::Update;
+use sonic_rs::json;
+
+use crate::app::App;
+use crate::app::JobDone;
+use crate::auth;
+use crate::gql;
+use crate::time::now_iso;
+use crate::utils::Generation;
+
+/// One login attempt's state. `phase` is what the UI sees; the rest is
+/// the polling machinery behind `Pending`.
+#[derive(Debug, Clone)]
+pub enum LoginFlow {
+    Idle,
+    /// The device-code request is in flight.
+    Requesting {
+        epoch: Generation,
+    },
+    /// Waiting for the user to approve the code; polls are scheduled.
+    Polling {
+        epoch: Generation,
+        device_code: String,
+        user_code: String,
+        verification_uri: String,
+        expires_at_ms: i64,
+        interval: u64,
+    },
+    /// Approved; the exchange job is running.
+    Authorizing {
+        epoch: Generation,
+    },
+    Failed(String),
+}
+
+impl LoginFlow {
+    const fn epoch(&self) -> Option<Generation> {
+        match self {
+            Self::Idle | Self::Failed(_) => None,
+            Self::Requesting { epoch }
+            | Self::Polling { epoch, .. }
+            | Self::Authorizing { epoch } => Some(*epoch),
+        }
+    }
+
+    fn phase(&self) -> LoginPhase {
+        match self {
+            Self::Idle => LoginPhase::Idle,
+            // No code to show yet: from the UI's chair this is the same
+            // "getting started" beat as exchanging the approved code.
+            Self::Requesting { .. } | Self::Authorizing { .. } => LoginPhase::Authorizing,
+            Self::Polling {
+                user_code,
+                verification_uri,
+                expires_at_ms,
+                ..
+            } => LoginPhase::Pending {
+                user_code: user_code.clone(),
+                verification_uri: verification_uri.clone(),
+                expires_at_ms: *expires_at_ms,
+            },
+            Self::Failed(message) => LoginPhase::Failed(message.clone()),
+        }
+    }
+}
+
+/// A finished enrollment: the credential pair plus the resolved account
+/// (avatar included when the cache accepted one).
+pub struct Enrollment {
+    pub(crate) access: String,
+    pub(crate) refresh: String,
+    pub(crate) account: Account,
+}
+
+/// Exchanges an approved device code's grant for the account: validate
+/// the access token, then best-effort resolve the avatar through the
+/// existing GQL user fetch and avatar cache. Any failure before the
+/// account resolves fails the enrollment — the device code is spent
+/// either way, so signing in half-way helps nobody.
+async fn enroll(
+    client: &crate::http::Client,
+    grant: auth::TokenGrant,
+) -> Result<Enrollment, String> {
+    let mut account = auth::validate(client, &grant.access_token).await?;
+    if let Ok(fetched) = gql::fetch_channels(
+        client,
+        Some(crate::constants::DEFAULT_CLIENT_ID),
+        &[account.user_id],
+    )
+    .await
+        && let Some(user) = fetched
+            .users
+            .into_iter()
+            .find(|user| user.id == account.user_id)
+        && !user.profile_image_url.is_empty()
+    {
+        account.avatar = crate::avatar::ensure(client, &user.profile_image_url).await;
+    }
+    let refresh = grant
+        .refresh_token
+        .ok_or_else(|| "token response has no refresh token".to_owned())?;
+    Ok(Enrollment {
+        access: grant.access_token,
+        refresh,
+        account,
+    })
+}
+
+impl App {
+    /// Publishes the current auth view (phase synced from the flow) and
+    /// caches it for snapshots. Callers set `auth.account` /
+    /// `auth.login_again` at the transition before calling.
+    pub(crate) fn publish_auth(&mut self) {
+        self.auth.phase = self.login.phase();
+        self.bus.publish(Update::Auth(self.auth.clone()));
+    }
+
+    /// Starts a device-flow login. A no-op while one is already running.
+    pub(crate) fn start_login(&mut self) {
+        if self.login.epoch().is_some() {
+            return;
+        }
+        let epoch = self.login_epoch.bump();
+        self.login = LoginFlow::Requesting { epoch };
+        self.auth.login_again = false;
+        self.publish_auth();
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let result = auth::request_device_code(
+                &client,
+                crate::constants::TV_CLIENT_ID,
+                crate::constants::TV_CLIENT_SECRET,
+                crate::constants::TV_SCOPES,
+            )
+            .await;
+            JobDone::LoginDeviceFinished(epoch, result)
+        });
+    }
+
+    /// Abandons a login in progress. Bumping the epoch is the cancel:
+    /// the poll timer, the poll itself and every completion keyed to
+    /// the old epoch become no-ops. Stored credentials are untouched.
+    pub(crate) fn cancel_login(&mut self) {
+        self.login_epoch.bump();
+        self.login = LoginFlow::Idle;
+        self.publish_auth();
+    }
+
+    /// Signs out: cancels any enrollment, drops the runtime credential
+    /// and the cached account, clears both stored credentials, and
+    /// drops the Hermes socket so the server-side authenticated
+    /// session ends with it (the reconnect that follows is public-only
+    /// until the next login).
+    pub(crate) async fn logout(&mut self) {
+        self.login_epoch.bump();
+        self.login = LoginFlow::Idle;
+        self.tv_access = None;
+        self.tv_refreshing = false;
+        self.auth.login_again = false;
+        self.auth.account = None;
+        self.config.account = None;
+        if let Err(error) = auth::clear() {
+            tracing::error!(target: "auth", "could not clear stored credentials: {error}");
+        }
+        self.publish_auth();
+        self.publish_config();
+        self.queue_save();
+        self.bus.log(LogLevel::Info, "auth", "signed out");
+        if self.hermes.open().is_some() {
+            self.on_disconnect("logout").await;
+        }
+    }
+
+    /// The device code arrived (or the request failed): arm the poll
+    /// loop or fail the attempt.
+    pub(crate) fn on_login_device_finished(
+        &mut self,
+        epoch: Generation,
+        result: Result<auth::DeviceCodeGrant, String>,
+    ) {
+        if !matches!(&self.login, LoginFlow::Requesting { epoch: live } if *live == epoch) {
+            return;
+        }
+        match result {
+            Ok(grant) => {
+                let expires_at_ms = crate::time::now_ms().saturating_add(
+                    grant
+                        .expires_in
+                        .checked_mul(1000)
+                        .and_then(|ms| i64::try_from(ms).ok())
+                        .unwrap_or(i64::MAX),
+                );
+                let interval = grant.interval.max(1);
+                self.login = LoginFlow::Polling {
+                    epoch,
+                    device_code: grant.device_code,
+                    user_code: grant.user_code,
+                    verification_uri: grant.verification_uri,
+                    expires_at_ms,
+                    interval,
+                };
+                self.publish_auth();
+                self.schedule_login_poll(epoch, interval);
+            }
+            Err(error) => self.fail_login(format!("could not start login: {error}")),
+        }
+    }
+
+    /// One poll timer woke: if the attempt is still live and unexpired,
+    /// poll the token endpoint once.
+    pub(crate) fn on_login_poll_due(&mut self, epoch: Generation) {
+        let LoginFlow::Polling {
+            device_code,
+            expires_at_ms,
+            ..
+        } = &self.login
+        else {
+            return;
+        };
+        if self.login.epoch() != Some(epoch) {
+            return;
+        }
+        if crate::time::now_ms() > *expires_at_ms {
+            self.fail_login("login code expired; start again".to_owned());
+            return;
+        }
+        let device_code = device_code.clone();
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let result = auth::poll_device_token(
+                &client,
+                crate::constants::TV_CLIENT_ID,
+                crate::constants::TV_CLIENT_SECRET,
+                &device_code,
+            )
+            .await;
+            JobDone::LoginPollFinished(epoch, result)
+        });
+    }
+
+    /// One poll answered: pending keeps the loop turning, slow-down
+    /// widens it, success moves to the exchange, anything else ends it.
+    pub(crate) fn on_login_poll_finished(
+        &mut self,
+        epoch: Generation,
+        result: Result<auth::TokenGrant, auth::LoginPollError>,
+    ) {
+        let interval = match &self.login {
+            LoginFlow::Polling {
+                epoch: live,
+                interval,
+                ..
+            } if *live == epoch => *interval,
+            _ => return,
+        };
+        match result {
+            Ok(grant) => {
+                self.login = LoginFlow::Authorizing { epoch };
+                self.publish_auth();
+                let client = Rc::clone(&self.client);
+                self.spawn_job(async move {
+                    let result = enroll(&client, grant).await;
+                    JobDone::LoginExchangeFinished(epoch, result)
+                });
+            }
+            Err(auth::LoginPollError::Pending) => {
+                self.schedule_login_poll(epoch, interval);
+            }
+            Err(auth::LoginPollError::SlowDown) => {
+                let widened = interval.saturating_add(5);
+                if let LoginFlow::Polling { interval: slot, .. } = &mut self.login {
+                    *slot = widened;
+                }
+                self.schedule_login_poll(epoch, widened);
+            }
+            Err(auth::LoginPollError::Denied) => {
+                self.fail_login("login was declined".to_owned());
+            }
+            Err(auth::LoginPollError::Expired) => {
+                self.fail_login("login code expired; start again".to_owned());
+            }
+            Err(auth::LoginPollError::Other(error)) => {
+                // A transport failure ends nothing: the code is still
+                // alive until its deadline, and the due handler is what
+                // enforces that. Keep polling on the normal interval.
+                tracing::info!(target: "auth", "login poll failed, retrying: {error}");
+                self.schedule_login_poll(epoch, interval);
+            }
+        }
+    }
+
+    /// The exchange landed: store the refresh token, adopt the account,
+    /// and authenticate the live Hermes socket with the new credential.
+    pub(crate) async fn on_login_exchange_finished(
+        &mut self,
+        epoch: Generation,
+        result: Result<Enrollment, String>,
+    ) {
+        if !matches!(&self.login, LoginFlow::Authorizing { epoch: live } if *live == epoch) {
+            return;
+        }
+        match result {
+            Ok(enrollment) => {
+                if let Err(error) = auth::save_tv_refresh(&enrollment.refresh) {
+                    self.fail_login(format!("could not store the login credential: {error}"));
+                    return;
+                }
+                self.tv_access = Some(enrollment.access);
+                let login = enrollment.account.login.clone();
+                self.config.account = Some(enrollment.account.clone());
+                self.auth.account = Some(enrollment.account);
+                self.auth.login_again = false;
+                self.login = LoginFlow::Idle;
+                self.publish_auth();
+                self.publish_config();
+                self.queue_save();
+                self.bus
+                    .log(LogLevel::Info, "auth", format!("signed in as {login}"));
+                self.send_authenticate().await;
+            }
+            Err(error) => self.fail_login(format!("login failed: {error}")),
+        }
+    }
+
+    /// Refreshes the TV access token from the stored refresh token.
+    /// Deduped: concurrent callers (startup, auth rejection mid-flight)
+    /// share the one exchange in flight.
+    pub(crate) fn request_tv_refresh(&mut self) {
+        if self.tv_refreshing {
+            return;
+        }
+        let Some(refresh) = auth::load_tv_refresh() else {
+            return;
+        };
+        self.tv_refreshing = true;
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let result = auth::refresh_tv_token(
+                &client,
+                crate::constants::TV_CLIENT_ID,
+                crate::constants::TV_CLIENT_SECRET,
+                &refresh,
+            )
+            .await;
+            JobDone::TvRefreshed(result)
+        });
+    }
+
+    /// The refresh exchange landed. Success rotates the stored token
+    /// when Twitch issued a new one and re-authenticates Hermes;
+    /// failure is the one-way transition into "log in again".
+    pub(crate) async fn on_tv_refreshed(&mut self, result: Result<auth::TokenGrant, String>) {
+        self.tv_refreshing = false;
+        match result {
+            Ok(grant) => {
+                if let Some(rotated) = &grant.refresh_token
+                    && let Err(error) = auth::save_tv_refresh(rotated)
+                {
+                    tracing::error!(
+                        target: "auth",
+                        "could not store the rotated TV token: {error}"
+                    );
+                }
+                self.tv_access = Some(grant.access_token);
+                self.auth.login_again = false;
+                self.auth.account.clone_from(&self.config.account);
+                self.publish_auth();
+                self.send_authenticate().await;
+            }
+            Err(error) => self.mark_login_again(&error).await,
+        }
+    }
+
+    /// The stored credential stopped working: signed out until the user
+    /// logs in again, with exactly one notice per transition. The dead
+    /// refresh token is cleared so a restart does not re-notice (or
+    /// re-ask) forever; the legacy web token field is preserved here —
+    /// only an explicit logout clears everything.
+    pub(crate) async fn mark_login_again(&mut self, reason: &str) {
+        self.tv_access = None;
+        if self.auth.login_again {
+            return;
+        }
+        self.auth.login_again = true;
+        self.auth.account = None;
+        if let Err(error) = auth::save_tv_refresh("") {
+            tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
+        }
+        self.publish_auth();
+        self.bus.log(
+            LogLevel::Error,
+            "auth",
+            format!("TV login no longer works ({reason}); log in again"),
+        );
+        if self.hermes.open().is_some() {
+            self.on_disconnect("tv-revoked").await;
+        }
+    }
+
+    /// Sends the Hermes `authenticate` frame for the current TV access
+    /// token, when a socket is welcomed and a token is held. The server
+    /// answers `authenticateResponse`; a resumed session is already
+    /// authenticated server-side, so callers gate on a fresh session.
+    pub(crate) async fn send_authenticate(&mut self) {
+        let Some(token) = self.tv_access.clone() else {
+            return;
+        };
+        if !self.hermes.welcomed() {
+            return;
+        }
+        let message = json!({
+            "id": self.rng.nano_id(),
+            "type": "authenticate",
+            "authenticate": { "token": token },
+            "timestamp": now_iso(),
+        });
+        self.send_message(&message).await;
+    }
+
+    fn schedule_login_poll(&self, epoch: Generation, interval_secs: u64) {
+        self.spawn_job(async move {
+            compio::time::sleep(Duration::from_secs(interval_secs)).await;
+            JobDone::LoginPollDue(epoch)
+        });
+    }
+
+    fn fail_login(&mut self, message: String) {
+        self.bus.log(LogLevel::Error, "auth", message.clone());
+        self.login = LoginFlow::Failed(message);
+        self.publish_auth();
+    }
+}

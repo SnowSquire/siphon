@@ -329,6 +329,25 @@ fn open_url(url: &str) {
         .spawn();
 }
 
+/// Opens a page in the default browser: the login verification URI, shown
+/// on this machine even when the daemon enrolling it is remote. Best
+/// effort — the pending panel also shows the address to open by hand.
+pub fn open_browser(url: &str) {
+    #[cfg(windows)]
+    open_url(url);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let _ = url;
+    tracing::info!(target: "notify", "opening browser for sign-in");
+}
+
 #[cfg(test)]
 mod tests {
     use siphon_shared::riffle::ChannelView;

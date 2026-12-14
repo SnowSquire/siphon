@@ -13,6 +13,7 @@ use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::Request;
@@ -912,8 +913,52 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     });
     let status_connected =
         Signal::derive_local(move || !matches!(conn.get(), ConnHealth::Connecting));
+    let auth = state.auth;
+    let avatars = state.avatars;
+    // The auth view is authoritative (it follows the credential); the
+    // cached config account is the fallback name when a snapshot has not
+    // overtaken it yet, e.g. the identity behind "log in again".
     let account = Signal::derive_local(move || {
-        config.with(|config| config.account.as_ref().map(|account| account.login.clone()))
+        auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
+            .or_else(|| {
+                config.with(|config| config.account.as_ref().map(|account| account.login.clone()))
+            })
+    });
+    let signed_in = Signal::derive_local(move || auth.with(|auth| auth.account.is_some()));
+    let login_phase = Signal::derive_local(move || auth.with(|auth| auth.phase.clone()));
+    let pending =
+        Signal::derive_local(move || matches!(login_phase.get(), LoginPhase::Pending { .. }));
+    let authorizing =
+        Signal::derive_local(move || matches!(login_phase.get(), LoginPhase::Authorizing));
+    let login_again = Signal::derive_local(move || auth.with(|auth| auth.login_again));
+    let account_name = Signal::derive_local(move || match login_phase.get() {
+        LoginPhase::Pending { user_code, .. } => user_code.clone(),
+        LoginPhase::Authorizing => "Signing in…".to_owned(),
+        _ => account.get().unwrap_or_else(|| "Not signed in".to_owned()),
+    });
+    let login_label = Signal::derive_local(move || {
+        if login_again.get() {
+            "Log in again"
+        } else {
+            "Log in"
+        }
+    });
+    let account_avatar_path = Signal::derive_local(move || {
+        let id = auth
+            .with(|auth| {
+                auth.account
+                    .as_ref()
+                    .and_then(|account| account.avatar.clone())
+            })
+            .or_else(|| {
+                config.with(|config| {
+                    config
+                        .account
+                        .as_ref()
+                        .and_then(|account| account.avatar.clone())
+                })
+            })?;
+        avatars.with(|paths| paths.get(&id).cloned())
     });
     let account_initial = Signal::derive_local(move || {
         account
@@ -921,6 +966,29 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
             .and_then(|login| login.chars().next())
             .map_or_else(|| "?".to_owned(), |first| first.to_uppercase().collect())
     });
+    let account_menu_open = RwSignal::new_local(false);
+    // Open the verification page once per pending code, whichever surface
+    // the user is looking at; the panels' "Open browser again" covers a
+    // closed tab.
+    let opened_uri = Rc::new(RefCell::new(String::new()));
+    let browser_effect = RenderEffect::new({
+        let opened_uri = Rc::clone(&opened_uri);
+        move |_previous: Option<()>| {
+            if let LoginPhase::Pending {
+                verification_uri, ..
+            } = &auth.with(|auth| auth.phase.clone())
+                && *opened_uri.borrow() != *verification_uri
+            {
+                opened_uri.borrow_mut().clone_from(verification_uri);
+                crate::notify::open_browser(verification_uri);
+            }
+        }
+    });
+    let _browser_effect = StoredValue::new_local(browser_effect);
+    let intents = Rc::clone(&view.intents);
+    let cancel_intents = Rc::clone(&intents);
+    let login_intents = Rc::clone(&intents);
+    let logout_intents = Rc::clone(&intents);
 
     let minimize = {
         let window = window.clone();
@@ -991,13 +1059,65 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
             row(class = "topbar-right") {
                 row(class = "account-group") {
                     text(class = "account-name") {
-                        {move || account.get().unwrap_or_else(|| "Not signed in".to_owned())}
+                        {move || account_name.get()}
                     }
                     box(
                         class = "account-avatar",
-                        class:signed-out = move || account.get().is_none()
+                        class:signed-out = move || !signed_in.get()
                     ) {
-                        text {{move || account_initial.get()}}
+                        if move || account_avatar_path.get().is_some() {
+                            image(class = "avatar-img", src = move || account_avatar_path.get())
+                        } else {
+                            text {{move || account_initial.get()}}
+                        }
+                    }
+                    if move || pending.get() {
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            on:pointer_down = no_drag,
+                            on:click = {
+                                let intents = Rc::clone(&cancel_intents);
+                                move |_| {
+                                    intents.send(Request::LoginCancel);
+                                }
+                            }
+                        ) {"Cancel"}
+                    }
+                    if move || !pending.get() && !authorizing.get() && !signed_in.get() {
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            on:pointer_down = no_drag,
+                            on:click = {
+                                let intents = Rc::clone(&login_intents);
+                                move |_| {
+                                    intents.send(Request::LoginStart);
+                                }
+                            }
+                        ) {{move || login_label.get()}}
+                    }
+                    if move || signed_in.get() && !pending.get() && !authorizing.get() {
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            on:pointer_down = no_drag,
+                            on:click = move |_| account_menu_open.set(!account_menu_open.get_untracked())
+                        ) {"Account"}
+                    }
+                    if move || account_menu_open.get() && signed_in.get() {
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            on:pointer_down = no_drag,
+                            on:click = {
+                                let intents = Rc::clone(&logout_intents);
+                                move |_| {
+                                    account_menu_open.set(false);
+                                    intents.send(Request::Logout);
+                                }
+                            }
+                        ) {"Log out"}
                     }
                 }
                 row(class = "caption-btns") {
@@ -2050,8 +2170,62 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
+    let auth = state.auth;
+    let avatars = state.avatars;
     let account = Signal::derive_local(move || {
-        config.with(|config| config.account.as_ref().map(|account| account.login.clone()))
+        auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
+            .or_else(|| {
+                config.with(|config| config.account.as_ref().map(|account| account.login.clone()))
+            })
+    });
+    let signed_in = Signal::derive_local(move || auth.with(|auth| auth.account.is_some()));
+    let login_phase = Signal::derive_local(move || auth.with(|auth| auth.phase.clone()));
+    let login_again = Signal::derive_local(move || auth.with(|auth| auth.login_again));
+    let pending =
+        Signal::derive_local(move || matches!(login_phase.get(), LoginPhase::Pending { .. }));
+    let authorizing =
+        Signal::derive_local(move || matches!(login_phase.get(), LoginPhase::Authorizing));
+    let account_name = Signal::derive_local(move || match login_phase.get() {
+        LoginPhase::Pending { .. } => "Waiting for approval".to_owned(),
+        LoginPhase::Authorizing => "Signing in…".to_owned(),
+        _ => account.get().unwrap_or_else(|| "Not signed in".to_owned()),
+    });
+    let account_sub = Signal::derive_local(move || match login_phase.get() {
+        LoginPhase::Pending { user_code, .. } => user_code.clone(),
+        LoginPhase::Failed(message) => message.clone(),
+        LoginPhase::Authorizing | LoginPhase::Idle => {
+            if login_again.get() {
+                "Session expired. Log in again.".to_owned()
+            } else if signed_in.get() {
+                "Signed in".to_owned()
+            } else {
+                "Not signed in".to_owned()
+            }
+        }
+    });
+    let login_label = Signal::derive_local(move || {
+        if login_again.get() {
+            "Log in again"
+        } else {
+            "Log in"
+        }
+    });
+    let account_avatar_path = Signal::derive_local(move || {
+        let id = auth
+            .with(|auth| {
+                auth.account
+                    .as_ref()
+                    .and_then(|account| account.avatar.clone())
+            })
+            .or_else(|| {
+                config.with(|config| {
+                    config
+                        .account
+                        .as_ref()
+                        .and_then(|account| account.avatar.clone())
+                })
+            })?;
+        avatars.with(|paths| paths.get(&id).cloned())
     });
     let account_initial = Signal::derive_local(move || {
         account
@@ -2059,6 +2233,10 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             .and_then(|login| login.chars().next())
             .map_or_else(|| "?".to_owned(), |first| first.to_uppercase().collect())
     });
+
+    let cancel_intents = Rc::clone(&view.intents);
+    let login_intents = Rc::clone(&view.intents);
+    let logout_intents = Rc::clone(&view.intents);
 
     let word_draft = view.word_draft;
     let word_state = state.clone();
@@ -2222,17 +2400,73 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                         row(class = "account-row") {
                             box(
                                 class = "account-row__avatar",
-                                class:signed-out = move || account.get().is_none()
+                                class:signed-out = move || !signed_in.get()
                             ) {
-                                text {{move || account_initial.get()}}
+                                if move || account_avatar_path.get().is_some() {
+                                    image(class = "avatar-img", src = move || account_avatar_path.get())
+                                } else {
+                                    text {{move || account_initial.get()}}
+                                }
                             }
                             column(class = "account-row__main") {
                                 text(class = "account-row__name") {
-                                    {move || account.get().unwrap_or_else(|| "Not signed in".to_owned())}
+                                    {move || account_name.get()}
                                 }
                                 text(class = "account-row__sub") {
-                                    {move || if account.get().is_some() { "Signed in" } else { "Not signed in" }}
+                                    {move || account_sub.get()}
                                 }
+                            }
+                            if move || pending.get() {
+                                control(
+                                    class = "btn",
+                                    tabindex = Focus::Sequential,
+                                    on:click = {
+                                        let phase = login_phase;
+                                        move |_| {
+                                            if let LoginPhase::Pending {
+                                                verification_uri,
+                                                ..
+                                            } = phase.get_untracked()
+                                            {
+                                                crate::notify::open_browser(&verification_uri);
+                                            }
+                                        }
+                                    }
+                                ) {"Open browser again"}
+                                control(
+                                    class = "btn",
+                                    tabindex = Focus::Sequential,
+                                    on:click = {
+                                        let intents = Rc::clone(&cancel_intents);
+                                        move |_| {
+                                            intents.send(Request::LoginCancel);
+                                        }
+                                    }
+                                ) {"Cancel"}
+                            }
+                            if move || !pending.get() && !authorizing.get() && !signed_in.get() {
+                                control(
+                                    class = "btn",
+                                    tabindex = Focus::Sequential,
+                                    on:click = {
+                                        let intents = Rc::clone(&login_intents);
+                                        move |_| {
+                                            intents.send(Request::LoginStart);
+                                        }
+                                    }
+                                ) {{move || login_label.get()}}
+                            }
+                            if move || signed_in.get() && !pending.get() && !authorizing.get() {
+                                control(
+                                    class = "btn",
+                                    tabindex = Focus::Sequential,
+                                    on:click = {
+                                        let intents = Rc::clone(&logout_intents);
+                                        move |_| {
+                                            intents.send(Request::Logout);
+                                        }
+                                    }
+                                ) {"Log out"}
                             }
                         }
                     }

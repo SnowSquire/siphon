@@ -112,7 +112,6 @@ pub fn load() -> Option<String> {
 
 /// Reads the TV device-flow refresh token, or `None` when none is stored.
 #[must_use]
-#[allow(dead_code)] // consumed by the points claim path (phase 1, not yet wired)
 pub fn load_tv_refresh() -> Option<String> {
     load_both().1
 }
@@ -157,7 +156,6 @@ pub fn save(token: &str) -> Result<(), StoreError> {
 
 /// Writes (or, given an empty value, clears) the TV refresh token,
 /// preserving any stored web session token.
-#[allow(dead_code)] // consumed by the TV device-flow enrollment (phase 1, not yet wired)
 pub fn save_tv_refresh(refresh: &str) -> Result<(), StoreError> {
     let (web, _) = load_both();
     let tv_refresh = (!refresh.trim().is_empty()).then_some(refresh);
@@ -228,7 +226,227 @@ pub async fn validate(
         .as_u64()
         .or_else(|| value["user_id"].as_str().and_then(|text| text.parse().ok()))
         .ok_or("validate has no user id")?;
-    Ok(siphon_shared::riffle::Account { login, user_id })
+    Ok(siphon_shared::riffle::Account {
+        login,
+        user_id,
+        avatar: None,
+    })
+}
+
+/// Clears both stored credentials: logout, or a TV refresh token Twitch
+/// has rejected for good. The file stays, holding two empty values.
+pub fn clear() -> Result<(), StoreError> {
+    write("", None)
+}
+
+/// What the device endpoint answered: the code to poll with and the code
+/// to show the user.
+#[derive(Debug, Clone)]
+pub struct DeviceCodeGrant {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+/// One token endpoint answer: the access token, its rotated refresh
+/// token when Twitch issued a new one, and the validity window.
+#[derive(Debug, Clone)]
+pub struct TokenGrant {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    /// Seconds until the access token expires (0 when Twitch says so —
+    /// TV tokens report `expires_in: 0` at validate; refresh is driven
+    /// by rejection, not this clock, until points scheduling reads it).
+    #[allow(dead_code)]
+    pub expires_in: u64,
+}
+
+/// Why a device-code poll did not produce a token yet. `Pending` and
+/// `SlowDown` are the normal loop; the rest end the attempt.
+#[derive(Debug, Clone)]
+pub enum LoginPollError {
+    Pending,
+    SlowDown,
+    Denied,
+    Expired,
+    Other(String),
+}
+
+const TOKEN_BODY_MAX: usize = 8 * 1024;
+const TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One form POST to an OAuth endpoint, answered as `(status, json)`.
+/// The body may carry secrets (refresh tokens): errors describe the
+/// failure without ever echoing it.
+async fn post_form(
+    client: &crate::http::Client,
+    url: &str,
+    fields: &[(&str, &str)],
+) -> Result<(u16, sonic_rs::Value), String> {
+    let mut body = String::new();
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            body.push('&');
+        }
+        body.push_str(&crate::hermes::percent_encode(key));
+        body.push('=');
+        body.push_str(&crate::hermes::percent_encode(value));
+    }
+    let mut response = crate::http::timeout(
+        TOKEN_TIMEOUT,
+        client.post(
+            url,
+            "application/x-www-form-urlencoded",
+            body.as_bytes(),
+            &[],
+        ),
+    )
+    .await
+    .map_err(|_| "oauth request timed out".to_owned())?
+    .map_err(|error| error.to_string())?;
+    let status = response.status.as_u16();
+    let bytes = crate::http::timeout(TOKEN_TIMEOUT, response.body.read_to_end(TOKEN_BODY_MAX))
+        .await
+        .map_err(|_| "oauth response timed out".to_owned())?
+        .map_err(|error| error.to_string())?;
+    let value = sonic_rs::from_slice::<sonic_rs::Value>(&bytes).unwrap_or_default();
+    Ok((status, value))
+}
+
+fn token_grant(value: &sonic_rs::Value) -> Result<TokenGrant, String> {
+    use sonic_rs::JsonValueTrait as _;
+
+    let access_token = value["access_token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .ok_or("token response has no access token")?
+        .to_owned();
+    Ok(TokenGrant {
+        access_token,
+        refresh_token: value["refresh_token"].as_str().map(str::to_owned),
+        expires_in: value["expires_in"].as_u64().unwrap_or(0),
+    })
+}
+
+fn poll_error(status: u16, value: &sonic_rs::Value) -> LoginPollError {
+    use sonic_rs::JsonValueTrait as _;
+
+    let detail = [value["error"].as_str(), value["message"].as_str()]
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or_default();
+    let lowered = detail.to_ascii_lowercase();
+    if lowered.contains("authorization_pending") || lowered.contains("not yet authorized") {
+        LoginPollError::Pending
+    } else if lowered.contains("slow_down") {
+        LoginPollError::SlowDown
+    } else if lowered.contains("access_denied") || lowered.contains("denied") {
+        LoginPollError::Denied
+    } else if lowered.contains("expired") {
+        LoginPollError::Expired
+    } else if detail.is_empty() {
+        LoginPollError::Other(format!("token endpoint returned {status}"))
+    } else {
+        LoginPollError::Other(detail.to_owned())
+    }
+}
+
+/// Starts a device-flow login: asks the device endpoint for a code pair.
+/// The secret rides along only once one is configured (see
+/// `TV_CLIENT_SECRET`); the device request itself needs none.
+pub async fn request_device_code(
+    client: &crate::http::Client,
+    client_id: &str,
+    client_secret: &str,
+    scopes: &str,
+) -> Result<DeviceCodeGrant, String> {
+    use sonic_rs::JsonValueTrait as _;
+
+    let mut fields: Vec<(&str, &str)> = vec![("client_id", client_id)];
+    if !client_secret.is_empty() {
+        fields.push(("client_secret", client_secret));
+    }
+    if !scopes.is_empty() {
+        fields.push(("scopes", scopes));
+    }
+    let (status, value) = post_form(client, crate::constants::device_endpoint(), &fields).await?;
+    if status != 200 {
+        let detail = value["message"]
+            .as_str()
+            .or_else(|| value["error"].as_str())
+            .unwrap_or("device request rejected");
+        return Err(detail.to_owned());
+    }
+    let text = |key: &str| {
+        value[key]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| format!("device response has no {key}"))
+            .map(str::to_owned)
+    };
+    Ok(DeviceCodeGrant {
+        device_code: text("device_code")?,
+        user_code: text("user_code")?,
+        verification_uri: text("verification_uri").or_else(|_| text("verification_url"))?,
+        expires_in: value["expires_in"].as_u64().unwrap_or(1800),
+        interval: value["interval"].as_u64().filter(|n| *n > 0).unwrap_or(5),
+    })
+}
+
+/// Polls the token endpoint once for a device code. `Pending`/`SlowDown`
+/// are the loop's normal answers; anything else ends the attempt.
+pub async fn poll_device_token(
+    client: &crate::http::Client,
+    client_id: &str,
+    client_secret: &str,
+    device_code: &str,
+) -> Result<TokenGrant, LoginPollError> {
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("client_id", client_id),
+        ("device_code", device_code),
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+    ];
+    if !client_secret.is_empty() {
+        fields.push(("client_secret", client_secret));
+    }
+    match post_form(client, crate::constants::token_endpoint(), &fields).await {
+        Ok((200, value)) => token_grant(&value).map_err(LoginPollError::Other),
+        Ok((status, value)) => Err(poll_error(status, &value)),
+        Err(error) => Err(LoginPollError::Other(error)),
+    }
+}
+
+/// Exchanges a stored refresh token for a fresh access token (and the
+/// rotated refresh token, when Twitch issues one). The refresh token
+/// itself is a secret: it never appears in errors.
+pub async fn refresh_tv_token(
+    client: &crate::http::Client,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<TokenGrant, String> {
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("client_id", client_id),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ];
+    if !client_secret.is_empty() {
+        fields.push(("client_secret", client_secret));
+    }
+    let (status, value) = post_form(client, crate::constants::token_endpoint(), &fields).await?;
+    if status != 200 {
+        use sonic_rs::JsonValueTrait as _;
+
+        let detail = value["message"]
+            .as_str()
+            .or_else(|| value["error"].as_str())
+            .unwrap_or("refresh rejected");
+        return Err(detail.to_owned());
+    }
+    token_grant(&value)
 }
 
 #[derive(Debug, thiserror::Error)]

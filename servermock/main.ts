@@ -685,6 +685,80 @@ function mockUser(origin: string) {
   };
 }
 
+/** TV device-flow login, modeled for the offline dev loop. The mode picks
+ * the token endpoint's answer: `approve` (default) pends twice then issues
+ * tokens, `deny`/`expire` fail the attempt, `pending` never approves. */
+const MOCK_DEVICE_MODE = process.env.MOCK_DEVICE_MODE ?? "approve";
+let devicePolls = 0;
+
+function oauthJson(res: import("node:http").ServerResponse, status: number, body: unknown) {
+  res.statusCode = status;
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify(body));
+}
+
+function oauthDevice(res: import("node:http").ServerResponse, origin: string) {
+  devicePolls = 0;
+  oauthJson(res, 200, {
+    device_code: "mock-device-code",
+    user_code: "ABCDEF",
+    verification_uri: `${origin}/activate`,
+    expires_in: 600,
+    interval: 1,
+  });
+}
+
+function oauthToken(res: import("node:http").ServerResponse, body: string) {
+  const params = new URLSearchParams(body);
+  const grant = params.get("grant_type");
+  if (grant === "refresh_token") {
+    if (params.get("refresh_token") === "mock-tv-refresh") {
+      oauthJson(res, 200, {
+        access_token: "mock-tv-access",
+        refresh_token: "mock-tv-refresh",
+        expires_in: 3600,
+        token_type: "bearer",
+      });
+    } else {
+      oauthJson(res, 400, { error: "invalid_grant", message: "Invalid refresh token" });
+    }
+    return;
+  }
+  if (grant !== "urn:ietf:params:oauth:grant-type:device_code") {
+    oauthJson(res, 400, { error: "invalid_grant", message: "unsupported grant_type" });
+    return;
+  }
+  devicePolls += 1;
+  if (MOCK_DEVICE_MODE === "deny") {
+    oauthJson(res, 400, { error: "access_denied", message: "the user declined" });
+  } else if (MOCK_DEVICE_MODE === "expire") {
+    oauthJson(res, 400, { error: "expired_token", message: "the device code expired" });
+  } else if (MOCK_DEVICE_MODE === "pending" || devicePolls <= 2) {
+    oauthJson(res, 400, { error: "authorization_pending", message: "not yet authorized" });
+  } else {
+    oauthJson(res, 200, {
+      access_token: "mock-tv-access",
+      refresh_token: "mock-tv-refresh",
+      expires_in: 3600,
+      token_type: "bearer",
+    });
+  }
+}
+
+function oauthValidate(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) {
+  if (req.headers.authorization === "OAuth mock-tv-access") {
+    oauthJson(res, 200, {
+      client_id: "ue6666qo983tsx6so1t0vnawi233wa",
+      login: "mockuser",
+      user_id: "424242",
+      expires_in: 3600,
+      scopes: ["channel_read", "chat:read", "user_read"],
+    });
+  } else {
+    oauthJson(res, 401, { status: 401, message: "invalid access token" });
+  }
+}
+
 function gqlResponse(operation: string | undefined, variables: any, origin: string) {
   switch (operation) {
     case "UserByLogin": {
@@ -695,7 +769,19 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
     case "UsersByIds": {
       const ids = (variables?.ids ?? []) as string[];
       const user = mockUser(origin);
-      return { data: { users: ids.map((id) => (String(id) === user.id ? user : null)) } };
+      const account = {
+        ...user,
+        id: "424242",
+        login: "mockuser",
+        displayName: "Mock User",
+      };
+      return {
+        data: {
+          users: ids.map((id) =>
+            String(id) === "424242" ? account : String(id) === user.id ? user : null,
+          ),
+        },
+      };
     }
     case "PlaybackAccessToken":
       return {
@@ -719,6 +805,20 @@ const server = createServer(async (req, res) => {
   try {
     if (url.pathname === "/master.m3u8") {
       playlist(res, masterPlaylist(origin));
+      return;
+    }
+
+    // TV device-flow login for the daemon's `--debug` enrollment loop.
+    if (req.method === "POST" && url.pathname === "/oauth2/device") {
+      oauthDevice(res, origin);
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/oauth2/token") {
+      oauthToken(res, await readBody(req));
+      return;
+    }
+    if (url.pathname === "/oauth2/validate") {
+      oauthValidate(req, res);
       return;
     }
 

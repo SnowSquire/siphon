@@ -25,6 +25,8 @@ mod hermes;
 mod lane;
 #[allow(clippy::future_not_send)]
 mod logging;
+#[allow(clippy::future_not_send)]
+mod login;
 
 #[allow(dead_code, clippy::future_not_send)]
 mod metrics;

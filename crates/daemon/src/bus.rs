@@ -153,6 +153,7 @@ struct Coalescer {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     Config,
+    Auth,
     Conn,
     Pending,
     Channel(u64),
@@ -167,6 +168,7 @@ impl Key {
     fn of(update: &Update) -> Option<Self> {
         match update {
             Update::Config(_) => Some(Self::Config),
+            Update::Auth(_) => Some(Self::Auth),
             Update::Conn(_) => Some(Self::Conn),
             Update::Pending(_) => Some(Self::Pending),
             Update::ChannelUpsert(channel) => Some(Self::Channel(channel.id)),

@@ -1011,6 +1011,26 @@ impl App {
                     }
                 }
             }
+            Some("authenticateResponse") => {
+                let result = message["authenticateResponse"]["result"].as_str();
+                if result == Some("ok") {
+                    tracing::info!(
+                        target: "hermes",
+                        "authenticated with the TV access token"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "hermes",
+                        "authenticateResponse result={result:?}"
+                    );
+                    // The credential we just authenticated with was
+                    // rejected: it is dead for Hermes purposes, so take
+                    // the one-way transition to "log in again" (which
+                    // also drops this socket back to public-only).
+                    self.mark_login_again("Hermes authentication was rejected")
+                        .await;
+                }
+            }
             Some("keepalive") => {}
             Some("subscribeResponse") => {
                 let response = &message["subscribeResponse"];
@@ -1230,6 +1250,10 @@ impl App {
         if changed {
             self.reset_subscription_ids();
         }
+        // Authenticate before the subscription batch (the protocol's
+        // order): a fresh session is not authenticated yet, and the
+        // OAuth topics Stage 3 adds gate on this.
+        self.send_authenticate().await;
         self.resubscribe_all().await;
         // A fresh session owes a successful GQL baseline: live events alone
         // cannot refresh a title that went stale while we were away, and a
@@ -1307,6 +1331,7 @@ impl App {
             if changed {
                 self.reset_subscription_ids();
             }
+            self.send_authenticate().await;
             self.resubscribe_all().await;
             self.baseline = Baseline::Due { at: Instant::now() };
             self.maybe_baseline_refresh();
@@ -1875,7 +1900,7 @@ fn welcome_session_fields(welcome: &Value) -> (Option<String>, Option<String>) {
 /// Percent-encodes everything outside the RFC 3986 unreserved set, for the
 /// `lastMessageId` query value (envelope ids are already tame, but the
 /// encoding is the contract).
-fn percent_encode(value: &str) -> String {
+pub fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {

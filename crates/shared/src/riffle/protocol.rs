@@ -240,6 +240,52 @@ pub struct Channel {
 pub struct Account {
     pub login: String,
     pub user_id: u64,
+    /// The avatar cache content id, resolved at enrollment; `None` until
+    /// the account's picture has been fetched (or after an upgrade whose
+    /// older files never recorded one).
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+/// Where a TV device-flow login currently stands. This is state, not a
+/// request/response pair: a UI reconnecting mid-flow resumes showing the
+/// code from the snapshot alone.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginPhase {
+    /// No login in progress.
+    #[default]
+    Idle,
+    /// Waiting for the user to approve the code in their browser.
+    Pending {
+        /// The code the user types at the verification page, verbatim.
+        user_code: String,
+        /// Where the user approves the code.
+        verification_uri: String,
+        /// When the code stops being usable, ms since the unix epoch.
+        expires_at_ms: i64,
+    },
+    /// Approved; the daemon is exchanging and storing the credential.
+    Authorizing,
+    /// The attempt failed; the string is the user-readable reason.
+    Failed(String),
+}
+
+/// The daemon's login state as the UI renders it.
+///
+/// Who is signed in (the same identity the config caches, mirrored here
+/// so the row follows the credential rather than the file), where an
+/// enrollment stands, and whether the stored credential stopped working
+/// and wants a fresh login.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AuthView {
+    pub account: Option<Account>,
+    pub phase: LoginPhase,
+    /// The TV credential was rejected (revoked, rotated elsewhere, or
+    /// expired): signed out until the user logs in again. Fires once per
+    /// transition into this state, never per retry.
+    pub login_again: bool,
 }
 
 /// How the admin surface may be reached beyond the local pipe/socket.
@@ -602,6 +648,10 @@ pub struct Snapshot {
     pub logs: Vec<LogEntry>,
     pub error: Option<String>,
     pub update: Option<UpdateView>,
+    /// The login state. Defaulted so a snapshot from an older daemon (no
+    /// auth surface yet) still parses as signed out.
+    #[serde(default)]
+    pub auth: AuthView,
 }
 
 /// One entity-level change after a snapshot. Values are complete entities,
@@ -633,6 +683,9 @@ pub enum Update {
     Log(LogEntry),
     Error(Option<String>),
     Update(Option<UpdateView>),
+    /// The login state moved: enrollment started/progressed/finished, or
+    /// the credential stopped working.
+    Auth(AuthView),
 }
 
 /// Detail for one pipeline, including its recent segment ring.
@@ -665,6 +718,13 @@ pub enum Request {
         record: bool,
     },
     ClearError,
+    /// Start a TV device-flow login. Progress arrives as `Update::Auth`;
+    /// starting one while another runs is a no-op in the daemon.
+    LoginStart,
+    /// Abandon a login in progress. Stored credentials are untouched.
+    LoginCancel,
+    /// Sign out: clears the stored credential(s) and the cached account.
+    Logout,
     ApplyUpdate,
     /// Stop serving; `force` also disconnects the viewers. The recording
     /// monitor (if any) stays desired.

@@ -334,6 +334,7 @@ mod tests {
             account: Some(Account {
                 login: "alice".to_owned(),
                 user_id: 7,
+                avatar: Some("alice-avatar".to_owned()),
             }),
             ..Config::default()
         };
