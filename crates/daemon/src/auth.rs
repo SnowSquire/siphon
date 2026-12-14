@@ -1,15 +1,23 @@
-//! The Twitch token on disk: `auth.json` in the state directory.
+//! The Twitch tokens on disk: `auth.json` in the state directory. One file
+//! holds both credentials the daemon can hold:
 //!
-//! The value is the Twitch website's session bearer, sent as `OAuth <token>`.
-//! It is long-lived and has no refresh path, so there is nothing to store but
-//! the value itself; the login and user id that go with it are cached in
+//! - `token`: the Twitch website's session bearer, sent as `OAuth <token>`.
+//!   Long-lived, no refresh path. Used for Hermes `authenticate`, streak
+//!   reads, telemetry and playback-token requests.
+//! - `tvRefresh`: the TV device-flow refresh token, added in schema v2 for
+//!   the claim mutations the web client now gates behind an integrity token
+//!   (`notes/points-and-drops.md`). Absent in every v1 file.
+//!
+//! The login and user id that go with the web token are cached in
 //! `config.json` (`account`) because they are not secret and a few queries
 //! need the id.
 //!
-//! On Windows the value is wrapped with DPAPI, so a copy of the file taken to
-//! another machine — a backup, a roaming profile, a synced folder — is inert.
-//! `protection` records which wrapping was used, so an unreadable blob degrades
-//! to "no token" instead of a decrypt error nobody can explain.
+//! On Windows each value is wrapped with DPAPI individually (under the one
+//! file-wide `protection` flag), so a copy of the file taken to another
+//! machine is inert, and one unreadable blob degrades only its own
+//! credential to "absent". The v1 to v2 migration is additive: v1 files
+//! parse as v2 with `tvRefresh` absent, and the next save of either
+//! credential rewrites the file at v2.
 
 use std::path::PathBuf;
 
@@ -21,16 +29,18 @@ use crate::config::APP_ID;
 /// The file under the state directory.
 pub const FILE: &str = "auth.json";
 
-/// Current on-disk schema.
-const VERSION: u64 = 1;
+/// Current on-disk schema. v1 held only `token`; v2 adds `tvRefresh`.
+/// The migration is additive (the new field defaults absent on read), so a
+/// v1 file loads as v2 and is rewritten at v2 on the next save.
+const VERSION: u64 = 2;
 
-/// How the token is wrapped in the file.
+/// How the credentials are wrapped in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Protection {
     /// Base64 of a `CryptProtectData` blob.
     Dpapi,
-    /// The token itself, in a file the platform keeps at 0600.
+    /// The value itself, in a file the platform keeps at 0600.
     None,
 }
 
@@ -39,7 +49,12 @@ enum Protection {
 struct Stored {
     version: u64,
     protection: Protection,
+    /// The web session token. Empty in a TV-only file this build wrote.
     token: String,
+    /// The TV device-flow refresh token (v2). Wrapped independently of
+    /// `token` under the same file-wide `protection`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tv_refresh: Option<String>,
 }
 
 /// Where the token lives: per-machine state, never a roaming config directory.
@@ -48,55 +63,80 @@ pub fn path() -> PathBuf {
     siphon_shared::riffle::state_dir(APP_ID).join(FILE)
 }
 
-/// Reads the token, or `None` when there is no usable one.
+/// Reads both credentials, each `None` when there is no usable one.
 ///
-/// Missing, unreadable, unparseable, newer than this build, or a blob DPAPI
-/// refuses are all the same answer: ask for a new token. The daemon still
-/// starts and serves everything that does not need Twitch.
-#[must_use]
-pub fn load() -> Option<String> {
+/// Missing, unreadable, unparseable, or newer than this build are the same
+/// answer for both: ask for new credentials. A blob DPAPI refuses loses
+/// only its own credential. The daemon still starts and serves everything
+/// that does not need Twitch.
+fn load_both() -> (Option<String>, Option<String>) {
     let path = path();
     let stored: Stored = match siphon_shared::store::read(&path) {
         Ok(Some(stored)) => stored,
-        Ok(None) => return None,
+        Ok(None) => return (None, None),
         Err(error) => {
             tracing::info!(target: "auth", "no token: {error}");
-            return None;
+            return (None, None);
         }
     };
     if stored.version > VERSION {
         tracing::info!(target: "auth", "ignoring token file version {}", stored.version);
-        return None;
+        return (None, None);
     }
-    let token = match stored.protection {
-        Protection::None => stored.token,
-        Protection::Dpapi => decode(&stored.token)
+    let protection = stored.protection;
+    let tv_refresh = stored
+        .tv_refresh
+        .and_then(|value| unwrap(protection, value));
+    (unwrap(protection, stored.token), tv_refresh)
+}
+
+fn unwrap(protection: Protection, value: String) -> Option<String> {
+    let token = match protection {
+        Protection::None => value,
+        Protection::Dpapi => decode(&value)
             .and_then(|blob| unprotect(&blob))
             .and_then(|bytes| String::from_utf8(bytes).map_err(|_| StoreError::Undecodable))
             .inspect_err(|error| {
-                tracing::info!(target: "auth", "the stored token cannot be read: {error}");
+                tracing::info!(target: "auth", "a stored credential cannot be read: {error}");
             })
             .ok()?,
     };
     (!token.trim().is_empty()).then_some(token)
 }
 
-/// Writes the token, wrapping it with DPAPI where that exists.
+/// Reads the web session token, or `None` when there is no usable one.
+#[must_use]
+pub fn load() -> Option<String> {
+    load_both().0
+}
+
+/// Reads the TV device-flow refresh token, or `None` when none is stored.
+#[must_use]
+#[allow(dead_code)] // consumed by the points claim path (phase 1, not yet wired)
+pub fn load_tv_refresh() -> Option<String> {
+    load_both().1
+}
+
+/// Writes both credentials, wrapping each with DPAPI where that exists.
+/// An empty web token stores an empty field (a TV-only file); an absent
+/// TV refresh stays absent.
 ///
 /// A failure is returned so the caller can say so; a daemon that cannot write
-/// the token still runs with the one it was given.
-pub fn save(token: &str) -> Result<(), StoreError> {
-    let (protection, token) = match protect(token.as_bytes()) {
+/// a credential still runs with the one it was given.
+fn write(web: &str, tv_refresh: Option<&str>) -> Result<(), StoreError> {
+    let seal = |value: &str| match protect(value.as_bytes()) {
         Ok(blob) => (Protection::Dpapi, encode(&blob)),
         Err(error) => {
-            tracing::info!(target: "auth", "storing the token unwrapped: {error}");
-            (Protection::None, token.to_owned())
+            tracing::info!(target: "auth", "storing a credential unwrapped: {error}");
+            (Protection::None, value.to_owned())
         }
     };
+    let (protection, token) = seal(web);
     let stored = Stored {
         version: VERSION,
         protection,
         token,
+        tv_refresh: tv_refresh.map(|value| seal(value).1),
     };
     let path = path();
     if let Some(dir) = path.parent() {
@@ -105,8 +145,23 @@ pub fn save(token: &str) -> Result<(), StoreError> {
     siphon_shared::store::write(&path, &stored)?;
     #[cfg(unix)]
     restrict(&path).map_err(StoreError::Io)?;
-    tracing::info!(target: "auth", "stored the token at {}", path.display());
+    tracing::info!(target: "auth", "stored credentials at {}", path.display());
     Ok(())
+}
+
+/// Writes the web session token, preserving any stored TV refresh token.
+pub fn save(token: &str) -> Result<(), StoreError> {
+    let (_, tv_refresh) = load_both();
+    write(token, tv_refresh.as_deref())
+}
+
+/// Writes (or, given an empty value, clears) the TV refresh token,
+/// preserving any stored web session token.
+#[allow(dead_code)] // consumed by the TV device-flow enrollment (phase 1, not yet wired)
+pub fn save_tv_refresh(refresh: &str) -> Result<(), StoreError> {
+    let (web, _) = load_both();
+    let tv_refresh = (!refresh.trim().is_empty()).then_some(refresh);
+    write(web.as_deref().unwrap_or(""), tv_refresh)
 }
 
 /// The token an ad-hoc run (`play`, `record`) should use: the flag wins and is
@@ -365,10 +420,29 @@ mod tests {
             version: VERSION,
             protection: Protection::None,
             token: "abc123".to_owned(),
+            tv_refresh: Some("tv456".to_owned()),
         };
         let json = siphon_shared::store::to_json(&stored).expect("serialize");
         let read_back: Stored = sonic_rs::from_slice(json.as_bytes()).expect("parse");
         assert_eq!(read_back.token, "abc123");
+        assert_eq!(read_back.tv_refresh.as_deref(), Some("tv456"));
         assert_eq!(read_back.protection, Protection::None);
+        assert_eq!(
+            unwrap(read_back.protection, read_back.token),
+            Some("abc123".to_owned())
+        );
+    }
+
+    /// The v1→v2 migration is additive: a v1 file (no `tvRefresh` field)
+    /// parses under the v2 shape with the web token intact.
+    #[test]
+    fn a_v1_file_loads_as_v2_without_a_tv_credential() {
+        let v1 = br#"{"version":1,"protection":"none","token":"abc123"}"#;
+        let stored: Stored = sonic_rs::from_slice(v1).expect("parse v1");
+        assert_eq!(stored.tv_refresh, None);
+        assert_eq!(
+            unwrap(stored.protection, stored.token),
+            Some("abc123".to_owned())
+        );
     }
 }
