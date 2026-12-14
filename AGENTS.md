@@ -59,8 +59,18 @@ through `recordDir`; nothing records until a directory is configured.
   The flake is the only build system for Windows: the release
   workflow installs Nix and calls it, so there are no xwin/shaderc/libplacebo
   shell scripts to keep in sync. `notes/nix-build.md` has the pieces and pins.
-- Build/check: `cargo clippy -p daemon`, `cargo build -p daemon`
-- Lint: `cargo clippy -p daemon --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy` and `.#windows-clippy`, which reuse the dependency layer.
+- Build/check: `cargo clippy --workspace --all-targets`, `cargo build --workspace`
+- Lint: `cargo clippy --workspace --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy` and `.#windows-clippy`, which reuse the dependency layer.
+- **Always invoke cargo workspace-wide** (`--workspace --all-targets` for
+  check/clippy — `--all-targets` is what keeps `#[cfg(test)]` code linted;
+  plain `--workspace` for test/build; `--workspace --bin <name>` to build
+  one binary). Never
+  narrow to `-p <crate>`: each package subset resolves a different feature
+  unification (compio's features alone differ per crate), so every subset
+  builds its own fingerprinted copy of the shared dependencies and kache
+  misses on all of them. This is the same reason the Nix derivations build
+  `--workspace --bin …` rather than `-p …` (`nix/linux.nix`). Repeat
+  invocations must keep the identical shape to hit the cache.
 - Format: `cargo +nightly fmt` — `crates/daemon/rustfmt.toml` uses unstable options (import grouping/granularity, `reorder_impl_items`, LF) that stable `cargo fmt` silently ignores.
 - One-channel recorder: `siphon-daemon record <login> [variant] [--mode live|dvr|both]
   [--list] --output <dir>` — one variant, no config, no control plane. Without
@@ -72,16 +82,16 @@ through `recordDir`; nothing records until a directory is configured.
   The shipped binaries come from `nix build .#windows`, whose derivation sets
   `CARGO_PROFILE_RELEASE_LTO=fat` and `..._CODEGEN_UNITS=1`, so a Nix build is
   much slower than the local one and is worth backgrounding.
-- Tests: `cargo test -p daemon` (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
+- Tests: `cargo test --workspace` (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
 - Miri: `cargo +nightly miri test -p daemon` — the check for the arena's `unsafe` blocks; network tests are `cfg(not(miri))`.
 - Windows cross-check: `nix develop .#windows -c cargo clippy --workspace
   --all-targets` (or `nix build .#windows` for the payload). The shell exports
   the pinned MSVC CRT/SDK, `clang-cl`/`llvm-lib`/`lld-link`, libplacebo's prefix
   and `CARGO_BUILD_TARGET`, so no `--target` or hand-set environment is needed.
-  A plain `cargo check -p daemon --target x86_64-pc-windows-msvc` still works
-  against the global `~/.cargo/config.toml` + `~/.cache/xwin` setup. No Windows
-  machine is involved.
-- UI: `cargo run -p siphon-ui` (binary `siphon`, ZGUI + Vulkan WSI). It starts `siphon-daemon.exe` next to itself if the admin named pipe is not listening; the tray has Open / Restart service / Quit. `siphon.exe --restart-service` does the same process-level restart headlessly. There is no Windows service: the daemon is the UI's child and both die with the session, so nothing runs while the user is logged out and nothing may assume a clean shutdown.
+  A plain `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`
+  still works against the global `~/.cargo/config.toml` + `~/.cache/xwin`
+  setup. No Windows machine is involved.
+- UI: `cargo run --workspace --bin siphon` (binary `siphon`, ZGUI + Vulkan WSI). It starts `siphon-daemon.exe` next to itself if the admin named pipe is not listening; the tray has Open / Restart service / Quit. `siphon.exe --restart-service` does the same process-level restart headlessly. There is no Windows service: the daemon is the UI's child and both die with the session, so nothing runs while the user is logged out and nothing may assume a clean shutdown.
 - Dev iteration against Nix: the Rust builds are split by crane
   (`nix/windows.nix`, `nix/linux.nix`) into a dependency layer plus one
   derivation per binary, so editing a crate rebuilds that crate, not the ~500
@@ -96,8 +106,8 @@ through `recordDir`; nothing records until a directory is configured.
   `makensis` inside the derivation, producing the setup, the portable zip and
   the symbols zip in `result/`. `notes/windows-installer.md` has the NSIS
   contract; there is no packaging script any more.
-- UI check (native): `cargo clippy -p siphon-ui --all-targets` — the Linux present path builds against the system libplacebo through pkg-config (`LIBPLACEBO_SOURCE=system` is the default there). Run it for any UI change; it does not need Windows.
-- UI check (Windows target): `nix develop .#windows -c cargo clippy -p siphon-ui
+- UI check (native): `cargo clippy --workspace --all-targets` — the Linux present path builds against the system libplacebo through pkg-config (`LIBPLACEBO_SOURCE=system` is the default there). Run it for any UI change; it does not need Windows.
+- UI check (Windows target): `nix develop .#windows -c cargo clippy --workspace
   --all-targets`. The shell's libplacebo prefix is the one `nix/msvc.nix`
   builds, so there is no `win-prefix` under `~/Projects/Code/Libs` to rebuild
   when libplacebo or the Vulkan headers move: bump the pin in
@@ -120,8 +130,8 @@ playlists. The mock's Hermes socket is on its own port, so point the daemon at i
 with `SIPHON_HERMES_URL=ws://127.0.0.1:8001/v1`.
 
 1. In `servermock/`: `pnpm install`, then `pnpm dev` (`node --watch main.ts`). It needs the built fixtures in `captures/servermock/` (`pnpm run build:fixtures`; ~2.8 GB, gitignored — `SEGMENTS_DIR` points it elsewhere). `SPEED=8` by default (`SPEED=1` replays at real time); it ends with `#EXT-X-ENDLIST`, and `touch servermock/main.ts` restarts it from the top.
-2. `cargo run -p daemon -- daemon -d http://127.0.0.2:8000`; the pipeline starts on the mock's `stream-up`. A viewer still has nothing to draw with: the media lane pushes objects (`media/lane.rs`) — datagrams over QUIC, class-1 frames on the pipe — and the UI's `MediaReceiver` (`crates/ui/src/media.rs`) reassembles them into whole access units, but there is no decoder or player, so the end-to-end checks are the pipeline rows, the logs, the receiver's counters, the objects a test collects and whatever recording is enabled. The mock also serves a scripted IRC-over-WebSocket on `:8002` (`SIPHON_CHAT_URL=ws://127.0.0.1:8002/`) and replays pin/prediction/poll Hermes topics, so the Watch dock's chat path is exercisable against it.
-3. `cargo run -p siphon-ui` opens the Siphon window against the running daemon; it starts one when the admin port is idle.
+2. `cargo run --workspace --bin siphon-daemon -- daemon -d http://127.0.0.2:8000`; the pipeline starts on the mock's `stream-up`. A viewer still has nothing to draw with: the media lane pushes objects (`media/lane.rs`) — datagrams over QUIC, class-1 frames on the pipe — and the UI's `MediaReceiver` (`crates/ui/src/media.rs`) reassembles them into whole access units, but there is no decoder or player, so the end-to-end checks are the pipeline rows, the logs, the receiver's counters, the objects a test collects and whatever recording is enabled. The mock also serves a scripted IRC-over-WebSocket on `:8002` (`SIPHON_CHAT_URL=ws://127.0.0.1:8002/`) and replays pin/prediction/poll Hermes topics, so the Watch dock's chat path is exercisable against it.
+3. `cargo run --workspace --bin siphon` opens the Siphon window against the running daemon; it starts one when the admin port is idle.
 
 ## Worktrees
 
