@@ -868,6 +868,10 @@ pub const SHEET: &str = css!(
     gap: 14px;
     flex: none;
     align-items: flex-start;
+    /* The row centers this box (switch + caption) on the Watch button;
+       the top margin re-centers on the switch track itself, dropping it
+       by half the caption block once flex centering is accounted for. */
+    margin-top: 16px;
 }
 .toggle-unit {
     display: flex;
