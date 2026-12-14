@@ -19,6 +19,7 @@
 //! is fed whole and nothing spans a call.
 
 use siphon_shared::riffle::AudioConfig;
+use siphon_shared::riffle::StreamConfig;
 use siphon_shared::riffle::VideoCodec;
 use siphon_shared::riffle::VideoConfig;
 
@@ -224,6 +225,17 @@ impl Init {
     pub fn audio(&self) -> Option<&TrackInfo> {
         self.tracks.iter().find(|track| track.audio().is_some())
     }
+
+    /// Both track configs in the Riffle `StreamConfig` shape, as a sink
+    /// (the media lane) sends them to its client. Unlike MPEG-TS there is
+    /// nothing to wait for: the init segment carries both records whole.
+    #[must_use]
+    pub fn stream_config(&self) -> StreamConfig {
+        StreamConfig {
+            video: self.video().and_then(TrackInfo::video).cloned(),
+            audio: self.audio().and_then(TrackInfo::audio).cloned(),
+        }
+    }
 }
 
 /// The fMP4 demuxer: an init segment's tracks plus the clock that continues
@@ -242,6 +254,13 @@ impl Fmp4Demuxer {
             next_dts: vec![0; init.tracks.len()],
             init,
         }
+    }
+
+    /// The init segment's configs in the Riffle shape; see
+    /// [`Init::stream_config`].
+    #[must_use]
+    pub fn stream_config(&self) -> StreamConfig {
+        self.init.stream_config()
     }
 
     /// Demux one complete media segment, appending its samples to `store`.

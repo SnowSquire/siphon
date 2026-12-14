@@ -45,7 +45,10 @@ use futures_util::future::Either;
 use futures_util::future::select;
 use futures_util::pin_mut;
 use siphon_shared::riffle::Class;
+use siphon_shared::riffle::ServerMessage;
+use siphon_shared::riffle::StreamConfig;
 use siphon_shared::riffle::StreamKey;
+use siphon_shared::riffle::Update;
 use siphon_shared::riffle::codec;
 use siphon_shared::riffle::object::DATAGRAM_HEADER;
 use siphon_shared::riffle::quic::Datagrams;
@@ -576,6 +579,51 @@ impl Drop for ProducerHandle {
     }
 }
 
+/// Where a lane's codec configuration goes: the owning connection's outbound
+/// buffer, as a control update, with the loop woken to write it.
+///
+/// This is the one place a producer speaks on the control plane, and it
+/// speaks rarely — once per configuration. Encoding straight into `out`
+/// (rather than posting to the loop) is what orders the config ahead of the
+/// same segment's media frames on the pipe, whose sender appends to the same
+/// buffer. On QUIC the bytes leave on the control stream the loop writes
+/// from that buffer, while the objects ride datagrams, so the two can still
+/// pass each other; the client holds a lane's access units until its config
+/// arrives, which is what makes the reorder harmless.
+pub struct ConfigSink {
+    out: Outbound,
+    wake: Rc<PipeSignal>,
+    key: StreamKey,
+    lane: u16,
+}
+
+impl ConfigSink {
+    /// A sink for `key`'s lane, stamping objects under the 16-bit form of
+    /// `lane` — the same reduction the packer makes.
+    pub fn new(out: Outbound, wake: Rc<PipeSignal>, key: StreamKey, lane: u64) -> Self {
+        Self {
+            out,
+            wake,
+            key,
+            lane: u16::try_from(lane).unwrap_or(u16::MAX),
+        }
+    }
+
+    /// Queues one configuration for the client and wakes the loop to write
+    /// it. A failure to encode means the connection is dying, which the
+    /// loop's own write path reports; there is nothing to retry.
+    fn send(&self, config: &StreamConfig) {
+        let message = ServerMessage::Update(Update::StreamConfig {
+            key: self.key.clone(),
+            lane: self.lane,
+            config: config.clone(),
+        });
+        if codec::encode(&message, &mut self.out.borrow_mut()).is_ok() {
+            self.wake.signal();
+        }
+    }
+}
+
 /// The ceiling on how long a paused producer sleeps before it re-checks the
 /// push rule.
 ///
@@ -647,6 +695,14 @@ pub struct LaneProducer<S: Sink> {
     stop: kanal::AsyncReceiver<()>,
 
     demux: Demux,
+    /// Where codec configurations go, or `None` in the tests that collect
+    /// datagrams without a connection behind them.
+    config: Option<ConfigSink>,
+    /// The last configuration sent, so a segment that changes nothing sends
+    /// nothing. Cleared wherever the demuxer is reset, so a discontinuity
+    /// re-sends even an unchanged config: the re-send is the client's cue
+    /// to flush and reopen.
+    sent_config: Option<StreamConfig>,
     /// A seek's start, until the segment that holds its keyframe arrives.
     start: Option<Start>,
 
@@ -678,6 +734,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         consumer: LaneConsumer,
         sink: Rc<S>,
         lane: u64,
+        config: Option<ConfigSink>,
     ) -> Option<ProducerHandle> {
         // A lane at the live edge wants what is published from now on: anything
         // older is either already at the client or superseded. A lane that is
@@ -700,6 +757,8 @@ impl<S: Sink + 'static> LaneProducer<S> {
             sink,
             stop: stop_rx.to_async(),
             demux: Demux::default(),
+            config,
+            sent_config: None,
             start,
             packer: Packer::for_lane(lane_id, lane.wrapping_mul(LANE_ID_SPAN), budget),
             segment: Vec::new(),
@@ -744,8 +803,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     }
                 }
                 SegmentMessage::Discontinuity() => {
-                    // The timelines restart, so the anchors are stale.
+                    // The timelines restart, so the anchors are stale — and
+                    // the client must reopen its decoders on the next
+                    // segment, so the configuration is sent again even if
+                    // it comes back identical.
                     self.demux.reset();
+                    self.sent_config = None;
                 }
                 // A prefetch pointer, an ad marker and a control-plane seek
                 // carry no media this producer owns.
@@ -784,8 +847,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
         let bytes = std::mem::take(&mut self.segment);
         debug!(bytes = bytes.len(), "media: init segment");
         // The sample-entry framing and the codec records are in the init
-        // segment, so any source built before it is stale.
+        // segment, so any source built before it is stale. The next segment
+        // re-sends its configuration, new records or not.
         self.demux.set_init(bytes);
+        self.sent_config = None;
     }
 
     /// Demuxes one segment and feeds its access units. `false` ends the lane.
@@ -807,7 +872,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
         if self.demux.source.as_ref().map(SegmentSource::container) != Some(container) {
             let init = self.demux.init.as_deref();
             match SegmentSource::new(container, init) {
-                Ok(source) => self.demux.set_source(source),
+                Ok(source) => {
+                    self.demux.set_source(source);
+                    self.sent_config = None;
+                }
                 Err(error) => {
                     warn!(%error, "media: cannot demux this segment");
                     return true;
@@ -821,6 +889,20 @@ impl<S: Sink + 'static> LaneProducer<S> {
             warn!(%error, "media: segment refused");
             self.demux.restore(source);
             return true;
+        }
+        // The configuration this segment proved, sent before its access
+        // units are offered. A source that knows neither track yet (the
+        // first TS segment before its parameter sets) sends nothing, and
+        // the units it still offers are held by the client until the
+        // segment that completes the config.
+        let config = source.stream_config();
+        if (config.video.is_some() || config.audio.is_some())
+            && self.sent_config.as_ref() != Some(&config)
+        {
+            if let Some(sink) = &self.config {
+                sink.send(&config);
+            }
+            self.sent_config = Some(config);
         }
         // The carrier's budget is per path and moves with PMTU discovery, so it
         // is read here rather than once for the life of the connection. The
@@ -1044,8 +1126,11 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
 
+    use siphon_shared::riffle::FrameDecoder;
     use siphon_shared::riffle::PlaybackPosition;
     use siphon_shared::riffle::StreamPlayback;
+    use siphon_shared::riffle::VideoCodec;
+    use siphon_shared::riffle::codec::FrameClass;
     use siphon_shared::riffle::object::Object;
 
     use super::*;
@@ -1150,6 +1235,9 @@ mod tests {
         slot: kanal::Sender<ConsumerRegistration>,
         registrations: kanal::Receiver<ConsumerRegistration>,
         arena: Rc<ArenaSet>,
+        /// The connection outbound buffer the producers' config sinks write
+        /// to, so a test can read the control frames back.
+        config_out: Rc<RefCell<Vec<u8>>>,
     }
 
     impl Harness {
@@ -1177,8 +1265,22 @@ mod tests {
                 wake: ConsumerWake::new(),
             };
             let collector = Collector::with_budget(budget);
-            let producer = LaneProducer::spawn(key, handle, consumer, Rc::clone(&collector), 0)
-                .expect("the producer registers");
+            let config_out: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
+            let config = ConfigSink::new(
+                Rc::clone(&config_out),
+                Rc::new(PipeSignal::default()),
+                key.clone(),
+                3,
+            );
+            let producer = LaneProducer::spawn(
+                key,
+                handle,
+                consumer,
+                Rc::clone(&collector),
+                0,
+                Some(config),
+            )
+            .expect("the producer registers");
             let registration = registrations
                 .try_recv()
                 .expect("the registration is queued")
@@ -1191,7 +1293,27 @@ mod tests {
                 slot,
                 registrations,
                 arena: Rc::new(ArenaSet::new()),
+                config_out,
             }
+        }
+
+        /// The configurations the producers sent, decoded from the buffer
+        /// their sinks wrote: `(lane, config)` per control frame.
+        fn sent_configs(&self) -> Vec<(u16, StreamConfig)> {
+            let mut decoder = FrameDecoder::new();
+            decoder.push(&self.config_out.borrow());
+            let mut found = Vec::new();
+            while let Some(frame) = decoder.next_frame().expect("whole frames") {
+                if frame.class() != FrameClass::Control {
+                    continue;
+                }
+                if let Ok(ServerMessage::Update(Update::StreamConfig { lane, config, .. })) =
+                    codec::decode::<ServerMessage>(frame.payload())
+                {
+                    found.push((lane, config));
+                }
+            }
+            found
         }
 
         fn handle(&self) -> LaneHandle {
@@ -1228,9 +1350,21 @@ mod tests {
                 slot: self.slot.clone(),
                 wake: ConsumerWake::new(),
             };
-            let producer =
-                LaneProducer::spawn(key, handle, consumer, Rc::clone(&self.collector), 0)
-                    .expect("the producer registers again");
+            let config = ConfigSink::new(
+                Rc::clone(&self.config_out),
+                Rc::new(PipeSignal::default()),
+                key.clone(),
+                3,
+            );
+            let producer = LaneProducer::spawn(
+                key,
+                handle,
+                consumer,
+                Rc::clone(&self.collector),
+                0,
+                Some(config),
+            )
+            .expect("the producer registers again");
             let registration = self
                 .registrations
                 .try_recv()
@@ -1350,6 +1484,46 @@ mod tests {
             assert!(view.dropped_video > 0);
             assert!(view.recovering, "a video drop now is a smear now");
             assert_eq!(view.buffered_ahead_ms, 0, "nothing was pushed");
+            harness.stop();
+        });
+    }
+
+    /// The configuration rides the control queue ahead of the segment that
+    /// proved it, once — and a discontinuity sends it again, unchanged or
+    /// not, because the re-send is the client's cue to reopen its decoders.
+    #[test]
+    fn the_producer_sends_each_configuration_once() {
+        let Some(bytes) = ts_fixture() else {
+            println!("captures/ is absent; skipping the lane config test");
+            return;
+        };
+        let runtime = compio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let mut harness = Harness::new(0, 1.0, 30_000, 1_182);
+            harness.segment(&bytes);
+            until(|| harness.collector.count() > 0).await;
+            until(|| !harness.sent_configs().is_empty()).await;
+            let configs = harness.sent_configs();
+            assert_eq!(configs.len(), 1, "one configuration for the first segment");
+            let (lane, config) = &configs[0];
+            assert_eq!(*lane, 3, "the number the objects' headers carry");
+            let video = config.video.as_ref().expect("the TS fixture has video");
+            assert_eq!(video.codec, VideoCodec::H264);
+            assert_eq!(video.timescale, 90_000);
+            assert!(video.width > 0 && video.height > 0);
+            assert!(config.audio.is_some(), "and its AAC configuration");
+
+            // A second segment proves nothing new, so sends nothing.
+            harness.segment_at(&bytes, 2, 2_000);
+            compio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(harness.sent_configs().len(), 1);
+
+            // A discontinuity restarts the timelines: the same configuration
+            // is sent again.
+            let _ = harness.feed.try_send(SegmentMessage::Discontinuity());
+            harness.segment_at(&bytes, 3, 4_000);
+            until(|| harness.sent_configs().len() == 2).await;
+            assert_eq!(harness.sent_configs()[1].1, *config);
             harness.stop();
         });
     }

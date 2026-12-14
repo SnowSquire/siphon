@@ -42,6 +42,7 @@
 //! guessed. The segment itself is validated before it is demuxed, so a
 //! truncated buffer is an [`Error`] rather than a silently partial yield.
 
+use siphon_shared::riffle::StreamConfig;
 use siphon_shared::riffle::fragment_count;
 use siphon_shared::riffle::object::Class;
 use siphon_shared::riffle::object::DATAGRAM_HEADER;
@@ -281,6 +282,19 @@ impl SegmentSource {
             }
         }
         Ok(())
+    }
+
+    /// The codec configurations this source currently knows, in the Riffle
+    /// shape a sink is configured with. Either track may still be `None`:
+    /// MPEG-TS knows its video only once SPS/PPS have been parsed and its
+    /// audio only from the first ADTS header, while fMP4 knows both from
+    /// the init segment it was built with.
+    #[must_use]
+    pub fn stream_config(&self) -> StreamConfig {
+        match &self.inner {
+            Inner::Ts { demuxer } => demuxer.stream_config(),
+            Inner::Fmp4 { demuxer } => demuxer.stream_config(),
+        }
     }
 
     /// The last video keyframe at or before `target_ms`, on the broadcast

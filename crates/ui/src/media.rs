@@ -29,9 +29,11 @@
 //!
 //! There is no decoder or player yet: [`run`] is the network task, and the
 //! counters plus the last delivered unit's lane and `pts` are the surface a
-//! view can read. The bytes are handed to a [`Sink`] only for the length of the
-//! call, so a future decoder can copy them into a packet without this module
-//! growing a per-access-unit allocation.
+//! view can read. The production sink is [`FeedSink`]: it copies each unit
+//! into an owned [`Packet`] and hands it to the decoder on a channel, but
+//! only once the lane's `StreamConfig` has arrived — on QUIC the control
+//! stream and the datagrams can overtake each other, so units that beat
+//! their config are held (bounded) and flushed behind it.
 
 // The datagram handle and the receiver are `!Send` by design: compio runs the
 // whole worker on one thread. This is the same deliberate exception `riffle`
@@ -39,11 +41,13 @@
 #![allow(clippy::future_not_send)]
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::time::Duration;
 use std::time::Instant;
 
 use siphon_shared::riffle::Class;
 use siphon_shared::riffle::Flags;
+use siphon_shared::riffle::StreamConfig;
 use siphon_shared::riffle::codec::RiffleFrame;
 use siphon_shared::riffle::object::Object;
 use siphon_shared::riffle::object::TIMESTAMP_PREFIX;
@@ -79,8 +83,8 @@ fn slot(class: Class) -> usize {
 }
 
 /// One reassembled access unit, borrowed for the length of [`Sink::deliver`].
-// The production sink is `()` until there is a decoder, so no field is read
-// yet; this is the contract a real sink receives, not internal state.
+// No field is read by the unit sink below; this is the contract a real sink
+// receives, not internal state.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct AccessUnit<'a> {
@@ -100,12 +104,214 @@ pub struct AccessUnit<'a> {
 /// can take its reassembly buffer back when the sink returns.
 pub trait Sink {
     fn deliver(&mut self, unit: AccessUnit<'_>);
+
+    /// Units dropped after reassembly because the sink would not take them,
+    /// by class. Zero for a sink that takes everything.
+    fn feed_dropped(&self, _class: Class) -> u64 {
+        0
+    }
 }
 
-/// The production sink until there is a decoder: nothing consumes the bytes,
-/// but the counters and the last unit still describe what arrived.
+/// The sink that counts without consuming: the tests' starting point, and
+/// what a receiver with no decoder attached would use. `run` uses
+/// [`FeedSink`].
 impl Sink for () {
     fn deliver(&mut self, _unit: AccessUnit<'_>) {}
+}
+
+/// One access unit, owned: the copy [`FeedSink`] makes before handing a unit
+/// to the decoder, because the unit only borrows the reassembler's buffer
+/// for the length of the call.
+// Unread until the decoder lands; this is the handoff contract, not state.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct Packet {
+    pub lane: u16,
+    pub class: Class,
+    pub pts: i64,
+    pub dts: i64,
+    pub keyframe: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// What the media task hands the decoder: a lane's configuration and its
+/// packets, in the order the lane produced them. A second `Config` for a
+/// lane (a discontinuity, a new init segment) means flush and reopen;
+/// the packets that follow it belong to the new configuration.
+// Unread until the decoder lands; see `Packet`.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum FeedMsg {
+    Config { lane: u16, config: StreamConfig },
+    Packet(Packet),
+}
+
+/// How many packets may wait for a lane's config, and how many bytes: the
+/// config normally lands inside the first segment, so this is a bound on a
+/// lost control frame, not a buffer anyone plays from.
+const PENDING_PACKETS: usize = 256;
+const PENDING_BYTES: usize = 32 * 1024 * 1024;
+
+/// One lane's feed state: whether its config has been forwarded, and what is
+/// held behind it.
+#[derive(Default)]
+struct LaneFeed {
+    configured: bool,
+    pending: VecDeque<Packet>,
+    pending_bytes: usize,
+}
+
+impl LaneFeed {
+    /// Whether one more packet fits under the pending bounds.
+    fn has_room(&self, bytes: usize) -> bool {
+        self.pending.len() < PENDING_PACKETS
+            && self.pending_bytes.saturating_add(bytes) <= PENDING_BYTES
+    }
+
+    /// Drops the oldest video packet, if one is held, and returns its bytes
+    /// to the budget. Audio is never the one evicted for video's sake; the
+    /// caller decides whether the newcomer is worth the eviction.
+    fn evict_video(&mut self) -> bool {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|packet| packet.class == Class::Video)
+        else {
+            return false;
+        };
+        let evicted = self
+            .pending
+            .remove(index)
+            .expect("the position was just found");
+        self.pending_bytes = self.pending_bytes.saturating_sub(evicted.bytes.len());
+        true
+    }
+}
+
+/// The production sink: completed access units, copied into [`Packet`]s and
+/// forwarded to the decoder — but per lane, only behind that lane's
+/// configuration.
+///
+/// The send never blocks: this sink runs on the RPC worker's compio thread,
+/// and a blocking send there is a deadlock, not backpressure. A full channel
+/// drops the unit and counts it, audio and video alike; the decoder's queue
+/// is sized so that means it has already fallen behind past saving.
+pub struct FeedSink {
+    tx: kanal::Sender<FeedMsg>,
+    lanes: HashMap<u16, LaneFeed>,
+    dropped_video: u64,
+    dropped_audio: u64,
+}
+
+impl FeedSink {
+    #[must_use]
+    pub fn new(tx: kanal::Sender<FeedMsg>) -> Self {
+        Self {
+            tx,
+            lanes: HashMap::new(),
+            dropped_video: 0,
+            dropped_audio: 0,
+        }
+    }
+
+    /// Packets dropped because the feed would not take them, by class.
+    #[must_use]
+    pub const fn dropped(&self, class: Class) -> u64 {
+        match class {
+            Class::Video => self.dropped_video,
+            _ => self.dropped_audio,
+        }
+    }
+
+    const fn note_dropped(&mut self, class: Class) {
+        match class {
+            Class::Video => self.dropped_video = self.dropped_video.saturating_add(1),
+            _ => self.dropped_audio = self.dropped_audio.saturating_add(1),
+        }
+    }
+
+    /// Forwards one packet now, or counts it dropped when the feed is full
+    /// or gone.
+    fn forward(&mut self, packet: Packet) {
+        let class = packet.class;
+        match self.tx.try_send(FeedMsg::Packet(packet)) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => self.note_dropped(class),
+        }
+    }
+
+    /// A lane's configuration arrived: forward it, then everything held
+    /// behind it, in order. Called by [`run`] as control updates arrive; a
+    /// re-sent config (unchanged) forwards again, which is the flush cue.
+    pub fn set_config(&mut self, lane: u16, config: StreamConfig) {
+        // The config itself must not be lost to a full feed: it is tiny and
+        // rare, and without it every later packet queues behind a config
+        // that will never re-arrive. There is no honest non-blocking retry,
+        // so a failure here is logged and the packets behind it still go —
+        // the decoder treats a packet for an unconfigured lane as an error
+        // to count, never as bytes to configure from.
+        if self.tx.try_send(FeedMsg::Config { lane, config }).is_err() {
+            tracing::warn!(target: "media", lane, "feed closed before a lane config could be sent");
+        }
+        let pending = {
+            let feed = self.lanes.entry(lane).or_default();
+            feed.configured = true;
+            feed.pending_bytes = 0;
+            std::mem::take(&mut feed.pending)
+        };
+        for packet in pending {
+            self.forward(packet);
+        }
+    }
+}
+
+impl Sink for FeedSink {
+    fn feed_dropped(&self, class: Class) -> u64 {
+        self.dropped(class)
+    }
+
+    fn deliver(&mut self, unit: AccessUnit<'_>) {
+        let packet = Packet {
+            lane: unit.lane,
+            class: unit.class,
+            pts: unit.pts,
+            dts: unit.dts,
+            keyframe: unit.keyframe,
+            bytes: unit.bytes.to_vec(),
+        };
+        let configured = self
+            .lanes
+            .get(&packet.lane)
+            .is_some_and(|feed| feed.configured);
+        if configured {
+            self.forward(packet);
+            return;
+        }
+        // Behind the config: hold, evicting the oldest video packet for an
+        // audio frame but never the other way round — a held keyframe is
+        // worth more than the newest non-keyframe, and audio is short and
+        // clock-bearing besides. The counters are written as fields here,
+        // not through `note_dropped`, because the lane entry borrows
+        // `self.lanes` and a method call would borrow all of `self`.
+        let feed = self.lanes.entry(packet.lane).or_default();
+        if !feed.has_room(packet.bytes.len()) {
+            if packet.class == Class::Audio && feed.evict_video() {
+                self.dropped_video = self.dropped_video.saturating_add(1);
+            } else {
+                match packet.class {
+                    Class::Video => {
+                        self.dropped_video = self.dropped_video.saturating_add(1);
+                    }
+                    _ => {
+                        self.dropped_audio = self.dropped_audio.saturating_add(1);
+                    }
+                }
+                return;
+            }
+        }
+        feed.pending_bytes = feed.pending_bytes.saturating_add(packet.bytes.len());
+        feed.pending.push_back(packet);
+    }
 }
 
 /// What the window can show of the receive side.
@@ -117,6 +323,11 @@ pub struct MediaView {
     pub dropped_audio: u64,
     pub dropped_control: u64,
     pub dropped_blob: u64,
+    /// Units the receiver completed but the feed to the decoder would not
+    /// take (full, or held past the pending bound awaiting a config).
+    /// Separate from the reassembly drops above: these arrived whole.
+    pub dropped_feed_video: u64,
+    pub dropped_feed_audio: u64,
     /// How long ago the last whole-object drop happened.
     pub last_drop_age_ms: Option<u64>,
     /// The lane of the last delivered access unit.
@@ -156,6 +367,9 @@ impl MediaStats {
             dropped_audio: self.dropped(Class::Audio),
             dropped_control: self.dropped(Class::Control),
             dropped_blob: self.dropped(Class::Blob),
+            // The sink's own drops are merged in by `MediaReceiver::view`.
+            dropped_feed_video: 0,
+            dropped_feed_audio: 0,
             last_drop_age_ms: self.last_drop.map(|at| {
                 u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
             }),
@@ -300,7 +514,16 @@ impl<S: Sink> MediaReceiver<S> {
 
     #[must_use]
     pub fn view(&self, now: Instant) -> MediaView {
-        self.stats.view(now)
+        let mut view = self.stats.view(now);
+        view.dropped_feed_video = self.sink.feed_dropped(Class::Video);
+        view.dropped_feed_audio = self.sink.feed_dropped(Class::Audio);
+        view
+    }
+
+    /// The sink, for the task that owns the receiver to configure it (a
+    /// lane's config arriving out of band of the object stream).
+    pub const fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
     }
 
     /// Feeds one object in its datagram form: a QUIC datagram, or the payload
@@ -475,8 +698,19 @@ async fn arrive(source: &Source) -> Arrival {
 /// Reads objects from either carrier until the connection closes, then reports
 /// the final counters. Runs on the RPC worker's compio thread, never the frame
 /// loop.
-pub async fn run(source: Source, events: kanal::Sender<UiEvent>) {
-    let mut receiver = MediaReceiver::new(());
+///
+/// `config`s is where the connection loop posts each lane's `StreamConfig`
+/// as the control stream delivers it: on QUIC it can arrive after the first
+/// datagrams of the lane it configures, and the sink holds those packets
+/// until it lands. `feed` is where completed, configured packets go to the
+/// decoder.
+pub async fn run(
+    source: Source,
+    events: kanal::Sender<UiEvent>,
+    feed: kanal::Sender<FeedMsg>,
+    configs: kanal::Receiver<(u16, StreamConfig)>,
+) {
+    let mut receiver = MediaReceiver::new(FeedSink::new(feed));
     let mut last_report = Instant::now();
     loop {
         match arrive(&source).await {
@@ -484,6 +718,12 @@ pub async fn run(source: Source, events: kanal::Sender<UiEvent>) {
             Arrival::Frame(frame) => receiver.push(frame.payload(), Instant::now()),
             Arrival::Closed => break,
             Arrival::Idle => receiver.expire(Instant::now()),
+        }
+        // Checked every pass, not only on idle: a config that lands a
+        // segment behind its packets is the normal QUIC case, and the tick
+        // alone would hold a whole segment for up to 100 ms.
+        while let Ok(Some((lane, config))) = configs.try_recv() {
+            receiver.sink_mut().set_config(lane, config);
         }
         let now = Instant::now();
         if now.saturating_duration_since(last_report) >= REPORT_INTERVAL {
@@ -784,5 +1024,110 @@ mod tests {
         receiver.expire(now + REASSEMBLY_DEADLINE);
         assert_eq!(receiver.stats.dropped(Class::Video), 1);
         assert_eq!(receiver.sink.units.len(), 0, "no partial is delivered");
+    }
+
+    fn test_config() -> StreamConfig {
+        use siphon_shared::riffle::VideoCodec;
+        use siphon_shared::riffle::VideoConfig;
+
+        StreamConfig {
+            video: Some(VideoConfig {
+                codec: VideoCodec::H264,
+                extradata: vec![1, 2, 3],
+                timescale: 90_000,
+                width: 1920,
+                height: 1080,
+            }),
+            audio: None,
+        }
+    }
+
+    /// A receiver feeding a real channel, with a capacity a test can fill.
+    fn feed_receiver(cap: usize) -> (MediaReceiver<FeedSink>, kanal::Receiver<FeedMsg>) {
+        let (tx, rx) = kanal::bounded(cap);
+        (MediaReceiver::new(FeedSink::new(tx)), rx)
+    }
+
+    fn next_feed(rx: &kanal::Receiver<FeedMsg>) -> Option<FeedMsg> {
+        rx.try_recv().expect("the feed channel is open")
+    }
+
+    #[test]
+    fn packets_wait_for_the_config_then_flush_behind_it_in_order() {
+        let now = Instant::now();
+        let (mut receiver, rx) = feed_receiver(8);
+        for datagram in fragments(4, Class::Video, 9, (90_001, 89_999), true, &[0xAB; 40], 100) {
+            receiver.push(&datagram, now);
+        }
+        assert_eq!(receiver.stats.delivered(), 1, "reassembled, but held");
+        assert!(
+            next_feed(&rx).is_none(),
+            "nothing reaches the decoder unconfigured"
+        );
+
+        receiver.sink_mut().set_config(4, test_config());
+        match next_feed(&rx) {
+            Some(FeedMsg::Config { lane, config }) => {
+                assert_eq!(lane, 4);
+                assert_eq!(config.video.expect("configured").width, 1920);
+            }
+            other => panic!("the config comes first, got {other:?}"),
+        }
+        match next_feed(&rx) {
+            Some(FeedMsg::Packet(packet)) => {
+                assert_eq!(packet.lane, 4);
+                assert_eq!(packet.pts, 90_001);
+                assert!(packet.keyframe);
+                assert_eq!(packet.bytes, vec![0xAB; 40]);
+            }
+            other => panic!("then the held packet, got {other:?}"),
+        }
+        assert!(next_feed(&rx).is_none());
+    }
+
+    #[test]
+    fn a_configured_lane_forwards_immediately_while_another_still_waits() {
+        let now = Instant::now();
+        let (mut receiver, rx) = feed_receiver(8);
+        receiver.sink_mut().set_config(1, test_config());
+        for datagram in fragments(2, Class::Video, 1, (5, 5), true, &[0x01; 10], 100) {
+            receiver.push(&datagram, now);
+        }
+        for datagram in fragments(1, Class::Audio, 1, (6, 6), false, &[0x02; 10], 100) {
+            receiver.push(&datagram, now);
+        }
+        match next_feed(&rx) {
+            Some(FeedMsg::Config { lane: 1, .. }) => {}
+            other => panic!("lane 1's config, got {other:?}"),
+        }
+        match next_feed(&rx) {
+            Some(FeedMsg::Packet(packet)) => {
+                assert_eq!(packet.lane, 1, "the configured lane forwards at once");
+                assert_eq!(packet.class, Class::Audio);
+            }
+            other => panic!("lane 1's packet, got {other:?}"),
+        }
+        assert!(
+            next_feed(&rx).is_none(),
+            "lane 2 is still held for its config"
+        );
+        assert_eq!(receiver.view(now).dropped_feed_video, 0);
+    }
+
+    #[test]
+    fn a_full_feed_drops_and_counts_instead_of_blocking() {
+        let now = Instant::now();
+        // One slot: the config takes it, and the packet behind it has nowhere
+        // to go. The sink runs on the compio thread, so it must drop, never
+        // wait — and count what it dropped.
+        let (mut receiver, _rx) = feed_receiver(1);
+        receiver.sink_mut().set_config(1, test_config());
+        for datagram in fragments(1, Class::Video, 1, (7, 7), true, &[0x03; 10], 100) {
+            receiver.push(&datagram, now);
+        }
+        let view = receiver.view(now);
+        assert_eq!(view.dropped_feed_video, 1);
+        assert_eq!(view.dropped_feed_audio, 0);
+        assert_eq!(view.delivered, 1, "reassembled whole, dropped at the feed");
     }
 }

@@ -1537,7 +1537,13 @@ impl App {
                     "the pipeline has no scheduler left".to_owned(),
                 ));
             };
-            if !conn.start_lane(key.clone(), handle, consumer, Rc::new(media)) {
+            if !conn.start_lane(
+                key.clone(),
+                handle,
+                consumer,
+                Rc::new(media),
+                Rc::clone(&self.media_wake),
+            ) {
                 conn.lanes.remove(&key);
                 self.registry.detach(&key);
                 return Err(RpcError::Failed(
@@ -1655,7 +1661,13 @@ impl App {
                 "the pipeline has no scheduler left".to_owned(),
             ));
         };
-        if !conn.start_lane(key.clone(), handle, consumer, Rc::new(media)) {
+        if !conn.start_lane(
+            key.clone(),
+            handle,
+            consumer,
+            Rc::new(media),
+            Rc::clone(&self.media_wake),
+        ) {
             return Err(RpcError::Failed(
                 "the pipeline stopped before the lane could register".to_owned(),
             ));

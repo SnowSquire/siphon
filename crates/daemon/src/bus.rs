@@ -208,7 +208,8 @@ impl Key {
             | Update::StreamEvent(_)
             | Update::Lane(_)
             | Update::ChatNotice { .. }
-            | Update::LaneRemove(_) => None,
+            | Update::LaneRemove(_)
+            | Update::StreamConfig { .. } => None,
         }
     }
 }

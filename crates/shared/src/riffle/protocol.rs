@@ -1305,6 +1305,22 @@ pub enum Update {
     Lane(LaneView),
     /// The lane was closed. Sent only to the connection that owned it.
     LaneRemove(StreamKey),
+    /// The codec configuration of one lane, sent once per (re)configuration
+    /// before any access unit under it is offered: a live open sends it with
+    /// the first segment, a discontinuity or a new init segment re-sends it
+    /// (possibly unchanged, which is itself the signal to flush and reopen).
+    /// Per connection, like `Lane`: the producer encodes it straight into the
+    /// owning connection's outbound queue, ahead of that segment's objects
+    /// on the pipe. On QUIC the control stream and the datagrams can still
+    /// overtake each other, so the client buffers a lane's access units
+    /// until its config has arrived. `lane` is the number the objects'
+    /// headers carry, which is also the binding from `lane` to `key` — no
+    /// other message names it.
+    StreamConfig {
+        key: StreamKey,
+        lane: u16,
+        config: StreamConfig,
+    },
     Arena(ArenaSummary),
     Downloader(DownloaderSummary),
     /// Append-only: never coalesced, because the transition is the value.

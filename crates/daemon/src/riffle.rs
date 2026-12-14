@@ -36,6 +36,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::lane::Lanes;
+use crate::media::lane::ConfigSink;
 use crate::media::lane::LaneProducer;
 use crate::media::lane::MediaSender;
 use crate::media::lane::PipeSignal;
@@ -338,6 +339,7 @@ impl Conn {
         handle: crate::lane::LaneHandle,
         consumer: crate::media::lane::LaneConsumer,
         sink: Rc<S>,
+        wake: Rc<PipeSignal>,
     ) -> bool {
         // Remove first: the old producer is stopped before the new one
         // registers, so the scheduler never has two live consumers for one lane
@@ -349,7 +351,10 @@ impl Conn {
             self.lanes_opened = self.lanes_opened.wrapping_add(1);
             lane
         };
-        let Some(producer) = LaneProducer::spawn(key.clone(), handle, consumer, sink, lane) else {
+        let config = ConfigSink::new(Rc::clone(&self.out), wake, key.clone(), lane);
+        let Some(producer) =
+            LaneProducer::spawn(key.clone(), handle, consumer, sink, lane, Some(config))
+        else {
             return false;
         };
         self.producers.insert(key, (lane, producer));

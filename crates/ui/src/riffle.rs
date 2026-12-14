@@ -36,6 +36,7 @@ use siphon_shared::riffle::PipelineView;
 pub use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::Snapshot;
+use siphon_shared::riffle::StreamConfig;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
 use siphon_shared::riffle::StreamKey;
@@ -50,10 +51,14 @@ use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::prelude::*;
 
+use crate::media::FeedMsg;
 use crate::media::MediaView;
 
 /// One snapshot, entity update, or fetched picture for the UI thread.
-#[derive(Debug, Clone)]
+///
+/// Not `Clone`: the `Feed` variant carries the one receiver of a
+/// connection's packet feed, which by construction has exactly one reader.
+#[derive(Debug)]
 pub enum UiEvent {
     Snapshot(Box<Snapshot>),
     Update(Box<Update>),
@@ -93,6 +98,12 @@ pub enum UiEvent {
     /// The receive side's counters and the last access unit it reassembled.
     /// Client-side numbers: the daemon's `ConnStats` is the send side.
     Media(MediaView),
+    /// The receiving end of this connection's packet feed: lane
+    /// configurations and the access units behind them, for the decoder.
+    /// Sent once per connection, right after its snapshot; a reconnect
+    /// sends a new one, and the old one's sender closes with the old
+    /// connection, which is how a decoder on it learns to stop.
+    Feed(kanal::Receiver<FeedMsg>),
 }
 
 /// A single-waiter wake, shared between the UI thread (intent sender) and the
@@ -242,6 +253,14 @@ pub fn empty_snapshot() -> Snapshot {
 /// Past this the UI is further behind than a replay can fix, so further updates
 /// are dropped and a snapshot is requested once there is room again.
 pub const EVENT_QUEUE_CAP: usize = 512;
+/// How many configured packets may queue for the decoder. At 60 fps video
+/// this is a few seconds of frames — past that the player has fallen behind
+/// past saving, and the feed sink drops (and counts) rather than the worker
+/// blocking on a decoder that is not draining.
+const FEED_CAP: usize = 256;
+/// How many lane configurations may queue for the media task. One per lane
+/// per (re)configuration; this is headroom, not a buffer.
+const CONFIG_CAP: usize = 64;
 /// How many decoded events the worker buffers before dropping the oldest.
 const IN_FLIGHT_CAP: usize = 1024;
 /// How many user intents may queue. A person cannot click fast enough to fill
@@ -425,9 +444,25 @@ async fn serve_connection(
         || client.frames().cloned().map(crate::media::Source::Frames),
         |datagrams| Some(crate::media::Source::Datagrams(datagrams)),
     );
+    // The feed from the media task to the decoder, and the config tap that
+    // feeds it: the receiver belongs to the UI thread (which hands it to a
+    // decode thread when a lane is watched), so it travels as an event,
+    // sent the way the snapshot is — awaited, because a full queue must not
+    // silently lose the only copy. Without a media source there is nothing
+    // to feed, and the dropped sender closes the channel at once.
+    let (feed_tx, feed_rx) = kanal::bounded(FEED_CAP);
+    let (config_tx, config_rx) = kanal::bounded(CONFIG_CAP);
     if let Some(source) = source {
         let events = events.clone();
-        compio::runtime::spawn(crate::media::run(source, events)).detach();
+        compio::runtime::spawn(crate::media::run(source, events, feed_tx, config_rx)).detach();
+    }
+    if events
+        .as_async()
+        .send(UiEvent::Feed(feed_rx))
+        .await
+        .is_err()
+    {
+        return End::UiGone;
     }
     let stream = client.events().clone();
     let queue: Rc<RefCell<VecDeque<ClientEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
@@ -647,6 +682,14 @@ async fn serve_connection(
                     _ => {}
                 }
             }
+            // A lane configuration goes to the media task as well as to the
+            // window: the reassembler holds that lane's packets behind it,
+            // and on QUIC the control copy can land after the datagrams.
+            if let ClientEvent::Update(update) = &event
+                && let Update::StreamConfig { lane, config, .. } = &**update
+            {
+                let _ = config_tx.try_send((*lane, config.clone()));
+            }
             let forwarded = match event {
                 ClientEvent::Snapshot(snapshot) => events.try_send(UiEvent::Snapshot(snapshot)),
                 ClientEvent::Update(update) => events.try_send(UiEvent::Update(update)),
@@ -755,6 +798,14 @@ pub struct UiState {
     /// What the receive half has assembled so far: its counters and the last
     /// unit's lane and `pts`. Client-side numbers, not the daemon's `ConnStats`.
     pub media: RwSignal<Option<MediaView>, LocalStorage>,
+    /// Each lane's latest configuration, keyed by its stream, with the lane
+    /// number its objects carry. The daemon sends one per (re)configuration;
+    /// removing a lane drops its entry.
+    pub configs: RwSignal<Configs, LocalStorage>,
+    /// The current connection's packet feed, taken by the player when it
+    /// starts a decode thread. Not a signal: a receiver is a handle, not
+    /// state the view renders.
+    feed: Rc<RefCell<Option<kanal::Receiver<FeedMsg>>>>,
     pub arena: RwSignal<ArenaSummary, LocalStorage>,
     pub downloader: RwSignal<DownloaderSummary, LocalStorage>,
     /// The notification center. Client state: it does not survive a window
@@ -834,6 +885,10 @@ impl PairPhase {
         matches!(self, Self::Connecting | Self::Confirming)
     }
 }
+
+/// One lane's configuration with the lane number its objects carry, keyed
+/// by stream: the map behind [`UiState::configs`].
+type Configs = Rc<HashMap<StreamKey, (u16, StreamConfig)>>;
 
 /// A list of rows, each behind its own signal.
 ///
@@ -979,6 +1034,8 @@ impl UiState {
             lanes: RwSignal::new_local(Rc::new(Vec::new())),
             started: RwSignal::new_local(None),
             media: RwSignal::new_local(None),
+            configs: RwSignal::new_local(Rc::new(HashMap::new())),
+            feed: Rc::new(RefCell::new(None)),
             arena: RwSignal::new_local(state.arena),
             downloader: RwSignal::new_local(state.downloader),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1022,6 +1079,10 @@ impl UiState {
         // A snapshot is a new connection, and its receiver starts its counters
         // from zero. The old numbers described a connection that is gone.
         self.media.set(None);
+        // Likewise its lanes' configs and packet feed: the new connection's
+        // producers re-send both, and the old feed's sender is gone.
+        self.configs.set(Rc::new(HashMap::new()));
+        self.feed.borrow_mut().take();
         // A reconnect is the one moment to re-ask: whatever a dropped connection
         // never answered is still unanswered.
         self.avatar_requests.borrow_mut().clear();
@@ -1356,6 +1417,18 @@ impl UiState {
             }
             Update::LaneRemove(key) => {
                 retain_rows(self.lanes, |lane| lane.key != key);
+                let mut configs = (*self.configs.get_untracked()).clone();
+                if configs.remove(&key).is_some() {
+                    self.configs.set(Rc::new(configs));
+                }
+            }
+            // The lane's latest configuration, replacing any earlier one: a
+            // re-send after a discontinuity carries the same value and is
+            // stored the same way (the flush it cues is the feed's affair).
+            Update::StreamConfig { key, lane, config } => {
+                let mut configs = (*self.configs.get_untracked()).clone();
+                configs.insert(key, (lane, config));
+                self.configs.set(Rc::new(configs));
             }
             Update::Arena(arena) => {
                 if self.arena.get_untracked() != arena {
@@ -1464,6 +1537,9 @@ impl UiState {
                     self.media.set(Some(view));
                 }
             }
+            UiEvent::Feed(feed) => {
+                *self.feed.borrow_mut() = Some(feed);
+            }
             UiEvent::PairCode { sas } => self.pair.set(PairPhase::Code(sas)),
             UiEvent::Paired {
                 endpoint,
@@ -1472,6 +1548,18 @@ impl UiState {
             } => self.pair_succeeded(&endpoint, &fingerprint, &label),
             UiEvent::PairFailed(message) => self.pair.set(PairPhase::Failed(message)),
         }
+    }
+
+    /// Takes the current connection's packet feed, if it has not been taken.
+    ///
+    /// The player calls this when a decode thread starts. A reconnect
+    /// replaces the stored receiver (dropping the taken one's channel
+    /// closes it, which is how that thread learns the connection ended).
+    // Unused until the player lands; the receiver has to be stored somewhere
+    // it can survive from the connection to the Watch tab.
+    #[allow(dead_code)]
+    pub fn take_feed(&self) -> Option<kanal::Receiver<FeedMsg>> {
+        self.feed.borrow_mut().take()
     }
 
     /// Records a daemon this window just paired with.
@@ -1675,6 +1763,64 @@ mod tests {
             let rows = state.lanes.get_untracked();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get_untracked().key.channel, 2);
+        });
+        scope.unmount();
+    }
+
+    /// A lane's configuration is stored under its key with the lane number
+    /// its objects carry, a re-send replaces it, and removing the lane
+    /// drops it — the feed's flush cue is the same update, handled there.
+    #[test]
+    fn a_lane_config_is_stored_by_key_and_dropped_with_the_lane() {
+        install().ok();
+        let scope = Mounted::new();
+        scope.with(|| {
+            let state = state();
+            let key = StreamKey::new(7, None);
+            let config = |width: u32| StreamConfig {
+                video: Some(siphon_shared::riffle::VideoConfig {
+                    codec: siphon_shared::riffle::VideoCodec::H264,
+                    extradata: Vec::new(),
+                    timescale: 90_000,
+                    width,
+                    height: 1080,
+                }),
+                audio: None,
+            };
+            state.apply(Update::StreamConfig {
+                key: key.clone(),
+                lane: 2,
+                config: config(1920),
+            });
+            {
+                let configs = state.configs.get_untracked();
+                let (lane, stored) = configs.get(&key).expect("stored by key");
+                assert_eq!(*lane, 2);
+                assert_eq!(stored.video.as_ref().expect("video").width, 1920);
+            }
+            state.apply(Update::StreamConfig {
+                key: key.clone(),
+                lane: 2,
+                config: config(1280),
+            });
+            let configs = state.configs.get_untracked();
+            assert_eq!(
+                configs
+                    .get(&key)
+                    .expect("still stored")
+                    .1
+                    .video
+                    .as_ref()
+                    .expect("video")
+                    .width,
+                1280
+            );
+
+            state.apply(Update::LaneRemove(key.clone()));
+            assert!(
+                state.configs.get_untracked().get(&key).is_none(),
+                "the lane's config leaves with the lane"
+            );
         });
         scope.unmount();
     }
