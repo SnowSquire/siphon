@@ -1244,7 +1244,8 @@ A snapshot exists only for the first connect and a reconnect. That is what makes
 ZGUI's reactivity pay: a viewer count touches `channels` alone, and no closure
 clones the login list to read the connection label.
 HDR is off for
-now (`HdrMode::Off`), but the SDR white point still comes from DisplayConfig;
+now (`HdrMode::Off`), but the SDR white point comes from WinRT's
+`AdvancedColorInfo`;
 the video pass and HDR transfer functions are the later work.
 
 ZGUI's `surface` element is the video seam: a producer with its own cadence gets

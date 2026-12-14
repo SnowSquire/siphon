@@ -23,6 +23,8 @@ use zgui_render_wgpu::SharedGraphics;
 use crate::placebo::Placebo;
 use crate::renderer::UiRenderer;
 
+#[cfg(windows)]
+mod display;
 mod wsi;
 pub use wsi::Chain;
 

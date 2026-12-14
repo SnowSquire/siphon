@@ -70,7 +70,11 @@ and a second UI must be able to differ.
   (`pl_swapchain_colorspace_hint`), so libplacebo picks a 10-bit HDR surface
   format when the display offers one. Linux stays SDR. Changing the setting
   does not rebuild the chain yet; neither does the old `SIPHON_HDR` override.
-  Default `Auto`.
+  Default `Auto`. The grading values follow the display live on Windows:
+  `chain/display.rs` subscribes to WinRT's `AdvancedColorInfoChanged` (the
+  event fires for the SDR brightness slider too, so nothing polls) and feeds
+  the SDR white level and peak luminance to the chain, waking the surface on
+  every change. Linux has no such source and keeps the standing defaults.
 - **Tearing.** No longer a present-mode control. Both platforms use
   `VK_PRESENT_MODE_MAILBOX_KHR` (`chain/wsi.rs`, with FIFO/RELAXED fallbacks):
   no queue, no tearing, latest-frame-wins. The setting stays in `ui.json` so
