@@ -95,19 +95,53 @@ daemon side already exists and this port already calls it:
   path survives a daemon/UI restart. `None` or an empty string disables
   recording and makes `RecordOnce` fail with "recording needs an output
   directory" until a path is set.
-- **Default**: the daemon currently starts with `recordDir` unset (`None`),
-  while the prototype displayed `~/Videos/Siphon`. If a default is wanted,
-  set it when creating/migrating the daemon config (or seed `~/Videos/Siphon`
-  on first run) rather than only showing placeholder text; do not silently
-  turn recording on for an unset install without deciding that. The UI's
-  "Not set" state should remain the truth for a daemon with no directory.
+- **Default = the OS's native Videos directory**: the daemon resolves the
+  base through the platform's own mechanism and uses
+  `<resolved Videos>/Siphon` as the default recording root (created on first
+  use; drop the `Siphon` suffix if recordings are wanted directly in Videos).
+  Never assume `~/Videos` or `%USERPROFILE%\Videos` as the primary path: those
+  are wrong when the Videos folder is relocated, localized, OneDrive-backed, or
+  configured through XDG.
+  - **Linux/BSD (XDG User Directories spec)**: read
+    `$XDG_CONFIG_HOME/user-dirs.dirs` (default `$HOME/.config/user-dirs.dirs`)
+    and parse `XDG_VIDEOS_DIR` as the spec defines it: either `$HOME/<relative>`
+    with the spec's quoting/backslash escaping, or an absolute path. Do not
+    shell out to `xdg-user-dir` from the reactor; parse the file directly (or
+    match `xdg-user-dir VIDEOS` semantics). If that file or the variable is
+    absent, fall back per the spec to the system default from
+    `$XDG_CONFIG_DIRS/user-dirs.defaults` (normally `/etc/xdg/user-dirs.defaults`),
+    and only then to a conventional path as a last-resort warning path.
+  - **Windows (Known Folders API)**: call `SHGetKnownFolderPath` with
+    `FOLDERID_Videos` (`windows-sys` `Win32::UI::Shell::SHGetKnownFolderPath` +
+    `Win32::UI::Shell::FOLDERID_Videos`, freeing the result with
+    `CoTaskMemFree`; the crate already enables `Win32_UI_Shell` and
+    `Win32_System_Com`). Do not construct `%USERPROFILE%\Videos`; the Known
+    Folder API returns the redirected/OneDrive/localized Videos location. Use
+    a profile-based fallback only if the API fails, and log that fallback.
+  - **macOS** (if ever built): `NSSearchPathForDirectoriesInDomains` with
+    `NSMoviesDirectory`, not a hardcoded `~/Movies`.
+  The daemon resolves the default (not the UI): a remote UI displays the path
+  the daemon reports, and the daemon is the side that creates the directory and
+  writes recordings there.
+- **Config/migration**: resolve the default when creating a new daemon config
+  (store the resolved path in `recordDir` so the file is explicit). For an
+  existing file without `recordDir`, resolve the default on load; represent an
+  explicit user **Disable** distinctly from "field absent" (for example keep
+  `"recordDir": null` / a `recordDirDisabled` flag) so a user who clicked
+  Disable does not get the default silently re-enabled on the next daemon
+  start. The Settings row shows the resolved path by default; "Not set" is
+  only the explicitly disabled or resolution-failed state, and `RecordOnce`
+  reports the output-directory error only in that state.
 - **Remote daemon**: the path is a path on the daemon's filesystem; a remote
   UI cannot browse or open it. A native folder picker on the UI machine would
   still only be usable for a local daemon; the plain path field works for both.
-- **Verification**: change the directory in Settings, confirm
-  `config.json`'s `recordDir` is written, restart the daemon/UI and confirm
-  the row shows the saved path; Disable clears it to absent/disabled and
-  Record once reports the directory requirement.
+- **Verification**: on a fresh daemon config confirm the default shows the
+  native Videos path (custom `XDG_CONFIG_HOME/user-dirs.dirs` with
+  `XDG_VIDEOS_DIR` set to a non-default location on Linux; the Known Folders
+  result on Windows), not a hardcoded profile path. Change the directory in
+  Settings, confirm `config.json`'s `recordDir` is written, restart the
+  daemon/UI and confirm the row shows the saved path; Disable persists as
+  disabled across restart and Record once reports the directory requirement.
 
 ### Preferred quality
 
