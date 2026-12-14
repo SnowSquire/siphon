@@ -395,7 +395,42 @@ pub fn best_variant(variants: &[Variant]) -> Option<&Variant> {
         .max_by_key(|variant| variant.score.map_or(0, std::num::NonZeroU16::get))
 }
 
-/// The variant an explicit quality id names, or the first one when `None`.
+/// The best variant at or below `height` pixels: the tallest such variant,
+/// ties broken by `SCORE`. When every variant is taller than the cap, the
+/// shortest one — the closest thing to what was asked for. Variants with no
+/// resolution (audio) never match a height.
+#[must_use]
+pub fn choose_variant_by_height(variants: &[Variant], height: u16) -> Option<&Variant> {
+    let height_of = |variant: &Variant| variant.res.map(|(_, height)| height.get());
+    let score_of = |variant: &Variant| variant.score.map_or(0, std::num::NonZeroU16::get);
+    variants
+        .iter()
+        .filter(|variant| height_of(variant).is_some_and(|h| h <= height))
+        .max_by_key(|variant| (height_of(variant), score_of(variant)))
+        .or_else(|| {
+            variants
+                .iter()
+                .filter_map(|variant| height_of(variant).map(|h| (h, variant)))
+                .min_by_key(|(h, _)| *h)
+                .map(|(_, variant)| variant)
+        })
+}
+
+/// The height a quality token names, when it is one: digits then a single
+/// trailing `p` (`"1440p"`), the token a client's preferred-quality setting
+/// sends. A Twitch variant id (`"720p60"`) is not a height token and keeps
+/// its exact-match meaning.
+fn height_token(quality: &str) -> Option<u16> {
+    let digits = quality.strip_suffix('p')?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The variant an explicit quality names, or the first one when `None`.
+/// A quality is an exact variant id, or a height token (`"1440p"`), which
+/// resolves through [`choose_variant_by_height`].
 #[must_use]
 pub fn choose_variant<'a>(variants: &'a [Variant], quality: Option<&str>) -> Option<&'a Variant> {
     quality.map_or_else(
@@ -404,6 +439,10 @@ pub fn choose_variant<'a>(variants: &'a [Variant], quality: Option<&str>) -> Opt
             variants
                 .iter()
                 .find(|variant| variant.id.as_ref() == quality)
+                .or_else(|| {
+                    height_token(quality)
+                        .and_then(|height| choose_variant_by_height(variants, height))
+                })
         },
     )
 }
@@ -678,6 +717,68 @@ mod tests {
                 .kind,
             VariantKind::Portrait
         );
+    }
+
+    fn variant_at(id: &str, width: u16, height: u16, score: u16) -> Variant {
+        Variant {
+            id: id.into(),
+            // A zero dimension means no resolution (the audio entry), which
+            // is exactly the shape `parse_stream_inf` gives it.
+            res: match (
+                std::num::NonZeroU16::new(width),
+                std::num::NonZeroU16::new(height),
+            ) {
+                (Some(width), Some(height)) => Some((width, height)),
+                _ => None,
+            },
+            score: std::num::NonZeroU16::new(score),
+            ..debug_variant("mock")
+        }
+    }
+
+    #[test]
+    fn a_height_token_chooses_the_best_variant_at_or_below_it() {
+        let variants = vec![
+            variant_at("1440p60", 2560, 1440, 30),
+            variant_at("1080p60", 1920, 1080, 20),
+            variant_at("1080p30", 1920, 1080, 10),
+            variant_at("720p60", 1280, 720, 15),
+            variant_at("audio_only", 0, 0, 0),
+        ];
+        // The audio entry has no resolution and never matches a height.
+        assert_eq!(
+            choose_variant_by_height(&variants, 1440).map(|v| v.id.as_ref()),
+            Some("1440p60")
+        );
+        assert_eq!(
+            choose_variant_by_height(&variants, 1080).map(|v| v.id.as_ref()),
+            Some("1080p60"),
+            "the higher-SCORE 1080 wins the tie"
+        );
+        assert_eq!(
+            choose_variant_by_height(&variants, 720).map(|v| v.id.as_ref()),
+            Some("720p60")
+        );
+        assert_eq!(
+            choose_variant_by_height(&variants, 480).map(|v| v.id.as_ref()),
+            Some("720p60"),
+            "everything is above 480, so the shortest variant is closest"
+        );
+        // Through `choose_variant`: a height token resolves, an exact id
+        // still wins by name, and a non-token id keeps its old meaning.
+        assert_eq!(
+            choose_variant(&variants, Some("1080p")).map(|v| v.id.as_ref()),
+            Some("1080p60")
+        );
+        assert_eq!(
+            choose_variant(&variants, Some("720p60")).map(|v| v.id.as_ref()),
+            Some("720p60")
+        );
+        assert!(choose_variant(&variants, Some("480p99")).is_none());
+        assert_eq!(height_token("1440p"), Some(1440));
+        assert_eq!(height_token("720p60"), None);
+        assert_eq!(height_token("p"), None);
+        assert_eq!(height_token(""), None);
     }
 
     #[test]

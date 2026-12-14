@@ -18,6 +18,7 @@ use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::Request;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::HdrMode;
+use siphon_shared::settings::PreferredQuality;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -462,7 +463,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     let window = app()
         .with_application_id("com.iken.siphon")
         .with_title("Siphon")
-        .with_size(1000.0, 760.0)
+        .with_size(1280.0, 720.0)
         .with_min_size(840.0, 560.0)
         .with_resizable(true)
         .with_decorations(Decorations::None)
@@ -1550,6 +1551,7 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
     let config = state.config;
     let record_once: Rc<dyn Fn()> = {
         let intents = Rc::clone(&view.intents);
+        let settings = state.settings;
         let login_draft = view.once_login;
         let quality_draft = view.once_quality;
         Rc::new(move || {
@@ -1557,11 +1559,20 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             if login.is_empty() {
                 return;
             }
-            let quality = quality_draft.get_untracked().trim().to_owned();
-            intents.send(Request::RecordOnce {
-                login,
-                quality: (!quality.is_empty()).then_some(quality),
-            });
+            // A typed quality (a variant id, or a height token) wins; an
+            // empty field falls back to the preferred-quality setting,
+            // whose height token the daemon resolves at or below its cap.
+            let typed = quality_draft.get_untracked().trim().to_owned();
+            let quality = if typed.is_empty() {
+                settings
+                    .get_untracked()
+                    .preferred_quality
+                    .quality_token()
+                    .map(str::to_owned)
+            } else {
+                Some(typed)
+            };
+            intents.send(Request::RecordOnce { login, quality });
             login_draft.set(String::new());
         })
     };
@@ -1989,6 +2000,16 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
+    let preferred_quality = Binding::controlled(
+        Signal::derive_local(move || {
+            settings.with(|settings| settings.preferred_quality.label().to_owned())
+        }),
+        move |label: String| {
+            crate::settings::update(settings, |settings| {
+                settings.preferred_quality = preferred_quality_from_label(&label);
+            });
+        },
+    );
     let vrr = Binding::controlled(
         Signal::derive_local({
             let display = Rc::clone(&display);
@@ -2134,6 +2155,19 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                         move |_| clear_dir()
                                     }
                                 ) {"Disable"}
+                            }
+                        }
+                        row(class = "setting-row") {
+                            column(class = "s-label") {
+                                text(class = "s-label__name") {"Preferred quality"}
+                                text(class = "s-sub") {"Default for Record once; a typed quality overrides it."}
+                            }
+                            NativeSelect(value = preferred_quality, class = "setting-select", a11y:label = "Preferred quality") {
+                                NativeSelectOption(value = "Source") {"Source"}
+                                NativeSelectOption(value = "1440p") {"1440p"}
+                                NativeSelectOption(value = "1080p") {"1080p"}
+                                NativeSelectOption(value = "720p") {"720p"}
+                                NativeSelectOption(value = "480p") {"480p"}
                             }
                         }
                         row(class = "setting-row") {
@@ -3370,6 +3404,16 @@ const fn hdr_from_label(label: &str) -> HdrMode {
         b"Off" => HdrMode::Off,
         b"On" => HdrMode::On,
         _ => HdrMode::Auto,
+    }
+}
+
+const fn preferred_quality_from_label(label: &str) -> PreferredQuality {
+    match label.as_bytes() {
+        b"1440p" => PreferredQuality::P1440,
+        b"1080p" => PreferredQuality::P1080,
+        b"720p" => PreferredQuality::P720,
+        b"480p" => PreferredQuality::P480,
+        _ => PreferredQuality::Source,
     }
 }
 

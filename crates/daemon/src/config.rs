@@ -33,6 +33,28 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// The `recordDir` field as a file states it, in the three forms it can
+/// take: never written (a file that predates the default), an explicit
+/// disable (`"recordDir": null`, which must not silently re-enable the
+/// default on the next load), or a path.
+#[derive(Debug, Default)]
+enum RecordDirField {
+    #[default]
+    Absent,
+    Disabled,
+    Path(String),
+}
+
+impl<'de> Deserialize<'de> for RecordDirField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer)
+            .map(|value| value.map_or(Self::Disabled, Self::Path))
+    }
+}
+
 /// Mirror used only while migrating: every field is optional so a missing
 /// field can be told apart from an empty list (a cleared filter list is data).
 #[derive(Debug, Default, Deserialize)]
@@ -40,7 +62,7 @@ pub enum ConfigError {
 struct RawConfig {
     version: Option<u64>,
     channels: Option<Vec<Channel>>,
-    record_dir: Option<String>,
+    record_dir: RecordDirField,
     record_dual_format: Option<bool>,
     account: Option<Account>,
     network: Option<Network>,
@@ -60,9 +82,50 @@ pub fn load(path: &Path) -> Config {
         Ok(config) => config,
         Err(error) => {
             tracing::info!(target: "config", "starting with fresh config: {error}");
-            Config::default()
+            fresh_config()
         }
     }
+}
+
+/// A brand-new config (no file, or an unreadable one): recording defaults
+/// to the OS Videos folder, so a fresh install can record without ever
+/// opening Settings. The resolved path is stored explicitly on the next
+/// save, so the file always says where recordings go.
+#[must_use]
+fn fresh_config() -> Config {
+    Config {
+        record_dir: default_record_dir(),
+        ..Config::default()
+    }
+}
+
+/// `<OS Videos>/Siphon`, resolved through the platform's own mechanism
+/// (`dirs::video_dir`: XDG user dirs on Linux, Known Folders on Windows).
+/// Falls back to `~/Videos/Siphon`, logged, and to `None` — recording
+/// disabled until the user sets a directory — when there is no home.
+#[must_use]
+pub fn default_record_dir() -> Option<String> {
+    if let Some(videos) = dirs::video_dir() {
+        return Some(videos.join("Siphon").to_string_lossy().into_owned());
+    }
+    dirs::home_dir().map_or_else(
+        || {
+            tracing::info!(
+                target: "config",
+                "no Videos directory or home; recording starts unset"
+            );
+            None
+        },
+        |home| {
+            let fallback = home.join("Videos").join("Siphon");
+            tracing::info!(
+                target: "config",
+                "no OS Videos directory; recording default falls back to {}",
+                fallback.display()
+            );
+            Some(fallback.to_string_lossy().into_owned())
+        },
+    )
 }
 
 fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
@@ -82,10 +145,18 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
     // file, and `account` and `network` are new. Nothing here reads the old
     // fields: serde ignores what it is not told to keep, and a client's first
     // run after the move starts with the defaults.
+    // The recording directory: a stored path wins, an explicit null (or an
+    // empty string from a hand-edited file) stays disabled, and a file
+    // that never had the field gets the resolved default.
+    let record_dir = match raw.record_dir {
+        RecordDirField::Path(dir) if !dir.trim().is_empty() => Some(dir),
+        RecordDirField::Path(_) | RecordDirField::Disabled => None,
+        RecordDirField::Absent => default_record_dir(),
+    };
     let config = Config {
         version: Config::VERSION,
         channels: raw.channels.unwrap_or_default(),
-        record_dir: raw.record_dir,
+        record_dir,
         record_dual_format: raw.record_dual_format.unwrap_or(false),
         account: raw.account,
         network: raw.network.unwrap_or_default(),
@@ -200,6 +271,54 @@ mod tests {
         assert!(!config.channels[0].record);
         assert!(config.channels[1].record);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_missing_record_dir_resolves_the_default_but_an_explicit_null_stays_disabled() {
+        // Absent (a file that predates the default): resolved, under Siphon.
+        let absent = scratch_path("record-absent");
+        std::fs::write(&absent, r#"{"version":6,"channels":[]}"#).unwrap();
+        let config = load(&absent);
+        let dir = config.record_dir.expect("default resolved");
+        assert!(
+            Path::new(&dir)
+                .file_name()
+                .is_some_and(|name| name == "Siphon"),
+            "default is the Siphon folder: {dir}"
+        );
+        std::fs::remove_file(&absent).ok();
+
+        // Explicit null (the user clicked Disable): stays disabled across
+        // loads instead of silently re-enabling the default.
+        let disabled = scratch_path("record-disabled");
+        std::fs::write(&disabled, r#"{"version":6,"channels":[],"recordDir":null}"#).unwrap();
+        assert_eq!(load(&disabled).record_dir, None);
+        std::fs::remove_file(&disabled).ok();
+
+        // An empty string is a disable too (a hand-edited file), and a
+        // stored path is preserved verbatim.
+        let empty = scratch_path("record-empty");
+        std::fs::write(&empty, r#"{"version":6,"channels":[],"recordDir":""}"#).unwrap();
+        assert_eq!(load(&empty).record_dir, None);
+        std::fs::remove_file(&empty).ok();
+
+        let stored = scratch_path("record-stored");
+        std::fs::write(
+            &stored,
+            r#"{"version":6,"channels":[],"recordDir":"/data/records"}"#,
+        )
+        .unwrap();
+        assert_eq!(load(&stored).record_dir.as_deref(), Some("/data/records"));
+        std::fs::remove_file(&stored).ok();
+
+        // No file at all: a fresh config carries the resolved default.
+        let missing = scratch_path("record-missing");
+        let _ = std::fs::remove_file(&missing);
+        assert!(
+            load(&missing)
+                .record_dir
+                .is_some_and(|dir| dir.ends_with("Siphon"))
+        );
     }
 
     #[test]

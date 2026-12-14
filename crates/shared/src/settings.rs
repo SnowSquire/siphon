@@ -39,6 +39,64 @@ pub enum HdrMode {
     On,
 }
 
+/// The recording/watch quality this client asks for by default.
+///
+/// A human-facing height, not a Twitch variant id: `Source` asks for no
+/// preference (the daemon's default variant), and a height sends the
+/// `<height>p` token the daemon's `choose_variant` resolves to the best
+/// variant at or below that height. Persisted per client, unlike the
+/// daemon's recording directory, which is a path on the daemon machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreferredQuality {
+    /// Best available.
+    #[default]
+    Source,
+    P1440,
+    P1080,
+    P720,
+    P480,
+}
+
+impl PreferredQuality {
+    /// The label the settings select shows.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::P1440 => "1440p",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+            Self::P480 => "480p",
+        }
+    }
+
+    /// The height cap in pixels, or `None` for source.
+    #[must_use]
+    pub const fn height(self) -> Option<u16> {
+        match self {
+            Self::Source => None,
+            Self::P1440 => Some(1440),
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+            Self::P480 => Some(480),
+        }
+    }
+
+    /// The quality token sent on a record-once request: the height token
+    /// the daemon resolves, or `None` for source (its own default).
+    #[must_use]
+    pub const fn quality_token(self) -> Option<&'static str> {
+        match self {
+            Self::Source => None,
+            Self::P1440 => Some("1440p"),
+            Self::P1080 => Some("1080p"),
+            Self::P720 => Some("720p"),
+            Self::P480 => Some("480p"),
+        }
+    }
+}
+
 /// The part of the settings the renderer reads, by value.
 ///
 /// Kept `Copy` so the window can hand it to the renderer without lending the
@@ -167,6 +225,8 @@ pub struct ClientSettings {
     /// fixed-rate display it may tear; the frame the compositor is showing is
     /// the one that is torn, never a stale one.
     pub tearing: bool,
+    /// The default quality for ad-hoc recordings and watch lanes.
+    pub preferred_quality: PreferredQuality,
     pub notifications: Notifications,
     /// Per-channel preferences, keyed by the channel id as text so the JSON
     /// object keys are what a person would write. Sparse: an entry exists only
@@ -289,6 +349,7 @@ impl Default for ClientSettings {
             version: Self::VERSION,
             hdr: HdrMode::default(),
             tearing: false,
+            preferred_quality: PreferredQuality::default(),
             notifications: Notifications::default(),
             channels: BTreeMap::new(),
             active_connection: local.id().to_owned(),
@@ -342,6 +403,8 @@ mod tests {
         let settings: ClientSettings = sonic_rs::from_slice(br#"{"tearing":true}"#).expect("parse");
         assert_eq!(settings.version, ClientSettings::VERSION);
         assert_eq!(settings.hdr, HdrMode::Auto);
+        assert_eq!(settings.preferred_quality, PreferredQuality::Source);
+        assert_eq!(settings.preferred_quality.height(), None);
         assert!(settings.tearing);
         assert!(settings.notifications.sound);
         assert_eq!(settings.connections.len(), 1);
@@ -352,6 +415,7 @@ mod tests {
     fn a_round_trip_keeps_every_field() {
         let mut written = ClientSettings {
             tearing: true,
+            preferred_quality: PreferredQuality::P720,
             ..ClientSettings::default()
         };
         written.notifications.filtered_words = vec!["offline".to_owned(), "brb".to_owned()];
