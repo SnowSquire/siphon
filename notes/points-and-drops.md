@@ -89,8 +89,13 @@ mint, prompt for, or depend on it.
   token in the one `auth.json` — schema v2, see below): the primary credential
   for Hermes `authenticate`, all points/streak GQL (`BatchGetWatchStreaks`,
   `RewardList`, `ChannelPointsContext`, `SendEvents`), `PlaybackAccessToken`
-  minting, and the claim mutations, under the TV client id
-  `ue6666qo983tsx6so1t0vnawi233wa`, which has no integrity gate:
+  minting, and the claim mutations, under the Nintendo Switch client id
+  `ue6666qo983tsx6so1t0vnawi233wa`, which has no integrity gate (Android
+  TV's `kd1unb4b3q4t58fwlpcbzcbnm76a8fp` is a passport-login client, not
+  an OAuth device client — the device endpoint answers `invalid client`
+  for it, probed live; the Switch client is confidential, so the token
+  exchange needs its embedded secret, which the Android TV APK does not
+  contain):
   `ClaimCommunityPoints` and `ClaimDropRewards`. Probed live 2026-12-14: the
   TV token also authenticates Hermes (web client id in the socket URL) and
   subscribes to `viewer-milestones`/`community-points-user-v1`, its validate

@@ -20,14 +20,17 @@ pub const HERMES_URL: &str = "wss://hermes.twitch.tv/v1?clientId=kimne78kx3ncx6b
 
 pub const DEFAULT_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 
-/// The Twitch TV app's client id: the device-flow login identity whose
-/// tokens carry no integrity (Kasada) gate on the claim mutations. See
-/// `notes/points-and-drops.md` (Auth).
+/// The Nintendo Switch app's client id: the device-flow login identity
+/// whose tokens carry no integrity (Kasada) gate on the claim mutations.
+/// (Android TV's `kd1unb4b3q4t58fwlpcbzcbnm76a8fp` is a passport-login
+/// client, not an OAuth device client — the device endpoint answers
+/// `invalid client` for it.) See `notes/points-and-drops.md` (Auth).
 pub const TV_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
 /// This client is registered confidential: the token endpoint demands its
-/// secret at exchange/refresh time (`missing client secret`, probed live
+/// secret at exchange time (`missing client secret`, probed live
 /// 2026-12-14 — the device-code request itself needs none). The secret is
-/// embedded in the shipped TV app; until it is filled in here, live
+/// embedded in the Nintendo Switch app (not the Android TV app, whose
+/// auth carries no secret at all); until it is filled in here, live
 /// enrollment fails at the exchange step with Twitch's own message and
 /// the mock remains the working path. Omitted from the form while empty.
 pub const TV_CLIENT_SECRET: &str = "";
