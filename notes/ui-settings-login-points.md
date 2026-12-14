@@ -96,31 +96,22 @@ daemon side already exists and this port already calls it:
   recording and makes `RecordOnce` fail with "recording needs an output
   directory" until a path is set.
 - **Default = `<OS Videos>/Siphon`**: the daemon resolves the OS's native
-  Videos directory through the platform's own mechanism and appends `Siphon`
-  (capitalized, matching the app name and the prototype; created on first
-  use). It is Siphon, not Twitch: `/twitch` would collide with official Twitch
-  tooling and misattribute recordings made by this app. Never assume
-  `~/Videos` or `%USERPROFILE%\Videos` as the primary path: those
-  are wrong when the Videos folder is relocated, localized, OneDrive-backed, or
-  configured through XDG.
-  - **Linux/BSD (XDG User Directories spec)**: read
-    `$XDG_CONFIG_HOME/user-dirs.dirs` (default `$HOME/.config/user-dirs.dirs`)
-    and parse `XDG_VIDEOS_DIR` as the spec defines it: either `$HOME/<relative>`
-    with the spec's quoting/backslash escaping, or an absolute path. Do not
-    shell out to `xdg-user-dir` from the reactor; parse the file directly (or
-    match `xdg-user-dir VIDEOS` semantics). If that file or the variable is
-    absent, fall back per the spec to the system default from
-    `$XDG_CONFIG_DIRS/user-dirs.defaults` (normally `/etc/xdg/user-dirs.defaults`),
-    and only then to a conventional path as a last-resort warning path.
-  - **Windows (Known Folders API)**: call `SHGetKnownFolderPath` with
-    `FOLDERID_Videos` (`windows-sys` `Win32::UI::Shell::SHGetKnownFolderPath` +
-    `Win32::UI::Shell::FOLDERID_Videos`, freeing the result with
-    `CoTaskMemFree`; the crate already enables `Win32_UI_Shell` and
-    `Win32_System_Com`). Do not construct `%USERPROFILE%\Videos`; the Known
-    Folder API returns the redirected/OneDrive/localized Videos location. Use
-    a profile-based fallback only if the API fails, and log that fallback.
-  - **macOS** (if ever built): `NSSearchPathForDirectoriesInDomains` with
-    `NSMoviesDirectory`, not a hardcoded `~/Movies`.
+  Videos directory through the existing `dirs` crate (workspace dependency
+  `dirs = "7"`, already used by `daemon`, `shared` and `ui`):
+  `dirs::video_dir().map(|videos| videos.join("Siphon"))`. Do not hand-roll
+  XDG parsing or `SHGetKnownFolderPath`; `dirs::video_dir()` already does:
+  - Linux: reads `XDG_VIDEOS_DIR` from `$XDG_CONFIG_HOME/user-dirs.dirs`
+    (including the spec's quoting/escaping);
+  - Windows: `SHGetKnownFolderPath(FOLDERID_Videos)` via `dirs-sys`;
+  - macOS: `$HOME/Movies`.
+  Append `Siphon` (capitalized, matching the app name and the prototype;
+  created on first use). It is Siphon, not Twitch: `/twitch` would collide with
+  official Twitch tooling and misattribute recordings made by this app. Never
+  assume `~/Videos` or `%USERPROFILE%\Videos` as the primary path. If
+  `dirs::video_dir()` returns `None` (for example a headless Linux account with
+  no `user-dirs.dirs`, or a disabled XDG video directory), fall back to
+  `dirs::home_dir().join("Videos")` with a log line, or leave the directory
+  unset when no home can be found.
   The daemon resolves the default (not the UI): a remote UI displays the path
   the daemon reports, and the daemon is the side that creates the directory and
   writes recordings there.
