@@ -32,6 +32,7 @@ use std::process::Command;
 fn main() {
     font();
     icon();
+    libav();
     println!("cargo:rerun-if-env-changed=DEP_PLACEBO_LIBDIR");
     println!("cargo:rerun-if-env-changed=DEP_PLACEBO_RPATH");
     if env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("unix") {
@@ -225,6 +226,84 @@ fn zip_entry(archive: &[u8], wanted: &str) -> Result<Vec<u8>, String> {
         return Ok(font);
     }
     Err(format!("{wanted} not in archive"))
+}
+
+/// Generates the libav bindings the `video` feature's decoder calls, and
+/// links the three libraries it uses.
+///
+/// Bindgen against the installed headers, allowlisted to the decode
+/// surface, rather than a bindings crate: a crate would pin its own
+/// `FFmpeg` version support, and the headers here are whatever the system
+/// (or the Nix derivation) provides. No libavformat: the daemon demuxes,
+/// the UI only decodes elementary streams.
+///
+/// Linux only, matching the one backend that exists (`decode/`): on other
+/// targets the feature compiles the stub and there is nothing to generate.
+/// Headers are the caller's responsibility, as with libplacebo's probe —
+/// a missing `pkg-config` entry fails here with the package to install
+/// named, instead of as a wall of clang diagnostics.
+fn libav() {
+    if env::var_os("CARGO_FEATURE_VIDEO").is_none() {
+        return;
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_SYSTEM_LIBRARY_PATH");
+    let output = Command::new("pkg-config")
+        .args(["--cflags", "libavcodec", "libavutil", "libswresample"])
+        .output()
+        .expect("run pkg-config for the libav headers (install ffmpeg-devel, or build inside `nix develop`)");
+    assert!(
+        output.status.success(),
+        "pkg-config cannot find the libav headers: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cflags = String::from_utf8_lossy(&output.stdout);
+    let includes: Vec<PathBuf> = cflags
+        .split_whitespace()
+        .filter_map(|flag| flag.strip_prefix("-I"))
+        .map(PathBuf::from)
+        .collect();
+
+    let mut builder = bindgen::Builder::default()
+        .header_contents(
+            "avwrapper.h",
+            "#include <libavcodec/avcodec.h>\n#include <libavcodec/packet.h>\n#include <libavutil/frame.h>\n#include <libavutil/hwcontext.h>\n#include <libavutil/channel_layout.h>\n#include <libavutil/samplefmt.h>\n#include <libswresample/swresample.h>\n",
+        )
+        .allowlist_function(
+            "avcodec_.*|av_packet_.*|av_frame_.*|av_hwdevice_.*|av_buffer_.*|swr_.*|av_strerror|av_make_q|av_q2d|av_gcd_q",
+        )
+        .allowlist_type(
+            "AVCodecContext|AVCodec|AVPacket|AVFrame|AVCodecParameters|AVCodecHWConfig|AVBufferRef|AVHWDeviceType|AVPixelFormat|AVSampleFormat|AVChannelLayout|AVRational|SwrContext|AVDictionary|AVCodecID|AVMediaType|AVFrameSideData",
+        )
+        .allowlist_var(
+            "AV_PIX_FMT_.*|AV_CODEC_ID_.*|AV_HWDEVICE_TYPE_.*|AV_SAMPLE_FMT_.*|AVERROR.*|AV_CHANNEL_ORDER.*",
+        )
+        .default_enum_style(bindgen::EnumVariation::Rust {
+            non_exhaustive: true,
+        })
+        .derive_default(true)
+        .layout_tests(false)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
+    for dir in &includes {
+        builder = builder.clang_arg(format!("-I{}", dir.display()));
+        println!(
+            "cargo:rerun-if-changed={}",
+            dir.join("libavcodec/avcodec.h").display()
+        );
+    }
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    builder
+        .generate()
+        .expect("bindgen could not read the libav headers")
+        .write_to_file(out_dir.join("avbindings.rs"))
+        .expect("write the libav bindings");
+
+    for library in ["avcodec", "avutil", "swresample"] {
+        println!("cargo:rustc-link-lib={library}");
+    }
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {

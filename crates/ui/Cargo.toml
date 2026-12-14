@@ -13,6 +13,13 @@ publish = false
 name = "siphon"
 path = "src/main.rs"
 
+[features]
+# The video path: FFmpeg decode behind libplacebo's libav glue
+# (`notes/video-decode.md`). Off by default so a build without FFmpeg
+# headers compiles the platform stub instead of failing; the Linux Nix
+# derivation turns it on and provides the headers (`nix/linux.nix`).
+video = ["libplacebo-sys/libav"]
+
 [dependencies]
 ash = "0.38"
 compio = { workspace = true, features = ["net", "time", "runtime", "fs"] }
@@ -65,6 +72,9 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [build-dependencies]
+# Same bindgen the libplacebo bindings use, for the libav bindings the
+# `video` feature generates (see `libav()` in build.rs).
+bindgen = "0.73.2"
 flate2 = "1"
 ureq = "3"
 

@@ -26,6 +26,7 @@ mod app;
 mod avatar;
 mod chain;
 mod css;
+mod decode;
 mod format;
 mod gpu;
 mod hdr;
