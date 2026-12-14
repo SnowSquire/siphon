@@ -1413,7 +1413,7 @@ fn ChannelRow(
         state.avatars.with(|paths| paths.get(&id).cloned())
     });
     let hue = Signal::derive_local(move || channel.with(|c| chat_hue(c.chat_color)));
-    let edge_color = Signal::derive_local(move || format!("oklch(0.549 0.140 {:.1})", hue.get()));
+    let edge_color = Signal::derive_local(move || chat_css_color(channel.with(|c| c.chat_color)));
     let avatar_bg = Signal::derive_local(move || format!("oklch(0.540 0.110 {:.1})", hue.get()));
     let live = Signal::derive_local(move || channel.with(|c| c.live));
     let recording = Signal::derive_local(move || {
@@ -1821,7 +1821,17 @@ fn RecordingRow(
             .and_then(|row| row.with(|channel| channel.avatar.clone()))?;
         state.avatars.with(|paths| paths.get(&avatar).cloned())
     });
-    let edge_color = Signal::derive_local(move || format!("oklch(0.549 0.140 {:.1})", hue.get()));
+    let edge_color = Signal::derive_local(move || {
+        let channel_id = pipeline.with(|pipeline| pipeline.key.channel);
+        channels
+            .get()
+            .iter()
+            .find(|row| row.with_untracked(|channel| channel.id == channel_id))
+            .map_or_else(
+                || format!("oklch(0.549 0.140 {:.1})", hue.get()),
+                |row| row.with(|channel| chat_css_color(channel.chat_color)),
+            )
+    });
     let avatar_bg = Signal::derive_local(move || format!("oklch(0.523 0.111 {:.1})", hue.get()));
     let title_line = Signal::derive_local(move || {
         let pipeline = pipeline.get();
@@ -3088,7 +3098,16 @@ fn WallTile(
             "radial-gradient(120% 150% at 30% 15%, oklch(0.453 0.078 {hue:.1}), transparent 65%), linear-gradient(150deg, oklch(0.364 0.048 {hue:.1}), oklch(0.251 0.022 {hue:.1}))"
         )
     });
-    let edge_color = Signal::derive_local(move || format!("oklch(0.592 0.156 {:.1})", hue.get()));
+    let edge_color = Signal::derive_local(move || {
+        channels
+            .get()
+            .iter()
+            .find(|row| row.with_untracked(|channel| channel.id == id))
+            .map_or_else(
+                || format!("oklch(0.592 0.156 {:.1})", hue.get()),
+                |row| row.with(|channel| chat_css_color(channel.chat_color)),
+            )
+    });
     let groups_sig = wall.groups;
     let group_color = Signal::derive_local(move || {
         groups_sig.get().iter().find_map(|group| {
@@ -3672,6 +3691,32 @@ fn channel_display_name(channel: &ChannelView) -> String {
 
 const fn fallback_hue(id: u64) -> f32 {
     ((id.wrapping_mul(137)) % 360) as f32
+}
+
+/// The streamer's actual chat color as CSS: the exact RGB Twitch
+/// reports for channels that picked one, or the stored generated color
+/// (its own lightness/chroma) for channels that never did. Row bars and
+/// the recording indicator wear this color; flattening it to a shared
+/// lightness/chroma made every channel the same palette swatch.
+fn chat_css_color(color: ChatColor) -> String {
+    match color {
+        ChatColor::Twitch(rgb) => format!(
+            "rgb({},{},{})",
+            (rgb >> 16) & 0xff,
+            (rgb >> 8) & 0xff,
+            rgb & 0xff
+        ),
+        ChatColor::Generated {
+            lightness_milli,
+            chroma_milli,
+            hue,
+        } => format!(
+            "oklch({:.3} {:.3} {})",
+            f32::from(lightness_milli) / 1000.0,
+            f32::from(chroma_milli) / 1000.0,
+            hue
+        ),
+    }
 }
 
 fn chat_hue(color: ChatColor) -> f32 {

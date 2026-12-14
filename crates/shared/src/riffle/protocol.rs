@@ -976,7 +976,7 @@ mod tests {
     #[test]
     fn config_defaults_to_the_current_version() {
         assert_eq!(Config::default().version, Config::VERSION);
-        assert_eq!(Config::VERSION, 6);
+        assert_eq!(Config::VERSION, 7);
     }
 
     #[test]

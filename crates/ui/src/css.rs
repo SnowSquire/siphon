@@ -770,7 +770,9 @@ pub const SHEET: &str = css!(
     animation: livePulse 1.8s ease-in-out infinite;
 }
 .status-ball.is-recording {
-    background-color: oklch(0.62 0.19 300);
+    /* The streamer's chat color, as set on the row; purple is only the
+       fallback for a row that never got one. */
+    background-color: var(--channel-color, oklch(0.62 0.19 300));
     animation: livePulse 1.8s ease-in-out infinite;
 }
 .status-ball.is-error {
