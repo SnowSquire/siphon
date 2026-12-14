@@ -155,8 +155,8 @@ pub struct AppInit {
 
 /// One message for the loop's queue.
 pub enum JobDone {
-    AddResolved(String, Box<Result<Option<ChannelDetail>, GqlError>>),
-    LiveRefreshed(u64, Result<Vec<ChannelDetail>, GqlError>),
+    AddResolved(String, Box<Result<gql::FetchedChannel, GqlError>>),
+    LiveRefreshed(u64, Result<gql::FetchedChannels, GqlError>),
     /// A delayed re-ask for a broadcast `stream-up` announced but GQL had
     /// not caught up with yet; the generation is the scheduling token.
     LiveRefreshRetry(u64, Generation),
@@ -1597,7 +1597,7 @@ impl App {
     pub(crate) async fn complete_add_login(
         &mut self,
         login: String,
-        result: Result<Option<ChannelDetail>, GqlError>,
+        result: Result<gql::FetchedChannel, GqlError>,
     ) {
         if !self
             .pending
@@ -1610,49 +1610,52 @@ impl App {
             .retain(|pending| !pending.eq_ignore_ascii_case(&login));
         self.publish_pending();
         match result {
-            Ok(Some(user)) => {
-                tracing::info!(
-                    target: "config",
-                    "resolved {} to id {} ({})",
-                    login,
-                    user.id,
-                    user.display_name
-                );
-                if self
-                    .config
-                    .channels
-                    .iter()
-                    .any(|existing| existing.id == user.id)
-                {
-                    return;
+            Ok(fetched) => {
+                let gql::FetchedChannel { user, impossibles } = fetched;
+                self.report_impossibles(impossibles);
+                if let Some(user) = user {
+                    tracing::info!(
+                        target: "config",
+                        "resolved {} to id {} ({})",
+                        login,
+                        user.id,
+                        user.display_name
+                    );
+                    if self
+                        .config
+                        .channels
+                        .iter()
+                        .any(|existing| existing.id == user.id)
+                    {
+                        return;
+                    }
+                    let id = user.id;
+                    self.bus.log(
+                        LogLevel::Info,
+                        "channel",
+                        format!("added {} ({})", user.login, id),
+                    );
+                    self.config.channels.push(siphon_shared::riffle::Channel {
+                        login: user.login.clone(),
+                        id,
+                        display_name: Some(user.display_name.clone()),
+                        record: false,
+                    });
+                    self.publish_config();
+                    self.track_channel(user);
+                    self.queue_save();
+                    self.ensure_subs(id);
+                    self.sync_channels();
+                    if self.hermes.welcomed() {
+                        self.subscribe_channel(id).await;
+                    }
+                } else {
+                    tracing::info!(
+                        target: "config",
+                        "gql returned no channel named {login}, is it a typo?"
+                    );
+                    self.set_error(format!("channel {login} not found"));
                 }
-                let id = user.id;
-                self.bus.log(
-                    LogLevel::Info,
-                    "channel",
-                    format!("added {} ({})", user.login, id),
-                );
-                self.config.channels.push(siphon_shared::riffle::Channel {
-                    login: user.login.clone(),
-                    id,
-                    display_name: Some(user.display_name.clone()),
-                    record: false,
-                });
-                self.publish_config();
-                self.track_channel(user);
-                self.queue_save();
-                self.ensure_subs(id);
-                self.sync_channels();
-                if self.hermes.welcomed() {
-                    self.subscribe_channel(id).await;
-                }
-            }
-            Ok(None) => {
-                tracing::info!(
-                    target: "config",
-                    "gql returned no channel named {login}, is it a typo?"
-                );
-                self.set_error(format!("channel {login} not found"));
             }
             Err(error) => {
                 tracing::info!(target: "config", "channel resolution failed: {error}");

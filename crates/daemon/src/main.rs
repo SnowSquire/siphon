@@ -476,8 +476,11 @@ async fn resolve_record_variants(
             if args.list {
                 return Err(format!("{login} is not live").into());
             }
+            // No UI bus in record mode: any `impossible:` notes were already
+            // logged at parse time, which is this mode's notification.
             let detail = gql::fetch_channel(client, cfg.client_id.as_deref(), login)
                 .await?
+                .user
                 .ok_or_else(|| format!("no channel named {login}"))?;
             println!("record: waiting for {login} to go live");
             wait_for_stream_up(login, detail.id).await?;

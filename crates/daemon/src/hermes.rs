@@ -267,7 +267,7 @@ pub struct ConnectOutcome {
 /// Outcome of one GQL baseline attempt.
 pub struct BaselineOutcome {
     pub ids: Vec<u64>,
-    pub result: Result<Vec<ChannelDetail>, GqlError>,
+    pub result: Result<gql::FetchedChannels, GqlError>,
 }
 
 impl App {
@@ -406,7 +406,12 @@ impl App {
         let BaselineOutcome { ids, result } = outcome;
         self.baseline = Baseline::Idle;
         match result {
-            Ok(channels) => {
+            Ok(fetched) => {
+                let gql::FetchedChannels {
+                    users: channels,
+                    impossibles,
+                } = fetched;
+                self.report_impossibles(impossibles);
                 if channels.is_empty() {
                     self.impossible("GQL returned no channels for the baseline", None, None);
                     self.schedule_baseline_retry();
@@ -482,6 +487,17 @@ impl App {
         tracing::error!(target: "hermes", "{message}");
         self.bus
             .log_channel(LogLevel::Error, "hermes", message, login, stream_id);
+    }
+
+    /// Surfaces GQL parse impossibilities the same way `impossible` surfaces
+    /// Hermes ones: a bus log entry the UI shows (the parse already logged
+    /// them to the daemon log at fetch time). Every `impossible:` gets a
+    /// notification, whichever layer found it.
+    pub(crate) fn report_impossibles(&self, notes: Vec<gql::ImpossibleNote>) {
+        for note in notes {
+            self.bus
+                .log_channel(LogLevel::Error, "gql", note.message, note.login, None);
+        }
     }
 
     /// The persisted follow entry for one channel, if there is one.
@@ -1749,14 +1765,20 @@ impl App {
 
     /// Applies a finished `stream-up` refresh: the fresh user replaces the
     /// optimistic baseline.
-    pub fn complete_live_refresh(&mut self, id: u64, result: Result<Vec<ChannelDetail>, GqlError>) {
+    pub fn complete_live_refresh(
+        &mut self,
+        id: u64,
+        result: Result<gql::FetchedChannels, GqlError>,
+    ) {
         let wanted = self.channels.contains_key(&id)
             || self.config.channels.iter().any(|channel| channel.id == id);
         if !wanted {
             return;
         }
         match result {
-            Ok(users) => {
+            Ok(fetched) => {
+                let gql::FetchedChannels { users, impossibles } = fetched;
+                self.report_impossibles(impossibles);
                 let Some(mut user) = users.into_iter().find(|user| user.id == id) else {
                     self.impossible("stream-up refresh omitted the channel", None, None);
                     self.schedule_live_refresh_retry(id);

@@ -97,6 +97,34 @@ pub struct StreamGame {
     pub display_name: String,
 }
 
+/// A state Twitch is not supposed to produce, found while parsing a GQL
+/// user and dropped with it. The daemon log carries it at parse time; the
+/// fetch result carries it back so the app can also surface it to the UI
+/// (every `impossible:` gets a notification, not just a log line).
+#[derive(Debug, Clone)]
+pub struct ImpossibleNote {
+    pub message: String,
+    /// The login the bad user carried, when it had one: attaches the
+    /// notification to that channel's log view.
+    pub login: Option<String>,
+}
+
+/// One resolved login's outcome: the user if it parsed, plus any
+/// `impossible:` notes dropped along the way.
+#[derive(Debug, Clone)]
+pub struct FetchedChannel {
+    pub user: Option<ChannelDetail>,
+    pub impossibles: Vec<ImpossibleNote>,
+}
+
+/// A batch resolve's outcome: the users that parsed, plus any
+/// `impossible:` notes dropped along the way.
+#[derive(Debug, Clone)]
+pub struct FetchedChannels {
+    pub users: Vec<ChannelDetail>,
+    pub impossibles: Vec<ImpossibleNote>,
+}
+
 impl ChannelDetail {
     /// The UI entity for this channel.
     ///
@@ -295,20 +323,25 @@ fn parse_twitch_color(raw: &str) -> Option<ChatColor> {
 /// when an edge changes its response, and there is no backend here to assert
 /// that against: leave the evidence in the log rather than silently dropping
 /// the user.
-fn impossible_gql(field: &str, login: &str) {
-    tracing::error!(target: "gql", "impossible: GQL user without {field} ({login})");
+fn impossible_gql(field: &str, login: &str) -> ImpossibleNote {
+    let message = format!("impossible: GQL user without {field} ({login})");
+    tracing::error!(target: "gql", "{message}");
+    ImpossibleNote {
+        message,
+        login: (!login.is_empty()).then(|| login.to_owned()),
+    }
 }
 
 impl GqlUser {
-    fn into_channel(self) -> Option<ChannelDetail> {
+    /// Parses into a channel detail, or drops the user with the
+    /// `impossible:` note that says which expected field was absent.
+    fn into_channel(self) -> (Option<ChannelDetail>, Option<ImpossibleNote>) {
         let login = self.login.clone().unwrap_or_default();
         let Some(settings) = self.broadcast_settings else {
-            impossible_gql("broadcastSettings", &login);
-            return None;
+            return (None, Some(impossible_gql("broadcastSettings", &login)));
         };
         let Some(id) = self.id else {
-            impossible_gql("id", &login);
-            return None;
+            return (None, Some(impossible_gql("id", &login)));
         };
         let chat_color = self
             .chat_color
@@ -360,43 +393,43 @@ impl GqlUser {
             );
         }
         let Some(login) = self.login.filter(|login| !login.is_empty()) else {
-            impossible_gql("login", &login);
-            return None;
+            return (None, Some(impossible_gql("login", &login)));
         };
         let Some(display_name) = self.display_name.filter(|name| !name.is_empty()) else {
-            impossible_gql("displayName", &login);
-            return None;
+            return (None, Some(impossible_gql("displayName", &login)));
         };
         let Some(profile_image_url) = self.profile_image_url.filter(|url| !url.is_empty()) else {
-            impossible_gql("profileImageURL", &login);
-            return None;
+            return (None, Some(impossible_gql("profileImageURL", &login)));
         };
-        Some(ChannelDetail {
-            id,
-            chat_color,
-            login,
-            display_name,
-            profile_image_url,
-            avatar: None,
-            stream_id,
-            last_stream_id: None,
-            live_announced: false,
-            announced_stream_id: None,
-            stream_title: settings.title.filter(|title| !title.is_empty()),
-            stream_start,
-            last_live,
-            game: settings.game.and_then(|game| {
-                Some(StreamGame {
-                    id: game.id?,
-                    name: game.name?,
-                    display_name: game.display_name?,
-                })
+        (
+            Some(ChannelDetail {
+                id,
+                chat_color,
+                login,
+                display_name,
+                profile_image_url,
+                avatar: None,
+                stream_id,
+                last_stream_id: None,
+                live_announced: false,
+                announced_stream_id: None,
+                stream_title: settings.title.filter(|title| !title.is_empty()),
+                stream_start,
+                last_live,
+                game: settings.game.and_then(|game| {
+                    Some(StreamGame {
+                        id: game.id?,
+                        name: game.name?,
+                        display_name: game.display_name?,
+                    })
+                }),
+                collaboration_viewers,
+                viewers,
+                live,
+                error: None,
             }),
-            collaboration_viewers,
-            viewers,
-            live,
-            error: None,
-        })
+            None,
+        )
     }
 }
 
@@ -425,13 +458,14 @@ async fn post(client: &Client, client_id: &str, body: &[u8]) -> Result<Vec<u8>, 
     Ok(body)
 }
 
-/// Resolves one login. `Ok(None)` means the login does not resolve (unknown
-/// login or an unparseable user); `Err` is a transport or decode failure.
+/// Resolves one login. `user: None` means the login does not resolve
+/// (unknown login or an unparseable user, the latter also carrying its
+/// `impossible:` note); `Err` is a transport or decode failure.
 pub async fn fetch_channel(
     client: &Client,
     client_id: Option<&str>,
     login: &str,
-) -> Result<Option<ChannelDetail>, GqlError> {
+) -> Result<FetchedChannel, GqlError> {
     let body = sonic_rs::to_vec(&sonic_rs::json!({
         "query": USER_BY_LOGIN_QUERY,
         "variables": { "login": login },
@@ -440,11 +474,11 @@ pub async fn fetch_channel(
     tracing::info!(target: "gql", "request: login={login:?}");
     let payload = post(client, configured_client_id(client_id), &body).await?;
     let response: GqlLoginResponse = sonic_rs::from_slice(&payload)?;
-    let user = response
+    let (user, note) = response
         .data
         .and_then(|data| data.user)
-        .and_then(GqlUser::into_channel)
-        .filter(|user| user.login.eq_ignore_ascii_case(login));
+        .map_or((None, None), GqlUser::into_channel);
+    let user = user.filter(|user| user.login.eq_ignore_ascii_case(login));
     if let Some(user) = &user {
         tracing::info!(
             target: "gql",
@@ -456,7 +490,10 @@ pub async fn fetch_channel(
     } else {
         tracing::info!(target: "gql", "no user resolved for login={login:?}");
     }
-    Ok(user)
+    Ok(FetchedChannel {
+        user,
+        impossibles: note.into_iter().collect(),
+    })
 }
 
 /// Resolves a batch of channel ids for the Hermes baseline and `stream-up`
@@ -465,7 +502,7 @@ pub async fn fetch_channels(
     client: &Client,
     client_id: Option<&str>,
     ids: &[u64],
-) -> Result<Vec<ChannelDetail>, GqlError> {
+) -> Result<FetchedChannels, GqlError> {
     let body = sonic_rs::to_vec(&sonic_rs::json!({
         "query": USERS_BY_IDS_QUERY,
         "variables": { "ids": ids.iter().map(ToString::to_string).collect::<Vec<_>>() },
@@ -474,13 +511,23 @@ pub async fn fetch_channels(
     tracing::info!(target: "gql", "request: ids={ids:?}");
     let payload = post(client, configured_client_id(client_id), &body).await?;
     let response: GqlIdsResponse = sonic_rs::from_slice(&payload)?;
-    let users = response
+    let mut users = Vec::new();
+    let mut impossibles = Vec::new();
+    for raw in response
         .data
         .and_then(|data| data.users)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|raw| raw.and_then(GqlUser::into_channel))
-        .collect::<Vec<_>>();
+        .flatten()
+    {
+        let (user, note) = raw.into_channel();
+        if let Some(user) = user {
+            users.push(user);
+        }
+        if let Some(note) = note {
+            impossibles.push(note);
+        }
+    }
     tracing::info!(
         target: "gql",
         "parsed {} user(s): {}",
@@ -496,7 +543,7 @@ pub async fn fetch_channels(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Ok(users)
+    Ok(FetchedChannels { users, impossibles })
 }
 
 /// Downloads one small asset (an avatar) into memory, up to `limit` bytes.
@@ -528,7 +575,7 @@ mod tests {
             .and_then(|data| data.users)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|raw| raw.and_then(GqlUser::into_channel))
+            .filter_map(|raw| raw.and_then(|user| user.into_channel().0))
             .collect()
     }
 
@@ -537,7 +584,27 @@ mod tests {
         response
             .data
             .and_then(|data| data.user)
-            .and_then(GqlUser::into_channel)
+            .and_then(|user| user.into_channel().0)
+    }
+
+    #[test]
+    fn a_user_missing_an_expected_field_yields_an_impossible_note() {
+        // No profileImageURL: the user is dropped, and the note that comes
+        // back is what the app surfaces to the UI as a notification.
+        let body = br#"{"data":{"user":{"id":"7","login":"sunnys",
+            "displayName":"Sunnys",
+            "broadcastSettings":{"title":"mock broadcast","game":null},
+            "stream":null,"lastBroadcast":null}}}"#;
+        let response: GqlLoginResponse = sonic_rs::from_slice(body).unwrap();
+        let user = response.data.and_then(|data| data.user).expect("user");
+        let (detail, note) = user.into_channel();
+        assert!(detail.is_none());
+        let note = note.expect("impossible note");
+        assert_eq!(
+            note.message,
+            "impossible: GQL user without profileImageURL (sunnys)"
+        );
+        assert_eq!(note.login.as_deref(), Some("sunnys"));
     }
 
     /// The mock edge (`servermock/main.ts`) answers this exact shape.
