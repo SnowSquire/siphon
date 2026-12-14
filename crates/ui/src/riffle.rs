@@ -282,7 +282,7 @@ pub async fn run(
     intents: kanal::Receiver<Intent>,
     wake: Arc<Wake>,
     events: kanal::Sender<UiEvent>,
-    notify: Option<kanal::Sender<StreamEvent>>,
+    notify: Option<kanal::Sender<crate::notify::NotifyEvent>>,
 ) {
     let settings = siphon_shared::settings::load(crate::service::APP_ID);
     let mut target = Target::of(settings.active(), crate::service::APP_ID);
@@ -395,7 +395,7 @@ async fn serve_connection(
     intents: &kanal::Receiver<Intent>,
     wake: &Arc<Wake>,
     events: &kanal::Sender<UiEvent>,
-    notify: Option<&kanal::Sender<StreamEvent>>,
+    notify: Option<&kanal::Sender<crate::notify::NotifyEvent>>,
 ) -> End {
     let client = Rc::new(client);
     // Media rides the same connection as the control plane on both carriers: a
@@ -587,9 +587,19 @@ async fn serve_connection(
             // newest when full, because a toast is best-effort.
             if let ClientEvent::Update(update) = &event
                 && let Some(tx) = notify
-                && let Update::StreamEvent(stream) = &**update
             {
-                let _ = tx.try_send((**stream).clone());
+                match &**update {
+                    Update::StreamEvent(stream) => {
+                        let _ = tx.try_send(crate::notify::NotifyEvent::Stream((**stream).clone()));
+                    }
+                    // An impossible reaches the log panel as an entry; the
+                    // toast is its interruption, fed here before the queue
+                    // for the same reason transitions are.
+                    Update::Log(entry) if crate::notify::is_impossible(entry) => {
+                        let _ = tx.try_send(crate::notify::NotifyEvent::Impossible(entry.clone()));
+                    }
+                    _ => {}
+                }
             }
             let forwarded = match event {
                 ClientEvent::Snapshot(snapshot) => events.try_send(UiEvent::Snapshot(snapshot)),

@@ -1786,10 +1786,15 @@ impl App {
                 };
                 let lagged = !user.live;
                 if lagged {
-                    self.impossible(
-                        "GQL reported a channel offline in a stream-up refresh",
-                        Some(user.login.clone()),
-                        user.stream_id,
+                    // Not impossible, however often it was first logged as
+                    // one: GQL metadata lags `stream-up` by seconds on
+                    // essentially every go-live, and the caller schedules a
+                    // delayed identity retry below. An expected, handled
+                    // transient gets an info line, not a notification.
+                    tracing::info!(
+                        target: "hermes",
+                        "GQL has not caught up with {} going live yet; identity retry scheduled",
+                        user.login
                     );
                 }
                 if user.stream_id.is_some() {

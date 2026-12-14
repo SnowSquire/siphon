@@ -5,7 +5,9 @@
 //! text (or nothing) from the client's switches, word filter and mute window,
 //! and both consumers call it: the window pushes the result into its
 //! notification center, and the worker spawned by [`spawn_worker`] raises the
-//! OS toast.
+//! OS toast. Daemon `impossible:` log entries toast through the same worker
+//! ([`decide_impossible`]): a state Twitch is not supposed to produce is
+//! worth interrupting for, on top of the log-panel entry it already gets.
 //!
 //! The toast cannot live on the window thread. A window hidden in the tray
 //! draws no frames, and the reactive task that drains daemon events is only
@@ -20,6 +22,8 @@
 #[cfg(windows)]
 use std::collections::HashMap;
 
+use siphon_shared::riffle::LogEntry;
+use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
 use siphon_shared::settings::ClientSettings;
@@ -102,6 +106,41 @@ pub fn decide(
     }
 }
 
+/// One thing the toast worker may raise an OS toast for: a stream
+/// transition the window also records in its notification center, or a
+/// daemon `impossible:` log entry, which the window only files in its log
+/// panel — the toast is how it interrupts when the window is in the tray.
+// The fields are read only by the Windows toast thread (`spawn_worker`);
+// on other platforms the channel type exists but carries nothing.
+#[allow(dead_code)]
+pub enum NotifyEvent {
+    Stream(StreamEvent),
+    Impossible(LogEntry),
+}
+
+/// Whether a daemon log entry is an `impossible:` — an error-level line
+/// carrying the prefix both impossible helpers (`hermes` and `gql`) stamp.
+pub fn is_impossible(entry: &LogEntry) -> bool {
+    entry.level == LogLevel::Error && entry.message.starts_with("impossible:")
+}
+
+/// The toast one impossible becomes, or `None` for any other log entry.
+/// No settings gate: these are diagnostics about Twitch states nobody
+/// opted into, and muting them per-channel would need an identity the
+/// entry does not carry beyond its login.
+// Only the Windows toast thread (and tests) consume this: see `NotifyEvent`.
+#[allow(dead_code)]
+pub fn decide_impossible(entry: &LogEntry) -> Option<(String, String)> {
+    if !is_impossible(entry) {
+        return None;
+    }
+    let summary = entry.login.as_ref().map_or_else(
+        || "Siphon: impossible state".to_owned(),
+        |login| format!("[{login}] impossible state"),
+    );
+    Some((summary, entry.message.clone()))
+}
+
 /// Starts the toast thread and returns the sender the RPC worker clones
 /// transitions into. `None` when the thread could not start: the window's
 /// notification center still records every transition, only the OS toast is
@@ -112,8 +151,8 @@ pub fn decide(
 /// small, and transitions are rare. The mute window is this thread's own,
 /// fed by the same `Offline` events the window sees.
 #[cfg(windows)]
-pub fn spawn_worker() -> Option<kanal::Sender<StreamEvent>> {
-    let (tx, rx) = kanal::bounded::<StreamEvent>(WORKER_QUEUE);
+pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
+    let (tx, rx) = kanal::bounded::<NotifyEvent>(WORKER_QUEUE);
     let started = std::thread::Builder::new()
         .name("notify".to_owned())
         .spawn(move || {
@@ -121,24 +160,41 @@ pub fn spawn_worker() -> Option<kanal::Sender<StreamEvent>> {
             let apartment = init_apartment();
             let mut muted: HashMap<u64, i64> = HashMap::new();
             while let Ok(event) = rx.recv() {
-                if event.kind == StreamEventKind::Offline {
-                    muted.insert(event.view.id, event.at_ms);
-                    continue;
+                match event {
+                    NotifyEvent::Stream(event) => {
+                        if event.kind == StreamEventKind::Offline {
+                            muted.insert(event.view.id, event.at_ms);
+                            continue;
+                        }
+                        let settings = siphon_shared::settings::load(crate::service::APP_ID);
+                        let Some((summary, body)) =
+                            decide(&settings, &event, muted.get(&event.view.id).copied())
+                        else {
+                            continue;
+                        };
+                        let image = event.view.avatar.as_deref().and_then(crate::avatar::cached);
+                        show(
+                            &summary,
+                            &body,
+                            settings.notifications.sound,
+                            image.as_deref(),
+                            Some(&event.view.login),
+                        );
+                    }
+                    NotifyEvent::Impossible(entry) => {
+                        let settings = siphon_shared::settings::load(crate::service::APP_ID);
+                        let Some((summary, body)) = decide_impossible(&entry) else {
+                            continue;
+                        };
+                        show(
+                            &summary,
+                            &body,
+                            settings.notifications.sound,
+                            None,
+                            entry.login.as_deref(),
+                        );
+                    }
                 }
-                let settings = siphon_shared::settings::load(crate::service::APP_ID);
-                let Some((summary, body)) =
-                    decide(&settings, &event, muted.get(&event.view.id).copied())
-                else {
-                    continue;
-                };
-                let image = event.view.avatar.as_deref().and_then(crate::avatar::cached);
-                show(
-                    &summary,
-                    &body,
-                    settings.notifications.sound,
-                    image.as_deref(),
-                    Some(&event.view.login),
-                );
             }
             #[cfg(windows)]
             if apartment {
@@ -370,5 +426,56 @@ mod tests {
     fn offline_is_never_a_toast() {
         let settings = ClientSettings::default();
         assert!(decide(&settings, &event(StreamEventKind::Offline, false), None).is_none());
+    }
+
+    fn log_entry(level: LogLevel, message: &str, login: Option<&str>) -> LogEntry {
+        LogEntry {
+            seq: 1,
+            at_ms: 1_000_000,
+            level,
+            target: "hermes".to_owned(),
+            message: message.to_owned(),
+            login: login.map(str::to_owned),
+            stream_id: None,
+        }
+    }
+
+    #[test]
+    fn every_impossible_toasts_but_nothing_else_does() {
+        let with_login = log_entry(
+            LogLevel::Error,
+            "impossible: GQL user without id (someone)",
+            Some("someone"),
+        );
+        assert!(is_impossible(&with_login));
+        assert_eq!(
+            decide_impossible(&with_login),
+            Some((
+                "[someone] impossible state".to_owned(),
+                "impossible: GQL user without id (someone)".to_owned(),
+            ))
+        );
+
+        let anonymous = log_entry(
+            LogLevel::Error,
+            "impossible: reconnect message without a url",
+            None,
+        );
+        assert_eq!(
+            decide_impossible(&anonymous),
+            Some((
+                "Siphon: impossible state".to_owned(),
+                "impossible: reconnect message without a url".to_owned(),
+            ))
+        );
+
+        // The prefix alone is not enough, nor is the level alone: both
+        // daemon impossible helpers stamp error + prefix together.
+        let info = log_entry(LogLevel::Info, "impossible: not an error", None);
+        assert!(!is_impossible(&info));
+        assert!(decide_impossible(&info).is_none());
+        let other_error = log_entry(LogLevel::Error, "disconnected from Twitch", None);
+        assert!(!is_impossible(&other_error));
+        assert!(decide_impossible(&other_error).is_none());
     }
 }
