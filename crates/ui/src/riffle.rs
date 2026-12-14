@@ -281,6 +281,7 @@ pub async fn run(
     intents: kanal::Receiver<Intent>,
     wake: Arc<Wake>,
     events: kanal::Sender<UiEvent>,
+    notify: Option<kanal::Sender<StreamEvent>>,
 ) {
     let settings = siphon_shared::settings::load(crate::service::APP_ID);
     let mut target = Target::of(settings.active(), crate::service::APP_ID);
@@ -303,7 +304,7 @@ pub async fn run(
                 {
                     return;
                 }
-                match serve_connection(client, &intents, &wake, &events).await {
+                match serve_connection(client, &intents, &wake, &events, notify.as_ref()).await {
                     End::UiGone => return,
                     // The window has already been told, and the file it writes
                     // is what a later start reads; this connection is finished.
@@ -393,6 +394,7 @@ async fn serve_connection(
     intents: &kanal::Receiver<Intent>,
     wake: &Arc<Wake>,
     events: &kanal::Sender<UiEvent>,
+    notify: Option<&kanal::Sender<StreamEvent>>,
 ) -> End {
     let client = Rc::new(client);
     // Media rides the same connection as the control plane on both carriers: a
@@ -577,6 +579,17 @@ async fn serve_connection(
         loop {
             let event = queue.borrow_mut().pop_front();
             let Some(event) = event else { break };
+            // The OS toast is raised from `notify`'s own thread, fed here —
+            // before the UI-bound queue below, which a window hidden in the
+            // tray stops draining for as long as it stays hidden. A clone is
+            // the price of one transition; the queue is bounded and drops the
+            // newest when full, because a toast is best-effort.
+            if let ClientEvent::Update(update) = &event
+                && let Some(tx) = notify
+                && let Update::StreamEvent(stream) = &**update
+            {
+                let _ = tx.try_send((**stream).clone());
+            }
             let forwarded = match event {
                 ClientEvent::Snapshot(snapshot) => events.try_send(UiEvent::Snapshot(snapshot)),
                 ClientEvent::Update(update) => events.try_send(UiEvent::Update(update)),
@@ -1007,74 +1020,22 @@ impl UiState {
         self.avatars.set(Rc::new(avatars));
     }
 
-    /// The local picture for a row, when this client has it.
-    fn avatar_file(&self, view: &ChannelView) -> Option<String> {
-        let id = view.avatar.as_deref()?;
-        self.avatars.get_untracked().get(id).cloned()
-    }
-
-    /// Turns one stream transition into a notification, or drops it.
+    /// Turns one stream transition into a notification-center entry, or drops
+    /// it.
     ///
     /// The daemon publishes every transition; the switches, the word filter and
-    /// the mute window live here, which is what moving notification policy out
-    /// of the daemon means in practice.
-    fn on_stream_event(&self, event: StreamEvent) {
-        let settings = self.settings.get_untracked();
-        let prefs = settings.channel(event.view.id);
-        let policy = settings.notifications;
+    /// the mute window live in [`crate::notify::decide`], which the OS-toast
+    /// thread calls too — raising that toast here would tie it to a frame,
+    /// and a window hidden in the tray draws none.
+    fn on_stream_event(&self, event: &StreamEvent) {
         if event.kind == StreamEventKind::Offline {
             self.muted.borrow_mut().insert(event.view.id, event.at_ms);
             return;
         }
-        let (summary, body) = match event.kind {
-            StreamEventKind::Live => {
-                if !prefs.notify_live {
-                    return;
-                }
-                let body = match (event.view.game.as_deref(), event.view.title.as_deref()) {
-                    (Some(game), Some(title)) => format!("{title} — {game}"),
-                    (Some(game), None) => game.to_owned(),
-                    (None, Some(title)) => title.to_owned(),
-                    (None, None) => String::new(),
-                };
-                (format!("[{}] is LIVE", event.view.display_name), body)
-            }
-            StreamEventKind::Title | StreamEventKind::Game => {
-                // Title churn mid-broadcast is noise, and so is the minutes
-                // after a stream ends; a restream is a `Live` event and always
-                // gets through.
-                if !policy.title_changes || !prefs.notify_titles || event.view.live {
-                    return;
-                }
-                if self.muted(
-                    event.view.id,
-                    event.at_ms,
-                    policy.mute_after_stream_down_secs,
-                ) {
-                    return;
-                }
-                let is_title = event.kind == StreamEventKind::Title;
-                let (what, value) = if is_title {
-                    ("title", event.view.title.clone().unwrap_or_default())
-                } else {
-                    ("game", event.view.game.clone().unwrap_or_default())
-                };
-                if is_title
-                    && !policy.filtered_words.is_empty()
-                    && crate::matcher::Matcher::new(&policy.filtered_words).is_match(&value)
-                {
-                    return;
-                }
-                let body = event
-                    .previous
-                    .filter(|old| !old.is_empty())
-                    .map_or_else(|| value.clone(), |old| format!("{old} → {value}"));
-                (
-                    format!("[{}] {what} changed", event.view.display_name),
-                    body,
-                )
-            }
-            StreamEventKind::Offline => return,
+        let settings = self.settings.get_untracked();
+        let muted_at = self.muted.borrow().get(&event.view.id).copied();
+        let Some((summary, body)) = crate::notify::decide(&settings, event, muted_at) else {
+            return;
         };
         let id = self.notice_seq.get();
         self.notice_seq.set(id.wrapping_add(1));
@@ -1082,32 +1043,14 @@ impl UiState {
         notices.push(Notice {
             id,
             at_ms: event.at_ms,
-            summary: summary.clone(),
-            body: body.clone(),
+            summary,
+            body,
         });
         if notices.len() > NOTIFICATION_CAP {
             let drop = notices.len() - NOTIFICATION_CAP;
             notices.drain(..drop);
         }
         self.notices.set(Rc::new(notices));
-        let image = self.avatar_file(&event.view);
-        crate::notify::show(
-            &summary,
-            &body,
-            policy.sound,
-            image.as_deref(),
-            Some(&event.view.login),
-        );
-    }
-
-    /// Whether a channel's title/game notices are still muted by a recent
-    /// `stream-down`.
-    fn muted(&self, id: u64, now_ms: i64, secs: u64) -> bool {
-        let window = i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000);
-        self.muted
-            .borrow()
-            .get(&id)
-            .is_some_and(|at| now_ms.saturating_sub(*at) < window)
     }
 
     /// Puts the rows in display order. The guard matters: an upsert that does
@@ -1205,7 +1148,7 @@ impl UiState {
             }
             // An edge, not state: the daemon publishes it uncoalesced precisely
             // so this decision can see every transition.
-            Update::StreamEvent(event) => self.on_stream_event(*event),
+            Update::StreamEvent(event) => self.on_stream_event(&event),
             Update::Log(entry) => {
                 let mut logs = (*self.logs.get_untracked()).clone();
                 // A reconnect replays the snapshot and then the updates that

@@ -574,6 +574,9 @@ impl App {
         let Some(mut conn) = conns[id].take() else {
             return;
         };
+        // The pair of `rpc: client connected`: without it a log cannot say
+        // whether a UI that stopped updating went away or was dropped here.
+        info!("rpc: client disconnected");
         // Collect first: stopping a producer mutates the connection while the
         // lane set is borrowed.
         let keys: Vec<StreamKey> = conn.lanes.iter().cloned().collect();

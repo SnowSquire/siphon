@@ -1,16 +1,19 @@
 //! System tray icon with an Open/Quit menu; left-click shows the window
 //! without opening the menu.
 //!
-//! A raw `Shell_NotifyIconW` icon on a hidden message window: the icon,
-//! tooltip, and Open/Quit menu are registered directly with the shell, so
-//! tray clicks arrive as window messages on the GUI thread. What a click
-//! does is carried out right there rather than queued for a frame, because a
-//! window put away in the tray draws none: a click that brought it back
-//! would otherwise wait for the window it was meant to bring back.
-//! Notifications stay on WinRT toasts in `notifier`, never on the legacy
-//! `NIF_INFO` balloon this same struct could show.
+//! A raw `Shell_NotifyIconW` icon on a hidden message window, owned by a
+//! thread of its own: the window is created there and its messages are
+//! pumped there, so the modal menu `TrackPopupMenuEx` runs can block
+//! nothing but that thread — never the rendering one. A click's action is
+//! posted to the UI thread (`zgui::reactive::Ui`) and carried out there,
+//! where the window handles live; the wake that post raises flushes even a
+//! tray-hidden window, so showing it from the tray does not wait for a
+//! frame the hidden window will never be handed.
+//! Notifications stay on WinRT toasts, never on the legacy `NIF_INFO`
+//! balloon this same struct could show.
 //! The `Tray` value must stay alive for the icon to remain: dropping it
-//! removes the icon, and `Tray` always owns one — absence of a tray is
+//! closes the tray window on its thread and joins that thread, and `Tray`
+//! always owns one — absence of a tray is
 //! `Option<Tray>::None` at the call site, never a flag inside `Tray`.
 
 use std::cell::RefCell;
@@ -49,13 +52,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW;
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyMenu;
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::HMENU;
 use windows_sys::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
 use windows_sys::Win32::UI::WindowsAndMessaging::LR_DEFAULTCOLOR;
 use windows_sys::Win32::UI::WindowsAndMessaging::MF_STRING;
+use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 use windows_sys::Win32::UI::WindowsAndMessaging::RegisterClassW;
 use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -64,8 +71,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::TPM_BOTTOMALIGN;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_LEFTALIGN;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD;
 use windows_sys::Win32::UI::WindowsAndMessaging::TrackPopupMenuEx;
+use windows_sys::Win32::UI::WindowsAndMessaging::TranslateMessage;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONDBLCLK;
@@ -117,42 +127,143 @@ const TOOLTIP: &str = "Siphon Dev";
 #[cfg(not(debug_assertions))]
 const TOOLTIP: &str = "Siphon";
 
-/// Owns the tray icon and its message window. Held alive for the app
-/// lifetime; dropping removes the icon from the tray.
+/// Owns the tray thread. Held alive for the app lifetime; dropping asks
+/// the thread to close its window and joins it.
 pub struct Tray {
     hwnd: HWND,
-    icon: HICON,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Builds the tray icon. Call on the GUI thread so the message window that
-/// receives the shell callbacks pumps with the event loop.
+/// Starts the tray thread and waits until its window exists and the icon
+/// is added, so a failure is still reported at startup, where the caller
+/// logs it as before.
 pub fn build() -> eros::Result<Tray> {
-    let hwnd = ensure_window()?;
-    let icon = load_icon()?;
-    add_icon(hwnd, icon)?;
+    let (ready_tx, ready_rx) = kanal::bounded::<Result<isize, String>>(1);
+    let thread = std::thread::Builder::new()
+        .name("tray".to_owned())
+        .spawn(move || run(&ready_tx))
+        .map_err(|error| eros::error!("could not start the tray thread: {error}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(hwnd)) => Ok(Tray {
+            hwnd: hwnd as HWND,
+            thread: Some(thread),
+        }),
+        Ok(Err(message)) => {
+            let _ = thread.join();
+            eros::bail!("{message}")
+        }
+        Err(error) => {
+            let _ = thread.join();
+            eros::bail!("tray thread ended before it was ready: {error}")
+        }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        if !self.hwnd.is_null() {
+            // SAFETY: the posted message carries no pointers; the tray
+            // thread owns the window and tears it (and the icon) down on
+            // `WM_CLOSE`, in its own procedure. A window already gone
+            // makes the post simply fail.
+            unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The tray thread: window, icon and pump live here for its whole life,
+/// so nothing the shell does on this thread — above all the modal menu —
+/// can stall the rendering one.
+fn run(ready: &kanal::Sender<Result<isize, String>>) {
+    let hwnd = match ensure_window() {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            let _ = ready.send(Err(error.to_string()));
+            return;
+        }
+    };
+    let icon = match load_icon() {
+        Ok(icon) => icon,
+        Err(error) => {
+            // SAFETY: window created above, on this thread, and not yet
+            // pumped; destroying it here is its owner's call.
+            unsafe { DestroyWindow(hwnd) };
+            let _ = ready.send(Err(error.to_string()));
+            return;
+        }
+    };
+    if let Err(error) = add_icon(hwnd, icon) {
+        // SAFETY: icon created above, on this thread; `add_icon` failed
+        // before the shell took it, so no `NIM_DELETE` is owed.
+        unsafe { DestroyIcon(icon) };
+        // SAFETY: as above.
+        unsafe { DestroyWindow(hwnd) };
+        let _ = ready.send(Err(error.to_string()));
+        return;
+    }
     if let Ok(mut guard) = icon_state().lock() {
         *guard = Some(TrayIconState { hwnd, icon });
     }
     // Posted to from another thread by `show`, which may not touch a window.
     TRAY_HWND.store(hwnd as isize, Ordering::Release);
-    Ok(Tray { hwnd, icon })
+    if ready.send(Ok(hwnd as isize)).is_err() {
+        // The caller is gone; tear down here rather than pump for nobody.
+        remove_icon(hwnd);
+        // SAFETY: our window, destroyed by its owning thread. Its
+        // procedure posts the quit this thread never pumps; harmless.
+        unsafe { DestroyWindow(hwnd) };
+        TRAY_HWND.store(0, Ordering::Release);
+        return;
+    }
+    pump();
+    TRAY_HWND.store(0, Ordering::Release);
 }
 
-impl Drop for Tray {
-    fn drop(&mut self) {
-        let nid: NOTIFYICONDATAW = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: TRAY_ID,
-            ..Default::default()
-        };
-        // SAFETY: populated with the id from `add_icon`; the shell stops
-        // tracking the icon.
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
-        // SAFETY: icon created by `load_icon` and owned by this value.
-        unsafe { DestroyIcon(self.icon) };
-        // SAFETY: message window created by `ensure_window` for this value.
-        unsafe { DestroyWindow(self.hwnd) };
+/// Removes the icon from the tray and destroys its handle. Runs on the
+/// tray thread, which owns both.
+fn remove_icon(hwnd: HWND) {
+    let icon = icon_state()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+        .map(|state| state.icon);
+    let nid: NOTIFYICONDATAW = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..Default::default()
+    };
+    // SAFETY: populated with the id from `add_icon`; the shell stops
+    // tracking the icon.
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+    if let Some(icon) = icon {
+        // SAFETY: icon created by `load_icon` on this thread and owned
+        // by `icon_state` until this take.
+        unsafe { DestroyIcon(icon) };
+    }
+}
+
+/// The tray thread's message loop, until `WM_QUIT`.
+fn pump() {
+    // SAFETY: a zeroed `MSG` is the documented starting value;
+    // `GetMessageW` fills it for the call.
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `msg` points at storage the call owns for its duration;
+        // 0 (`WM_QUIT`) and -1 (error) both end the pump.
+        let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if got <= 0 {
+            break;
+        }
+        // SAFETY: `msg` was just filled by `GetMessageW` from this
+        // thread's queue.
+        unsafe { TranslateMessage(&msg) };
+        // SAFETY: dispatching a message this thread retrieved. Our
+        // window's procedure handles tray input; the rest is default.
+        unsafe { DispatchMessageW(&msg) };
     }
 }
 
@@ -160,21 +271,40 @@ impl Drop for Tray {
 type Handler = Rc<dyn Fn(TrayAction)>;
 
 thread_local! {
-    /// What a tray click does, installed by the window that owns the UI. A
-    /// window put away in the tray runs no frames, so a click has to be
-    /// carried out by the GUI thread that receives it, not queued for one.
+    /// What a tray click does, installed and read on the UI thread alone:
+    /// the closure holds that thread's window handles, which are bound to
+    /// it. The tray thread reaches it only through a closure posted to
+    /// that thread, never by calling it.
     static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
 }
 
+/// The UI thread, for posting a click's action to it from the tray thread.
+/// Taken where the handler is installed; the queue behind it is this
+/// process's one UI thread for its whole life.
+static UI_HANDLE: OnceLock<zgui::reactive::Ui> = OnceLock::new();
+
 /// Installs what a tray click does. Called from the window's component, the
-/// first place a window handle exists.
+/// first place a window handle exists — which is also the first place a
+/// handle to this UI thread can be taken.
 pub fn set_action_handler(handler: impl Fn(TrayAction) + 'static) {
+    let _ = UI_HANDLE.set(zgui::reactive::ui());
     HANDLER.with(|slot| *slot.borrow_mut() = Some(Rc::new(handler)));
 }
 
-/// Runs the installed handler, if there is one. Cloned out first, so a handler
-/// that tears anything down cannot pull the closure out from under itself.
+/// Tray-thread side of a click: post the action to the UI thread, where
+/// the handles it needs live. The post's wake flushes there even while
+/// the window is hidden in the tray, so showing it from here does not
+/// wait for a frame.
 fn dispatch(action: TrayAction) {
+    if let Some(ui) = UI_HANDLE.get() {
+        ui.post(move || dispatch_local(action));
+    }
+}
+
+/// Runs the installed handler, if there is one, on the UI thread. Cloned
+/// out first, so a handler that tears anything down cannot pull the
+/// closure out from under itself.
+fn dispatch_local(action: TrayAction) {
     let handler = HANDLER.with(|slot| slot.borrow().clone());
     if let Some(handler) = handler {
         handler(action);
@@ -205,8 +335,8 @@ struct TrayIconState {
     icon: HICON,
 }
 
-// SAFETY: the handles are only ever touched on the GUI thread that owns the
-// tray; the mutex never moves them across threads for use.
+// SAFETY: the handles are only ever touched on the tray thread that owns
+// them; the mutex never moves them across threads for use.
 unsafe impl Send for TrayIconState {}
 
 /// Live icon for re-adding after Explorer restarts.
@@ -522,13 +652,26 @@ fn ensure_window() -> eros::Result<HWND> {
 }
 
 /// Routes shell callbacks to tray actions; Explorer restarts re-add the
-/// icon. Runs on the GUI thread that pumps the message window.
+/// icon. Runs on the tray thread that pumps this window.
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_CLOSE {
+        // The `Tray` value went away: the window comes down on the thread
+        // that owns it, icon first. Destroying it sends `WM_DESTROY`.
+        remove_icon(hwnd);
+        // SAFETY: our own window, created by `ensure_window` on this thread.
+        unsafe { DestroyWindow(hwnd) };
+        return 0;
+    }
+    if msg == WM_DESTROY {
+        // SAFETY: ending this thread's message loop.
+        unsafe { PostQuitMessage(0) };
+        return 0;
+    }
     if msg == WM_TRAY {
         // Version 4 carries the icon id in the high word of `lparam`,
         // so only the low word names the event.

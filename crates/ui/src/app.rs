@@ -301,9 +301,10 @@ fn App(
         let window = use_window();
         let windows = use_windows();
 
-        // Tray clicks run here, on the GUI thread, rather than through the interval:
-        // a window hidden to the tray draws no frames, so a click queued for one
-        // would wait for the very window it was meant to bring back.
+        // Tray clicks arrive on the tray's own thread and are posted here, to
+        // the UI thread this handler is installed on: a window hidden to the
+        // tray draws no frames, but the post's wake flushes on the wake, so a
+        // click brings the window back instead of waiting for it.
         crate::tray::set_action_handler({
             let window = window.clone();
             let windows = windows.clone();

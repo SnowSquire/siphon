@@ -29,6 +29,7 @@ mod css;
 mod format;
 mod gpu;
 mod hdr;
+mod logging;
 mod matcher;
 mod media;
 mod notify;
@@ -43,16 +44,12 @@ mod tray;
 
 #[cfg(windows)]
 fn main() {
-    use tracing_subscriber::EnvFilter;
-
     use crate::riffle::EVENT_QUEUE_CAP;
     use crate::riffle::intent_channel;
     use crate::riffle::run;
     use crate::service::APP_ID;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
+    logging::init();
 
     // A scriptable process-level restart, used by the tray action and tests.
     if std::env::args().any(|argument| argument == "--restart-service") {
@@ -83,6 +80,10 @@ fn main() {
     // The tray app owns the service: if the daemon is not listening, start it.
     service::ensure_running();
 
+    // Toasts are raised off the window thread, which a tray-hidden window
+    // stops pumping: the RPC worker clones transitions to this thread instead.
+    let notify = notify::spawn_worker();
+
     let (intents, intent_rx, wake) = intent_channel();
     let (event_tx, event_rx) = kanal::bounded(EVENT_QUEUE_CAP);
     std::thread::Builder::new()
@@ -90,7 +91,7 @@ fn main() {
         .spawn(move || {
             compio::runtime::Runtime::new()
                 .expect("compio runtime")
-                .block_on(run(intent_rx, wake, event_tx));
+                .block_on(run(intent_rx, wake, event_tx, notify));
         })
         .expect("rpc thread");
 
@@ -106,22 +107,19 @@ fn main() {
 /// is no tray, no single-instance hand-over and no notification output.
 #[cfg(not(windows))]
 fn main() {
-    use tracing_subscriber::EnvFilter;
-
     use crate::riffle::EVENT_QUEUE_CAP;
     use crate::riffle::intent_channel;
     use crate::riffle::run;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
+    logging::init();
 
     if std::env::args().any(|argument| argument == "--restart-service") {
         service::restart();
         std::process::exit(0);
     }
     // No toasts here, but the AUMID registration is a no-op rather than a
-    // per-platform call site.
+    // per-platform call site. The notification thread is Windows-only for the
+    // same reason: there is no toast to raise on this platform yet.
     notify::register_aumid();
 
     // The UI owns the daemon it did not find listening.
@@ -134,7 +132,7 @@ fn main() {
         .spawn(move || {
             compio::runtime::Runtime::new()
                 .expect("compio runtime")
-                .block_on(run(intent_rx, wake, event_tx));
+                .block_on(run(intent_rx, wake, event_tx, None));
         })
         .expect("rpc thread");
 

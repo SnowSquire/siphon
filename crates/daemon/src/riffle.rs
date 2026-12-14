@@ -761,7 +761,10 @@ mod tests {
 
     /// The handshake phase and the write half are one-way each: a provisional
     /// attempt is cleared before the handshake can finish, and a taken writer
-    /// is in flight until a write hands it back.
+    /// is in flight until a write hands it back. The pair it stands on is a
+    /// unix socket, so this runs on unix; the state machine it checks is
+    /// platform-independent and covered there.
+    #[cfg(unix)]
     #[test]
     fn the_handshake_phase_and_writer_are_one_way() {
         compio::runtime::Runtime::new().unwrap().block_on(async {

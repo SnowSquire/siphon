@@ -442,7 +442,14 @@ async fn resolve_record_variants(
     .await
     {
         Ok(resolved) => Ok(Some(resolved)),
-        Err(VariantPlaylistError::NoVariants(_)) => {
+        // Offline is two answers depending on the edge: an empty master
+        // (`NoVariants`) or an usher 404 (`Status`). Both mean wait for
+        // `stream-up`; treating only the first as "not live" made arming a
+        // recorder for an offline channel exit before it could wait.
+        Err(error)
+            if matches!(error, VariantPlaylistError::NoVariants(_))
+                || matches!(&error, VariantPlaylistError::Status(status) if *status == http::StatusCode::NOT_FOUND) =>
+        {
             if args.list {
                 return Err(format!("{login} is not live").into());
             }
@@ -452,9 +459,14 @@ async fn resolve_record_variants(
             println!("record: waiting for {login} to go live");
             wait_for_stream_up(login, detail.id).await?;
             // StreamMetadata lags the notification; retry until the master has
-            // the first variant.
+            // the first variant. A just-started broadcast's first master
+            // often carries only the audio rendition — video variants appear
+            // seconds later — so an audio-only resolve is kept as the
+            // fallback while the loop keeps looking for video. A genuinely
+            // audio-only stream costs the full wait, then falls back.
+            let mut audio_only = None;
             for _ in 0..30 {
-                match get_variants(
+                if let Ok(resolved) = get_variants(
                     client,
                     cfg.client_id.as_deref(),
                     auth_token,
@@ -463,11 +475,21 @@ async fn resolve_record_variants(
                 )
                 .await
                 {
-                    Ok(resolved) => return Ok(Some(resolved)),
-                    Err(_) => compio::time::sleep(std::time::Duration::from_secs(1)).await,
+                    if resolved
+                        .0
+                        .iter()
+                        .any(|variant| variant.kind != VariantKind::Audio)
+                    {
+                        return Ok(Some(resolved));
+                    }
+                    audio_only = Some(resolved);
                 }
+                compio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            Err(format!("{login} went live but its master never resolved").into())
+            audio_only.map_or_else(
+                || Err(format!("{login} went live but its master never resolved").into()),
+                |resolved| Ok(Some(resolved)),
+            )
         }
         Err(error) => Err(error.into()),
     }

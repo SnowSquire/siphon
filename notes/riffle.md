@@ -763,6 +763,19 @@ listeners are tasks around it.
   survive a window restart. This is safe because the UI autostarts at login and
   owns the daemon. The webhook in `notify.rs` stays: it reports
   the disk output's own conditions, not the user's notifications.
+- The toast is raised from a dedicated thread the RPC worker feeds with
+  clones of the `StreamEvent`s, never from the window's event pump: that pump
+  is a reactive task polled by a frame's flush, and a window hidden in the
+  tray (or started `--minimized`) draws no frames, so a toast raised there
+  would wait for the window to be shown again. Both consumers call the one
+  pure `notify::decide`, so center and toast agree. The thread initializes
+  its own COM apartment on Windows (the toast crate initializes none) and
+  re-reads `ui.json` per transition. The window logs to `ui.log` beside the
+  daemon's log — a release build's stdout goes nowhere — and the daemon logs
+  `rpc: client disconnected` beside its connected line. The tray likewise
+  owns a thread (its window, pump and modal menu), posting actions to the UI
+  thread; the fork's reactive wake flushes even a tray-hidden window, so
+  posted work there does not wait for a paint.
 - Until Hermes lands in the daemon, the same API works with an external bridge:
   a monitor is desired state, and activation is an explicit request/event.
 
