@@ -56,6 +56,19 @@ pub struct ChannelDetail {
     /// clears `stream_id` but not this, so the next GQL fetch can still tell a
     /// restream from the broadcast that just ended.
     pub last_stream_id: Option<NonZeroU64>,
+    /// Whether the current live episode has already published a Live event.
+    /// `stream-up` sets it before GQL knows the broadcast id (GQL lags
+    /// `stream-up` by seconds, so the first refresh routinely reads offline);
+    /// `stream-down` clears it. Kept across a wholesale GQL replace in
+    /// `track_channel` so the lagging fetch cannot make a later baseline
+    /// re-announce the same broadcast.
+    pub live_announced: bool,
+    /// The broadcast `live_announced` was published for, once GQL has named
+    /// it. `None` while announced-but-unidentified (the `stream-up` window)
+    /// or while offline: that combination is how `track_channel` tells
+    /// “first identification of the announced broadcast” (adopt silently)
+    /// from “a different broadcast” (a restream, announce again).
+    pub announced_stream_id: Option<NonZeroU64>,
     pub stream_title: Option<String>,
     /// Milliseconds since the unix epoch; `None` when offline.
     pub stream_start: Option<i64>,
@@ -367,6 +380,8 @@ impl GqlUser {
             avatar: None,
             stream_id,
             last_stream_id: None,
+            live_announced: false,
+            announced_stream_id: None,
             stream_title: settings.title.filter(|title| !title.is_empty()),
             stream_start,
             last_live,

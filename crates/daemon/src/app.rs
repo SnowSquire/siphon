@@ -59,6 +59,7 @@ use crate::hermes::SubEntry;
 use crate::hermes::SubState;
 use crate::hermes::Topic;
 use crate::http::Client;
+use crate::http::ws::WsStream;
 use crate::lane::Lanes;
 use crate::lane::Start;
 use crate::registry::Job;
@@ -70,12 +71,21 @@ use crate::update;
 use crate::utils::CheapRng;
 use crate::utils::Generation;
 use crate::utils::NanoId;
+/// One Hermes socket read outcome, tagged with the socket it came from so
+/// the make-before-break overlap can keep both serviced until the swap.
+enum SocketRead {
+    /// The current socket produced a text frame, closed cleanly, or failed.
+    Active(Result<Option<String>, crate::http::Error>),
+    /// The pending replacement (by epoch) did one of the same.
+    Pending(Generation, Result<Option<String>, crate::http::Error>),
+}
+
 /// One thing the daemon loop wakes for.
 enum Event {
     /// One admin connection produced input or finished a write.
     Conn(riffle::ConnEvent),
     /// Hermes produced a text frame, closed cleanly, or failed the read.
-    Socket(Result<Option<String>, crate::http::Error>),
+    Socket(SocketRead),
     /// A background job finished.
     Job(Option<Box<JobDone>>),
     /// Something published on the bus.
@@ -147,11 +157,17 @@ pub struct AppInit {
 pub enum JobDone {
     AddResolved(String, Box<Result<Option<ChannelDetail>, GqlError>>),
     LiveRefreshed(u64, Result<Vec<ChannelDetail>, GqlError>),
+    /// A delayed re-ask for a broadcast `stream-up` announced but GQL had
+    /// not caught up with yet; the generation is the scheduling token.
+    LiveRefreshRetry(u64, Generation),
     SaveFinished(Result<(), ConfigError>),
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
     SubscribeCheckDue(Topic, NanoId, Generation),
     ConnectFinished(Box<ConnectOutcome>),
+    /// A make-before-break replacement socket finished connecting (or
+    /// failed, `None`); the epoch says which attempt it belongs to.
+    PendingConnectFinished(Generation, Option<WsStream>),
     /// The GQL baseline finished. Unlike the socket, it is retried on a minute
     /// clock until it succeeds.
     BaselineRefreshed(Box<BaselineOutcome>),
@@ -182,6 +198,15 @@ impl Baseline {
     pub(crate) fn due(self, connecting: bool, now: Instant) -> bool {
         matches!(self, Self::Due { at } if !connecting && now >= at)
     }
+}
+
+/// One channel's bounded GQL identity retry after a `stream-up` (see
+/// `HERMES_LIVE_RETRY_DELAYS`): how many re-asks have been scheduled, and
+/// the generation the pending one was armed with, so a superseded timer is
+/// ignored when it wakes.
+pub struct LiveRetry {
+    pub(crate) attempts: usize,
+    pub(crate) epoch: Generation,
 }
 
 /// The update work in flight. `update` is the offer; this is what is being done
@@ -258,6 +283,29 @@ pub struct App {
     pub(crate) error: Option<String>,
 
     pub(crate) hermes: crate::hermes::Hermes,
+    /// The make-before-break replacement socket, while one is being brought
+    /// up alongside the current one.
+    pub(crate) pending_hermes: Option<crate::hermes::PendingConnection>,
+    /// Epoch source for pending sockets: bumped per attempt, carried by the
+    /// candidate and its jobs so a superseded one is recognizable.
+    pub(crate) pending_epoch: Generation,
+    /// The session the current socket welcomed into, once it has welcomed.
+    /// A replacement welcome reporting the same id resumes the session
+    /// (subscriptions carry over server-side); a different one resets them.
+    pub(crate) session_id: Option<String>,
+    /// The welcome's session-resume URL, used verbatim (plus
+    /// `lastMessageId`) when reconnecting inside the recovery window.
+    /// A credential — never logged.
+    pub(crate) recovery_url: Option<String>,
+    /// When the current socket last went away; bounds the recovery window.
+    pub(crate) socket_closed_at: Option<Instant>,
+    /// The last server envelope id seen on any socket, for `lastMessageId`.
+    pub(crate) last_message_id: Option<String>,
+    /// Cross-socket envelope dedupe for the make-before-break overlap.
+    pub(crate) envelopes: crate::hermes::EnvelopeCache,
+    /// Delayed GQL re-asks for channels announced live but not yet named by
+    /// GQL, keyed by channel id.
+    pub(crate) live_refresh_retries: HashMap<u64, LiveRetry>,
     pub(crate) sub_ids: HashMap<Topic, SubEntry>,
     pub(crate) sub_gen: Generation,
     pub(crate) rng: CheapRng,
@@ -336,6 +384,14 @@ impl App {
                 retry_at: Instant::now(),
                 attempt: 0,
             },
+            pending_hermes: None,
+            pending_epoch: Generation::default(),
+            session_id: None,
+            recovery_url: None,
+            socket_closed_at: None,
+            last_message_id: None,
+            envelopes: crate::hermes::EnvelopeCache::new(),
+            live_refresh_retries: HashMap::new(),
             sub_ids: HashMap::new(),
             sub_gen: Generation::default(),
             rng: CheapRng::new(
@@ -380,9 +436,41 @@ impl App {
                 // connection event. The socket cannot move into the op set,
                 // because one `WsStream` serves both directions and a send must
                 // not queue behind a read.
+                // Disjoint field borrows, so both socket reads can be armed
+                // in one select: the pending replacement, when one is
+                // connected, is read alongside the current socket for the
+                // whole overlap — both are serviced every pass, so no frame
+                // waits for the swap. Its epoch rides along so a superseded
+                // candidate's late completion is recognizable in the handler.
+                let hermes = &mut self.hermes;
+                let pending_hermes = &mut self.pending_hermes;
+                let pending_epoch = match &*pending_hermes {
+                    Some(pending @ crate::hermes::PendingConnection::Connected(_)) => {
+                        Some(pending.epoch())
+                    }
+                    _ => None,
+                };
                 let socket_fut = async {
-                    match self.hermes.socket_mut() {
-                        Some(socket) => socket.next_text().await,
+                    match hermes.socket_mut() {
+                        Some(socket) => SocketRead::Active(socket.next_text().await),
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse();
+                let pending_fut = async {
+                    match pending_epoch {
+                        Some(epoch) => {
+                            let socket = match pending_hermes {
+                                Some(pending) if pending.epoch() == epoch => pending.socket_mut(),
+                                _ => None,
+                            };
+                            match socket {
+                                Some(socket) => {
+                                    SocketRead::Pending(epoch, socket.next_text().await)
+                                }
+                                None => std::future::pending().await,
+                            }
+                        }
                         None => std::future::pending().await,
                     }
                 }
@@ -393,9 +481,10 @@ impl App {
                 let media_fut = media_wake.wait().fuse();
                 let timer = compio::time::sleep(deadline).fuse();
 
-                futures_util::pin_mut!(socket_fut, ops_fut, job_fut, media_fut, timer);
+                futures_util::pin_mut!(socket_fut, pending_fut, ops_fut, job_fut, media_fut, timer);
                 futures_util::select_biased! {
                     message = socket_fut => Event::Socket(message),
+                    message = pending_fut => Event::Socket(message),
                     some = ops_fut => match some {
                         Some(event) => event,
                         None => break,
@@ -408,14 +497,35 @@ impl App {
 
             match event {
                 Event::Conn(event) => self.handle_conn(event, &mut conns, &ops).await,
-                Event::Socket(Ok(Some(text))) => self.handle_message(&text).await,
-                Event::Socket(Ok(None)) => {
+                Event::Socket(SocketRead::Active(Ok(Some(text)))) => {
+                    self.handle_message(&text, crate::hermes::SocketSource::Active)
+                        .await;
+                }
+                Event::Socket(SocketRead::Active(Ok(None))) => {
                     tracing::info!(target: "hermes", "connection closed by peer");
                     self.on_disconnect("peer-closed").await;
                 }
-                Event::Socket(Err(error)) => {
+                Event::Socket(SocketRead::Active(Err(error))) => {
                     tracing::info!(target: "hermes", "socket read failed: {error}");
                     self.on_disconnect("read-error").await;
+                }
+                Event::Socket(SocketRead::Pending(epoch, Ok(Some(text)))) => {
+                    self.handle_message(&text, crate::hermes::SocketSource::Pending(epoch))
+                        .await;
+                }
+                Event::Socket(SocketRead::Pending(epoch, Ok(None))) => {
+                    tracing::info!(
+                        target: "hermes",
+                        "replacement socket closed by peer before the swap"
+                    );
+                    self.drop_pending(epoch);
+                }
+                Event::Socket(SocketRead::Pending(epoch, Err(error))) => {
+                    tracing::info!(
+                        target: "hermes",
+                        "replacement socket read failed: {error}"
+                    );
+                    self.drop_pending(epoch);
                 }
                 Event::Job(None) => break,
                 Event::Job(Some(done)) => self.handle_job(*done).await,
@@ -440,7 +550,10 @@ impl App {
     /// Starts a Hermes connection if one is due. Called once per loop pass; it
     /// is cheap and makes the reconnect deadline a plain deadline.
     fn maybe_reconnect(&mut self) {
+        // A pending make-before-break candidate is already the reconnect in
+        // flight; starting a plain one beside it would race its completion.
         if self.hermes_enabled
+            && self.pending_hermes.is_none()
             && !self.config.channels.is_empty()
             && let crate::hermes::Hermes::Down { retry_at, .. } = &self.hermes
             && Instant::now() >= *retry_at
@@ -476,6 +589,11 @@ impl App {
                 at = at.min(open.last_message + alive);
             }
             crate::hermes::Hermes::Connecting { .. } | crate::hermes::Hermes::Down { .. } => {}
+        }
+        // A connected replacement waiting on its welcome gets the same
+        // deadline the tick enforces for it.
+        if let Some(crate::hermes::PendingConnection::Connected(pending)) = &self.pending_hermes {
+            at = at.min(pending.last_message + crate::constants::HERMES_WELCOME_TIMEOUT);
         }
         at = at.min(self.update_check_at);
         if conns.iter().flatten().any(riffle::Conn::is_ready) {
@@ -842,6 +960,9 @@ impl App {
             JobDone::LiveRefreshed(id, result) => {
                 self.complete_live_refresh(id, result);
             }
+            JobDone::LiveRefreshRetry(id, epoch) => {
+                self.on_live_refresh_retry(id, epoch);
+            }
             JobDone::SaveFinished(result) => {
                 let owed = self.save.finished();
                 if let Err(error) = result {
@@ -893,6 +1014,9 @@ impl App {
             }
             JobDone::ConnectFinished(outcome) => {
                 self.complete_connect(*outcome).await;
+            }
+            JobDone::PendingConnectFinished(epoch, socket) => {
+                self.complete_pending_connect(epoch, socket).await;
             }
             JobDone::BaselineRefreshed(outcome) => {
                 self.complete_baseline(*outcome).await;
@@ -1812,6 +1936,8 @@ mod tests {
             avatar: None,
             stream_id: None,
             last_stream_id: None,
+            live_announced: false,
+            announced_stream_id: None,
             stream_title: None,
             stream_start: None,
             last_live: None,

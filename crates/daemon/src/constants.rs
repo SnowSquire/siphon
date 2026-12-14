@@ -219,6 +219,24 @@ pub const HERMES_STABLE_UP: Duration = Duration::from_secs(30);
 
 /// How often a failed GQL baseline is retried while Hermes is not healthy.
 pub const HERMES_BASELINE_RETRY: Duration = Duration::from_secs(60);
+/// Delays before re-asking GQL for a broadcast `stream-up` announced but
+/// GQL had not caught up with yet. Bounded: the announcement itself does not
+/// wait on these (it already happened, ID-less), they only backfill the
+/// broadcast id/title/start into the row — and measure the metadata lag.
+pub const HERMES_LIVE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+    Duration::from_secs(80),
+    Duration::from_secs(120),
+];
+/// How long after a socket closes its `recoveryUrl` may still resume the
+/// session (the official client uses 60s, then falls back to a fresh one).
+pub const HERMES_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+/// Envelope ids remembered for cross-socket dedupe during a make-before-break
+/// swap (the official client caches 1000).
+pub const HERMES_ENVELOPE_CACHE: usize = 1000;
 /// Counter flush cadence while a UI is connected.
 pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 

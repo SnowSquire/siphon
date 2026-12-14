@@ -7,6 +7,7 @@
 //! applies its own switches and word filter.
 
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
@@ -21,6 +22,7 @@ use sonic_rs::json;
 use crate::app::App;
 use crate::app::Baseline;
 use crate::app::JobDone;
+use crate::app::LiveRetry;
 use crate::gql;
 use crate::gql::ChannelDetail;
 use crate::gql::GqlError;
@@ -110,6 +112,93 @@ impl Hermes {
     }
 }
 
+/// Which socket a frame arrived on, for the make-before-break overlap: the
+/// current socket, or the pending replacement identified by its epoch so a
+/// superseded candidate's late frames are dropped by the epoch check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketSource {
+    Active,
+    Pending(Generation),
+}
+
+/// A replacement socket being brought up while the current one still serves
+/// (the server's `reconnect` message): connecting, or connected and waiting
+/// for its `welcome`. Living outside `Hermes` so the current socket's
+/// lifecycle (including a disconnect that promotes this one) never has to
+/// drop it on the floor.
+pub enum PendingConnection {
+    Connecting { epoch: Generation },
+    Connected(Box<PendingSocket>),
+}
+
+impl PendingConnection {
+    pub(crate) const fn epoch(&self) -> Generation {
+        match self {
+            Self::Connecting { epoch } => *epoch,
+            Self::Connected(socket) => socket.epoch,
+        }
+    }
+
+    pub(crate) fn socket_mut(&mut self) -> Option<&mut WsStream> {
+        match self {
+            Self::Connecting { .. } => None,
+            Self::Connected(socket) => Some(&mut socket.socket),
+        }
+    }
+}
+
+/// The state of one pending Hermes socket, mirroring `Open` minus the
+/// backoff attempt (the attempt belongs to the current socket: a promoted
+/// pending inherits it, because promoting is not a fresh start).
+pub struct PendingSocket {
+    pub socket: WsStream,
+    pub epoch: Generation,
+    /// When the handshake finished; becomes the promoted socket's `since`.
+    pub since: Instant,
+    /// When the last frame of any kind arrived on this socket.
+    pub last_message: Instant,
+    /// The keepalive before this socket's welcome says what it actually is.
+    pub keepalive: Duration,
+    /// Frames decoded on this socket.
+    pub frames_received: u32,
+    /// The `type` of the last frame seen on this socket.
+    pub last_frame_kind: &'static str,
+}
+
+/// Recent server envelope ids, for cross-socket dedupe during the
+/// make-before-break overlap: the server may deliver the same notification
+/// on both sockets while the session migrates, and the official client
+/// drops the second copy by envelope id. FIFO-evicted at the cache size so
+/// the set is one fixed-size ring of ids, allocated by the messages
+/// themselves.
+pub struct EnvelopeCache {
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl EnvelopeCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Records `id`; false when it was already recorded (a duplicate).
+    pub(crate) fn note(&mut self, id: &str) -> bool {
+        if !self.seen.insert(id.to_owned()) {
+            return false;
+        }
+        self.order.push_back(id.to_owned());
+        if self.order.len() > crate::constants::HERMES_ENVELOPE_CACHE
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.seen.remove(&evicted);
+        }
+        true
+    }
+}
+
 /// The keepalive before the server's welcome says what it actually is.
 pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
 
@@ -188,9 +277,15 @@ impl App {
     pub fn start_connect(&mut self) {
         let attempt = self.hermes.attempt();
         self.hermes = Hermes::Connecting { attempt };
-        let url = url();
+        let (url, resumed) = self.connect_url();
         self.spawn_job(async move {
-            tracing::info!(target: "hermes", "connecting to {url}");
+            if resumed {
+                // The recovery URL carries a session-resume credential in
+                // its query: never log it.
+                tracing::info!(target: "hermes", "connecting to hermes (session recovery)");
+            } else {
+                tracing::info!(target: "hermes", "connecting to {url}");
+            }
             let socket = match WsStream::connect(&url).await {
                 Ok(socket) => {
                     tracing::info!(target: "hermes", "connected, waiting for welcome");
@@ -418,10 +513,16 @@ impl App {
         let id = user.id;
         let old = self.channels.get(&id);
         let last_seen = old.and_then(|detail| detail.last_stream_id);
-        // A GQL fetch naming a broadcast we have not seen before is a live
+        let was_announced = old.is_some_and(|detail| detail.live_announced);
+        let old_announced_id = old.and_then(|detail| detail.announced_stream_id);
+        // A GQL fetch naming a broadcast we have not announced is a live
         // transition even when the row already reads live: Twitch need not send
         // a fresh `stream-up` for a restream or one we missed while offline.
-        let announce = new_broadcast(last_seen, user.stream_id);
+        // The already-announced cases are carved out in `live_announcement`:
+        // `stream-up` publishes before GQL knows the id, so the first fetch to
+        // name this broadcast adopts it silently instead of announcing twice.
+        let announce =
+            live_announcement(was_announced, old_announced_id, last_seen, user.stream_id);
         // A refresh replaces the whole detail; the cached picture is still the
         // same person, so do not make the row fall back to initials for it.
         if user.avatar.is_none() {
@@ -453,6 +554,18 @@ impl App {
         // Keep the last id even when this fetch says offline: `stream-down`
         // clears the current one, and that must not erase what we announced.
         user.last_stream_id = user.stream_id.or(last_seen);
+        // Carry the announcement across this wholesale replace: a lagging
+        // offline fetch must not reset it, or the next fetch to name the
+        // broadcast would announce the same stream a second time. When this
+        // fetch is the first to name the announced broadcast, adopt its id.
+        user.live_announced = was_announced || announce;
+        user.announced_stream_id = if announce {
+            user.stream_id
+        } else if was_announced {
+            user.stream_id.or(old_announced_id)
+        } else {
+            old_announced_id
+        };
         let config = self.channel_config(id);
         let avatar_url = user.profile_image_url.clone();
         let needs_avatar = user.avatar.is_none();
@@ -497,8 +610,9 @@ impl App {
         removed
     }
 
-    /// Drops the socket and backs off, recording why. Reconnects always start
-    /// fresh and replay all subscriptions.
+    /// Drops the socket and backs off, recording why — unless a connected
+    /// make-before-break candidate is waiting, which is promoted instead
+    /// and whose welcome decides whether subscriptions replay.
     pub(crate) async fn on_disconnect(&mut self, cause: &'static str) {
         let (up, since_last, last_frame, frames, attempt) = match &self.hermes {
             Hermes::Open(open) => (
@@ -529,6 +643,18 @@ impl App {
             frames,
             "hermes disconnect"
         );
+        // Make-before-break: a connected replacement takes over instead of
+        // a reconnect gap. A merely-connecting candidate stays queued in
+        // `pending_hermes` and is adopted (or fails) on its own completion.
+        if let Some(pending) = self.take_pending_connected() {
+            tracing::info!(
+                target: "hermes",
+                cause,
+                "promoted pending hermes socket; no reconnect gap"
+            );
+            self.adopt_pending(*pending);
+            return;
+        }
         self.schedule_reconnect(up, attempt);
         self.bus.log(
             LogLevel::Error,
@@ -561,6 +687,148 @@ impl App {
             retry_at: Instant::now() + delay,
             attempt,
         };
+        // Bounds the recovery window: a reconnect inside it resumes the
+        // session from the last welcome's recovery URL instead of starting
+        // a fresh one.
+        self.socket_closed_at = Some(Instant::now());
+    }
+
+    /// The URL the next fresh connect should use: the last welcome's
+    /// recovery URL (plus `lastMessageId`, so the server can replay what
+    /// was missed) while inside the recovery window, else the plain
+    /// endpoint. The bool marks a credential-bearing URL that must not be
+    /// logged.
+    fn connect_url(&self) -> (String, bool) {
+        let fresh = self
+            .socket_closed_at
+            .is_some_and(|closed| closed.elapsed() <= crate::constants::HERMES_RECOVERY_WINDOW);
+        if fresh && let Some(recovery) = &self.recovery_url {
+            let separator = if recovery.contains('?') { "&" } else { "?" };
+            return self.last_message_id.as_ref().map_or_else(
+                || (recovery.clone(), true),
+                |id| {
+                    (
+                        format!("{recovery}{separator}lastMessageId={}", percent_encode(id)),
+                        true,
+                    )
+                },
+            );
+        }
+        (url(), false)
+    }
+
+    /// Starts a make-before-break replacement connect to a server-supplied
+    /// reconnect URL, used verbatim. False when a candidate is already in
+    /// flight. The URL carries a session credential: it is never logged.
+    fn start_pending_connect(&mut self, url: String) -> bool {
+        if self.pending_hermes.is_some() {
+            return false;
+        }
+        let epoch = self.pending_epoch.bump();
+        self.pending_hermes = Some(PendingConnection::Connecting { epoch });
+        self.spawn_job(async move {
+            tracing::info!(target: "hermes", "connecting replacement hermes socket");
+            let socket = match WsStream::connect(&url).await {
+                Ok(socket) => {
+                    tracing::info!(target: "hermes", "replacement connected, waiting for welcome");
+                    Some(socket)
+                }
+                Err(error) => {
+                    tracing::info!(target: "hermes", "replacement connect failed: {error}");
+                    None
+                }
+            };
+            JobDone::PendingConnectFinished(epoch, socket)
+        });
+        true
+    }
+
+    /// Applies a finished replacement connect. A stale epoch (superseded or
+    /// already dropped) closes its socket and changes nothing; a live one
+    /// is stored, and adopted at once if the current socket has already
+    /// gone away (its welcome then drives the normal welcome path).
+    pub(crate) async fn complete_pending_connect(
+        &mut self,
+        epoch: Generation,
+        socket: Option<WsStream>,
+    ) {
+        let current = matches!(
+            &self.pending_hermes,
+            Some(PendingConnection::Connecting { epoch: live }) if *live == epoch
+        );
+        if !current {
+            if let Some(mut stray) = socket {
+                let _ = stray.close(1000, "").await;
+            }
+            return;
+        }
+        let Some(socket) = socket else {
+            self.pending_hermes = None;
+            tracing::info!(
+                target: "hermes",
+                "replacement socket failed to connect; keeping the current one"
+            );
+            return;
+        };
+        let now = Instant::now();
+        self.pending_hermes = Some(PendingConnection::Connected(Box::new(PendingSocket {
+            socket,
+            epoch,
+            since: now,
+            last_message: now,
+            keepalive: DEFAULT_KEEPALIVE,
+            frames_received: 0,
+            last_frame_kind: "none",
+        })));
+        if !matches!(self.hermes, Hermes::Open(_))
+            && let Some(pending) = self.take_pending_connected()
+        {
+            self.adopt_pending(*pending);
+        }
+    }
+
+    /// Takes the connected candidate out, leaving a connecting one in place.
+    fn take_pending_connected(&mut self) -> Option<Box<PendingSocket>> {
+        match self.pending_hermes.take() {
+            Some(PendingConnection::Connected(socket)) => Some(socket),
+            other => {
+                self.pending_hermes = other;
+                None
+            }
+        }
+    }
+
+    /// Drops the candidate with this epoch, if it is still the live one.
+    pub(crate) fn drop_pending(&mut self, epoch: Generation) {
+        if matches!(&self.pending_hermes, Some(p) if p.epoch() == epoch) {
+            self.pending_hermes = None;
+        }
+    }
+
+    /// Makes a connected candidate the current socket (unwelcomed: its
+    /// welcome is still owed), inheriting the current backoff attempt.
+    fn adopt_pending(&mut self, pending: PendingSocket) {
+        let PendingSocket {
+            socket,
+            epoch: _,
+            since,
+            last_message,
+            keepalive,
+            frames_received,
+            last_frame_kind,
+        } = pending;
+        let attempt = self.hermes.attempt();
+        self.hermes = Hermes::Open(Open {
+            socket,
+            welcomed: false,
+            since,
+            last_message,
+            keepalive,
+            attempt,
+            frames_received,
+            last_frame_kind,
+        });
+        self.publish_conn_health();
     }
 
     /// Fires once a second: re-reads the client-trust files for the QUIC
@@ -607,82 +875,125 @@ impl App {
             }
             None => {}
         }
+        // A replacement socket that never welcomes is no use to anyone and
+        // must not linger beside a healthy current one: drop it on the same
+        // welcome deadline the current socket lives by. (A welcomed
+        // candidate swaps synchronously in its welcome handler, so a stored
+        // one is always still owed its welcome.)
+        let pending_expired = matches!(
+            &self.pending_hermes,
+            Some(PendingConnection::Connected(pending))
+                if pending.last_message.elapsed() > WELCOME_TIMEOUT
+        );
+        if pending_expired && let Some(pending) = self.take_pending_connected() {
+            let PendingSocket { socket, .. } = *pending;
+            let mut socket = socket;
+            let _ = socket.close(1000, "").await;
+            tracing::info!(
+                target: "hermes",
+                "replacement socket sent no welcome, dropped it (current socket kept)"
+            );
+        }
     }
 
-    pub(crate) async fn handle_message(&mut self, text: &str) {
-        let Some(open) = self.hermes.open_mut() else {
+    pub(crate) async fn handle_message(&mut self, text: &str, source: SocketSource) {
+        // A superseded candidate's late frames are stale by definition: the
+        // epoch is checked before anything they carry can act.
+        if let SocketSource::Pending(epoch) = source
+            && !matches!(&self.pending_hermes, Some(p) if p.epoch() == epoch)
+        {
             return;
-        };
+        }
         // Any frame at all is proof the connection is alive, even a blank one.
-        open.last_message = Instant::now();
-        open.frames_received = open.frames_received.saturating_add(1);
         if text.trim().is_empty() {
-            open.last_frame_kind = "blank";
+            self.note_frame(source, "blank");
             return;
         }
         let Ok(message) = sonic_rs::from_str::<Value>(text) else {
-            open.last_frame_kind = "unparseable";
+            self.note_frame(source, "unparseable");
             tracing::info!(target: "hermes", "unparseable message: {text}");
             return;
         };
         let kind = message["type"].as_str();
-        open.last_frame_kind = match kind {
+        let frame_kind = match kind {
             Some("welcome") => "welcome",
             Some("keepalive") => "keepalive",
             Some("PING") => "PING",
+            Some("reconnect") => "reconnect",
             Some("subscribeResponse") => "subscribeResponse",
             Some("unsubscribeResponse") => "unsubscribeResponse",
             Some("notification") => "notification",
             Some(_) => "other",
             None => "no-type",
         };
+        self.note_frame(source, frame_kind);
+        // Envelope bookkeeping: the newest id is the recovery replay cursor,
+        // and an id already seen (the same message delivered on both sockets
+        // during a make-before-break overlap) is dropped before it can act
+        // twice.
+        if let Some(id) = message["id"].as_str() {
+            self.last_message_id = Some(id.to_owned());
+            if !self.envelopes.note(id) {
+                tracing::debug!(target: "hermes", "duplicate envelope {id} dropped");
+                return;
+            }
+        }
         match kind {
             // Twitch's pubsub sends an application-level `{"type":"PING"}` and
             // expects a `{"type":"PONG"}` back. An unanswered one gets the
             // socket closed on us. This is not RFC 6455 ping/pong, which
             // `ws.rs` answers itself and never surfaces here.
             Some("PING") => {
-                let sent = match self.hermes.socket_mut() {
-                    Some(socket) => socket.send_text(r#"{"type":"PONG"}"#).await,
-                    None => Ok(()),
-                };
+                // The pong goes back on the socket that was pinged: during
+                // the overlap a candidate must answer for itself.
+                let sent = self.send_on(source, r#"{"type":"PONG"}"#).await;
                 if let Err(error) = sent {
                     tracing::info!(target: "hermes", "pong send failed: {error}");
-                    self.on_disconnect("pong-send-failed").await;
+                    match source {
+                        SocketSource::Active => self.on_disconnect("pong-send-failed").await,
+                        SocketSource::Pending(epoch) => self.drop_pending(epoch),
+                    }
                 }
             }
-            Some("welcome") => {
-                let keepalive = message["welcome"]["keepaliveSec"].as_u64().unwrap_or(15);
-                let summary = match self.hermes.open_mut() {
-                    Some(open) if open.attempt == 0 => {
-                        open.welcomed = true;
-                        open.keepalive = Duration::from_secs(keepalive);
-                        "Hermes connected"
+            Some("welcome") => match source {
+                SocketSource::Active => self.complete_active_welcome(&message).await,
+                SocketSource::Pending(epoch) => {
+                    self.complete_pending_welcome(epoch, &message).await;
+                }
+            },
+            Some("reconnect") => {
+                // The server is rotating this socket away and hands us the
+                // replacement URL (a session credential — never logged).
+                // Connect it now, alongside the current socket, and let its
+                // welcome decide the swap; the current socket keeps serving
+                // until then. A reconnect addressed to the replacement
+                // itself supersedes it with the newest URL.
+                let url = message["reconnect"]["url"]
+                    .as_str()
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_owned);
+                match (source, url) {
+                    (SocketSource::Active, Some(url)) => {
+                        if self.start_pending_connect(url) {
+                            tracing::info!(
+                                target: "hermes",
+                                "server requested reconnect; replacement socket connecting"
+                            );
+                        } else {
+                            tracing::debug!(
+                                target: "hermes",
+                                "reconnect requested; a replacement is already in flight"
+                            );
+                        }
                     }
-                    Some(open) => {
-                        open.welcomed = true;
-                        open.keepalive = Duration::from_secs(keepalive);
-                        "Hermes reconnected"
+                    (SocketSource::Pending(epoch), Some(url)) => {
+                        self.drop_pending(epoch);
+                        self.start_pending_connect(url);
                     }
-                    None => "Hermes reconnected",
-                };
-                tracing::info!(
-                    target: "hermes",
-                    "welcome: keepalive={keepalive}s"
-                );
-                self.publish_conn_health();
-                tracing::info!(
-                    target: "hermes",
-                    "{summary}, watching {} channel(s)",
-                    self.channels.len()
-                );
-                self.resubscribe_all().await;
-                // Every welcome owes a successful GQL baseline: live events
-                // alone cannot refresh a title that went stale while we were
-                // away. The minute clock stays armed until one fetch succeeds,
-                // even though the socket is healthy in the meantime.
-                self.baseline = Baseline::Due { at: Instant::now() };
-                self.maybe_baseline_refresh();
+                    (_, None) => {
+                        self.impossible("reconnect message without a url", None, None);
+                    }
+                }
             }
             Some("keepalive") => {}
             Some("subscribeResponse") => {
@@ -729,22 +1040,39 @@ impl App {
                         format!("subscription to {topic} rejected ({detail}), retrying"),
                     );
                 } else if code == Some(SUBSCRIPTION_EXISTS) {
-                    // Already subscribed: adopt the surviving subscription so
-                    // its notifications keep mapping to this topic.
-                    if let Some(existing) = response["SUB004"]["existingSubscriptionId"]
+                    // Already subscribed under a surviving handle. The
+                    // official client unsubscribes that handle and
+                    // resubscribes under a fresh one, rather than adopting
+                    // it — so the handle this side routes by is always one
+                    // this socket created.
+                    let existing = response["SUB004"]["existingSubscriptionId"]
                         .as_str()
-                        .and_then(NanoId::parse)
-                        && let Some(entry) = self.sub_ids.get_mut(&topic)
-                    {
-                        entry.sub_id = existing;
+                        .and_then(NanoId::parse);
+                    match existing {
+                        Some(existing_id) => {
+                            let fresh = self.rng.nano_id();
+                            if let Some(entry) = self.sub_ids.get_mut(&topic) {
+                                entry.sub_id = fresh;
+                                entry.state = SubState::Pending;
+                            }
+                            let message = json!({
+                                "type": "unsubscribe",
+                                "id": self.rng.nano_id(),
+                                "unsubscribe": { "id": existing_id },
+                                "timestamp": now_iso(),
+                            });
+                            self.send_message(&message).await;
+                            self.subscribe(&[(fresh, topic)]).await;
+                            tracing::info!(
+                                target: "hermes",
+                                "subscription to {topic} already existed ({detail}), \
+                                 unsubscribed the surviving handle and resubscribed"
+                            );
+                        }
+                        None => {
+                            self.impossible("SUB004 without an existingSubscriptionId", None, None);
+                        }
                     }
-                    if let Some(entry) = self.sub_ids.get_mut(&topic) {
-                        entry.state = SubState::Accepted;
-                    }
-                    tracing::info!(
-                        target: "hermes",
-                        "subscription to {topic} already existed ({detail}), adopted it"
-                    );
                 } else {
                     if let Some(entry) = self.sub_ids.get_mut(&topic) {
                         entry.state = SubState::Rejected;
@@ -764,6 +1092,214 @@ impl App {
             Some("notification") => self.handle_notification(&message),
             _ => tracing::info!(target: "hermes", "unknown message: {text}"),
         }
+    }
+
+    /// Records one received frame against its socket's liveness stats.
+    fn note_frame(&mut self, source: SocketSource, kind: &'static str) {
+        let now = Instant::now();
+        match source {
+            SocketSource::Active => {
+                if let Some(open) = self.hermes.open_mut() {
+                    open.last_message = now;
+                    open.frames_received = open.frames_received.saturating_add(1);
+                    open.last_frame_kind = kind;
+                }
+            }
+            SocketSource::Pending(epoch) => {
+                if let Some(PendingConnection::Connected(pending)) = self.pending_hermes.as_mut()
+                    && pending.epoch == epoch
+                {
+                    pending.last_message = now;
+                    pending.frames_received = pending.frames_received.saturating_add(1);
+                    pending.last_frame_kind = kind;
+                }
+            }
+        }
+    }
+
+    /// The pending socket with this epoch, if it is still the candidate.
+    pub(crate) fn pending_socket_mut(&mut self, epoch: Generation) -> Option<&mut WsStream> {
+        match self.pending_hermes.as_mut() {
+            Some(pending) if pending.epoch() == epoch => pending.socket_mut(),
+            _ => None,
+        }
+    }
+
+    /// Sends raw text on the socket a frame arrived on (a candidate answers
+    /// its own PINGs; everything else goes to the current socket).
+    async fn send_on(
+        &mut self,
+        source: SocketSource,
+        text: &str,
+    ) -> Result<(), crate::http::Error> {
+        let socket = match source {
+            SocketSource::Active => self.hermes.socket_mut(),
+            SocketSource::Pending(epoch) => self.pending_socket_mut(epoch),
+        };
+        match socket {
+            Some(socket) => socket.send_text(text).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Takes the connected candidate with this epoch out.
+    fn take_pending_connected_epoch(&mut self, epoch: Generation) -> Option<Box<PendingSocket>> {
+        match self.pending_hermes.take() {
+            Some(PendingConnection::Connected(socket)) if socket.epoch == epoch => Some(socket),
+            other => {
+                self.pending_hermes = other;
+                None
+            }
+        }
+    }
+
+    /// Drops every subscription handle for a fresh session: new ids, no
+    /// send confirmed on this socket yet. The server-side session this
+    /// follows is a different one, so the old handles mean nothing on it.
+    fn reset_subscription_ids(&mut self) {
+        for entry in self.sub_ids.values_mut() {
+            entry.sub_id = self.rng.nano_id();
+            entry.attempt = Generation::default();
+            entry.state = SubState::Pending;
+        }
+    }
+
+    /// Session identity for a welcome: whether it resumes the session the
+    /// previous welcome established (`Some` and equal). A welcome with no
+    /// session id (a stand-in server) never counts as a resume.
+    fn session_resumed(&self, session_new: Option<&str>) -> bool {
+        session_new.is_some_and(|new| self.session_id.as_deref() == Some(new))
+    }
+
+    /// Applies the current socket's welcome: captures the session identity
+    /// and recovery URL, then either trusts the resumed session (same id:
+    /// subscriptions and auth carried over server-side, nothing to replay
+    /// and no baseline owed) or resets onto the new session (fresh handles
+    /// when the id changed, replay, baseline).
+    async fn complete_active_welcome(&mut self, message: &Value) {
+        let welcome = &message["welcome"];
+        let keepalive = welcome["keepaliveSec"].as_u64().unwrap_or(15);
+        let (session_new, recovery_new) = welcome_session_fields(welcome);
+        let resumed = self.session_resumed(session_new.as_deref());
+        let changed = self.session_id.is_some() && !resumed;
+        self.session_id = session_new;
+        self.recovery_url = recovery_new;
+        let summary = match self.hermes.open_mut() {
+            Some(open) if open.attempt == 0 => {
+                open.welcomed = true;
+                open.keepalive = Duration::from_secs(keepalive);
+                "Hermes connected"
+            }
+            Some(open) => {
+                open.welcomed = true;
+                open.keepalive = Duration::from_secs(keepalive);
+                "Hermes reconnected"
+            }
+            None => "Hermes reconnected",
+        };
+        tracing::info!(target: "hermes", "welcome: keepalive={keepalive}s");
+        self.publish_conn_health();
+        tracing::info!(
+            target: "hermes",
+            "{summary}, watching {} channel(s)",
+            self.channels.len()
+        );
+        if resumed {
+            tracing::info!(
+                target: "hermes",
+                "session resumed; subscriptions carried over"
+            );
+            return;
+        }
+        if changed {
+            self.reset_subscription_ids();
+        }
+        self.resubscribe_all().await;
+        // A fresh session owes a successful GQL baseline: live events alone
+        // cannot refresh a title that went stale while we were away, and a
+        // resumed session's replay has no equivalent here. The minute clock
+        // stays armed until one fetch succeeds, even on a healthy socket.
+        self.baseline = Baseline::Due { at: Instant::now() };
+        self.maybe_baseline_refresh();
+    }
+
+    /// Applies the replacement socket's welcome — the make-before-break
+    /// swap, atomically between loop iterations: the candidate's socket
+    /// becomes current, and the replaced socket is closed once the swap is
+    /// fully dressed (resumed: nothing owed; changed: replayed onto the
+    /// new socket first). Unlike the web client we do not orphan the old
+    /// socket for the server to retire; we close it ourselves.
+    async fn complete_pending_welcome(&mut self, epoch: Generation, message: &Value) {
+        let welcome = &message["welcome"];
+        let keepalive = welcome["keepaliveSec"].as_u64().unwrap_or(15);
+        let (session_new, recovery_new) = welcome_session_fields(welcome);
+        let resumed = self.session_resumed(session_new.as_deref());
+        let changed = self.session_id.is_some() && !resumed;
+        let Some(pending) = self.take_pending_connected_epoch(epoch) else {
+            return;
+        };
+        let PendingSocket {
+            socket: new_socket,
+            epoch: _,
+            since,
+            last_message,
+            keepalive: _pending_keepalive,
+            frames_received,
+            last_frame_kind,
+        } = *pending;
+        let mut new_socket = Some(new_socket);
+        let old_socket = match &mut self.hermes {
+            Hermes::Open(open) => {
+                open.welcomed = true;
+                open.keepalive = Duration::from_secs(keepalive);
+                open.since = since;
+                open.last_message = last_message;
+                open.frames_received = frames_received;
+                open.last_frame_kind = last_frame_kind;
+                new_socket
+                    .take()
+                    .map(|socket| std::mem::replace(&mut open.socket, socket))
+            }
+            _ => None,
+        };
+        if let Some(socket) = new_socket {
+            // No current socket to replace (the candidate was adopted
+            // defensively elsewhere): it simply becomes current, welcomed.
+            let attempt = self.hermes.attempt();
+            self.hermes = Hermes::Open(Open {
+                socket,
+                welcomed: true,
+                since,
+                last_message,
+                keepalive: Duration::from_secs(keepalive),
+                attempt,
+                frames_received,
+                last_frame_kind,
+            });
+        }
+        self.session_id = session_new;
+        self.recovery_url = recovery_new;
+        tracing::info!(target: "hermes", "welcome: keepalive={keepalive}s");
+        tracing::info!(
+            target: "hermes",
+            "replacement socket welcomed; swapped over ({}), watching {} channel(s)",
+            if resumed { "session resumed" } else { "new session" },
+            self.channels.len()
+        );
+        self.publish_conn_health();
+        if !resumed {
+            if changed {
+                self.reset_subscription_ids();
+            }
+            self.resubscribe_all().await;
+            self.baseline = Baseline::Due { at: Instant::now() };
+            self.maybe_baseline_refresh();
+        }
+        if let Some(mut old) = old_socket {
+            let _ = old.close(1000, "").await;
+            tracing::info!(target: "hermes", "closed replaced hermes socket");
+        }
+        self.publish_conn_health();
     }
 
     async fn resubscribe_all(&mut self) {
@@ -1042,15 +1578,25 @@ impl App {
                 let Some(user) = self.channels.get_mut(&id) else {
                     return;
                 };
+                // This broadcast was already announced — by an earlier
+                // `stream-up` whose identity GQL has not caught up with, or
+                // for the very id the cached row carries — so announcing it
+                // again would toast twice for one go-live. A cached id that
+                // differs from the announced one is a restream whose
+                // `stream-down` was missed, and still announces.
+                let already_announced = user.live_announced
+                    && (user.announced_stream_id.is_none()
+                        || user.announced_stream_id == user.stream_id);
                 user.live = true;
-                // Mark this broadcast as announced when we know its id. If a
-                // later GQL fetch names a different one, `track_channel` still
-                // publishes a Live event with the fresh title.
+                user.live_announced = true;
+                user.announced_stream_id = user.announced_stream_id.or(user.stream_id);
                 user.last_stream_id = user.stream_id.or(user.last_stream_id);
                 let view = user.view(channel.as_ref());
                 self.bus
                     .publish(Update::ChannelUpsert(Box::new(view.clone())));
-                self.publish_event(StreamEventKind::Live, None, view);
+                if !already_announced {
+                    self.publish_event(StreamEventKind::Live, None, view);
+                }
                 self.publish_conn_health();
                 self.bus.log_channel(
                     LogLevel::Info,
@@ -1062,12 +1608,7 @@ impl App {
                 if channel.as_ref().is_some_and(|channel| channel.record) {
                     self.registry.monitor_live(&login);
                 }
-                let client = std::rc::Rc::clone(&self.client);
-                let client_id = self.client_id.clone();
-                self.spawn_job(async move {
-                    let result = gql::fetch_channels(&client, client_id.as_deref(), &[id]).await;
-                    JobDone::LiveRefreshed(id, result)
-                });
+                self.spawn_live_refresh(id);
             }
             Some("stream-down") => {
                 let channel = self.channel_config(id);
@@ -1086,6 +1627,11 @@ impl App {
                 }
                 if let Some(user) = self.channels.get_mut(&id) {
                     user.live = false;
+                    // The episode is over: the next broadcast must announce
+                    // again, and any delayed identity retry still pending
+                    // for this one is moot.
+                    user.live_announced = false;
+                    user.announced_stream_id = None;
                     user.collaboration_viewers = None;
                     user.viewers = None;
                     // The contract says these belong to the active broadcast:
@@ -1115,9 +1661,89 @@ impl App {
                     Some(login.clone()),
                     stream_id,
                 );
+                self.live_refresh_retries.remove(&id);
                 self.registry.stream_down(&login);
             }
             _ => {}
+        }
+    }
+
+    /// Starts one GQL fetch for a channel `stream-up` just announced (or a
+    /// delayed retry re-asking for its identity).
+    fn spawn_live_refresh(&self, id: u64) {
+        let client = std::rc::Rc::clone(&self.client);
+        let client_id = self.client_id.clone();
+        self.spawn_job(async move {
+            let result = gql::fetch_channels(&client, client_id.as_deref(), &[id]).await;
+            JobDone::LiveRefreshed(id, result)
+        });
+    }
+
+    /// Schedules the next delayed re-ask for a broadcast that was announced
+    /// live but GQL has not named yet, bounded by
+    /// `HERMES_LIVE_RETRY_DELAYS`. Each schedule bumps the generation, so
+    /// only the latest timer may fire a fetch.
+    fn schedule_live_refresh_retry(&mut self, id: u64) {
+        let unidentified = self.channels.get(&id).is_some_and(|detail| {
+            detail.live_announced
+                && detail.announced_stream_id.is_none()
+                && detail.stream_id.is_none()
+        });
+        if !unidentified {
+            self.live_refresh_retries.remove(&id);
+            return;
+        }
+        let retry = self
+            .live_refresh_retries
+            .entry(id)
+            .or_insert_with(|| LiveRetry {
+                attempts: 0,
+                epoch: Generation::default(),
+            });
+        let Some(delay) = crate::constants::HERMES_LIVE_RETRY_DELAYS
+            .get(retry.attempts)
+            .copied()
+        else {
+            let attempts = retry.attempts;
+            self.live_refresh_retries.remove(&id);
+            tracing::info!(
+                target: "hermes",
+                "channel {id}: GQL still has no broadcast after {attempts} retries, giving up"
+            );
+            return;
+        };
+        retry.attempts += 1;
+        let epoch = retry.epoch.bump();
+        let attempt = retry.attempts;
+        self.spawn_job(async move {
+            compio::time::sleep(delay).await;
+            JobDone::LiveRefreshRetry(id, epoch)
+        });
+        tracing::info!(
+            target: "hermes",
+            "channel {id}: re-asking GQL for the announced broadcast in {delay:?} (attempt {attempt})"
+        );
+    }
+
+    /// A delayed identity retry woke: re-ask only if it is still the current
+    /// timer and the broadcast is still unnamed.
+    pub(crate) fn on_live_refresh_retry(&mut self, id: u64, epoch: Generation) {
+        let current = matches!(
+            self.live_refresh_retries.get(&id),
+            Some(retry) if retry.epoch == epoch
+        );
+        if !current {
+            return;
+        }
+        let unidentified = self.channels.get(&id).is_some_and(|detail| {
+            detail.live_announced
+                && detail.announced_stream_id.is_none()
+                && detail.stream_id.is_none()
+        });
+        if unidentified {
+            self.spawn_live_refresh(id);
+        } else {
+            self.live_refresh_retries.remove(&id);
         }
     }
 
@@ -1133,14 +1759,20 @@ impl App {
             Ok(users) => {
                 let Some(mut user) = users.into_iter().find(|user| user.id == id) else {
                     self.impossible("stream-up refresh omitted the channel", None, None);
+                    self.schedule_live_refresh_retry(id);
                     return;
                 };
-                if !user.live {
+                let lagged = !user.live;
+                if lagged {
                     self.impossible(
                         "GQL reported a channel offline in a stream-up refresh",
                         Some(user.login.clone()),
                         user.stream_id,
                     );
+                }
+                if user.stream_id.is_some() {
+                    // GQL has named the broadcast; no identity retry is owed.
+                    self.live_refresh_retries.remove(&id);
                 }
                 user.live = true;
                 let record = self
@@ -1151,6 +1783,13 @@ impl App {
                 // carries a broadcast id we have not announced yet, including
                 // first sight of a channel that was already live at startup.
                 self.track_channel(user);
+                if lagged {
+                    // GQL lagged `stream-up` again: the row keeps the
+                    // announcement (ID-less) and gains a delayed re-ask so
+                    // the identity lands without waiting for a reconnect
+                    // baseline.
+                    self.schedule_live_refresh_retry(id);
+                }
                 if record {
                     // StreamMetadata lags `stream-up` by seconds, so the monitor
                     // the notification started may have found the channel still
@@ -1171,6 +1810,7 @@ impl App {
                     let view = user.view(config.as_ref());
                     self.bus.publish(Update::ChannelUpsert(Box::new(view)));
                 }
+                self.schedule_live_refresh_retry(id);
             }
         }
     }
@@ -1195,10 +1835,68 @@ fn game_display_name(
         .map_or_else(|| new_game.unwrap_or_default().to_owned(), str::to_owned)
 }
 
+/// The session id and recovery URL a welcome carries, either of which a
+/// stand-in server may omit. The recovery URL is a credential: callers keep
+/// it out of logs.
+fn welcome_session_fields(welcome: &Value) -> (Option<String>, Option<String>) {
+    (
+        welcome["sessionId"].as_str().map(str::to_owned),
+        welcome["recoveryUrl"].as_str().map(str::to_owned),
+    )
+}
+
+/// Percent-encodes everything outside the RFC 3986 unreserved set, for the
+/// `lastMessageId` query value (envelope ids are already tame, but the
+/// encoding is the contract).
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(char::from(HEX[usize::from(byte >> 4)]));
+                out.push(char::from(HEX[usize::from(byte & 0xF)]));
+            }
+        }
+    }
+    out
+}
+
 /// A GQL result carries a broadcast we have not announced before. Offline
 /// results (`None`) are never transitions; a repeated id is not either.
 fn new_broadcast(last_seen: Option<NonZeroU64>, current: Option<NonZeroU64>) -> bool {
     current.is_some() && current != last_seen
+}
+
+/// Whether a GQL fetch should publish the Live event for `current`.
+///
+/// `announced`/`announced_id` are the cached row's announcement state:
+/// `stream-up` announces before GQL names the broadcast, so announced with
+/// no id yet means this fetch is the first identification of a broadcast
+/// the user has already been told about — adopt it silently. Announced
+/// with an id means only a *different* id (a restream whose `stream-down`
+/// was missed) announces again. Never announced falls back to the
+/// new-broadcast test against the last id GQL itself saw.
+fn live_announcement(
+    announced: bool,
+    announced_id: Option<NonZeroU64>,
+    last_seen: Option<NonZeroU64>,
+    current: Option<NonZeroU64>,
+) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    if announced && announced_id.is_none() {
+        return false;
+    }
+    if let Some(id) = announced_id {
+        return id != current;
+    }
+    new_broadcast(last_seen, Some(current))
 }
 
 /// Whether a fresh resolve deserves a stream log: first sight logs only when
@@ -1295,5 +1993,62 @@ mod tests {
             game_display_name(&pubsub, false, Some("Same Game"), "Localized Name"),
             "Localized Name"
         );
+    }
+
+    #[test]
+    fn a_broadcast_already_announced_by_stream_up_is_not_announced_again() {
+        let first = NonZeroU64::new(11).expect("nonzero");
+        let second = NonZeroU64::new(12).expect("nonzero");
+        // Announced ID-less by `stream-up`: the first GQL fetch to name the
+        // broadcast adopts it silently, whichever id it carries.
+        assert!(!live_announcement(true, None, None, Some(first)));
+        assert!(!live_announcement(true, None, Some(first), Some(second)));
+        // Once identified, the same id stays quiet and a different one — a
+        // restream whose `stream-down` was missed — announces again.
+        assert!(!live_announcement(
+            true,
+            Some(first),
+            Some(first),
+            Some(first)
+        ));
+        assert!(live_announcement(
+            true,
+            Some(first),
+            Some(first),
+            Some(second)
+        ));
+        // Never announced: the new-broadcast test against the last GQL id.
+        assert!(live_announcement(false, None, None, Some(first)));
+        assert!(live_announcement(false, None, Some(first), Some(second)));
+        assert!(!live_announcement(false, None, Some(first), Some(first)));
+        // Offline fetches never announce.
+        assert!(!live_announcement(false, None, None, None));
+        assert!(!live_announcement(true, None, None, None));
+    }
+
+    #[test]
+    fn envelope_ids_dedupe_and_evict_oldest_first() {
+        let mut cache = EnvelopeCache::new();
+        assert!(cache.note("a"));
+        assert!(!cache.note("a"), "a redelivery on the other socket");
+        assert!(cache.note("b"));
+        for i in 0..crate::constants::HERMES_ENVELOPE_CACHE {
+            assert!(cache.note(&format!("id-{i}")));
+        }
+        // The cache held a and b plus the first CACHE-1 newcomers; the
+        // oldest entries have been evicted, the newest are still known.
+        assert!(cache.note("a"), "evicted ids are forgotten");
+        assert!(cache.note("b"), "evicted ids are forgotten");
+        assert!(!cache.note(&format!(
+            "id-{}",
+            crate::constants::HERMES_ENVELOPE_CACHE - 1
+        )));
+    }
+
+    #[test]
+    fn percent_encoding_only_escapes_non_unreserved_bytes() {
+        assert_eq!(percent_encode("abc-123_X.Y~z"), "abc-123_X.Y~z");
+        assert_eq!(percent_encode("a b&c=d"), "a%20b%26c%3Dd");
+        assert_eq!(percent_encode(""), "");
     }
 }
