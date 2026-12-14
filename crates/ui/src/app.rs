@@ -548,7 +548,18 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     let window = window.with_fonts(fonts);
 
     let window = {
-        let (gpu, _decode) = crate::gpu::create()?;
+        let (gpu, dmabuf) = crate::gpu::create()?;
+        if !dmabuf.supported() {
+            // The window still works; only decoded video cannot reach it.
+            // The player reports the same pair again, with the remedy, when
+            // a lane is actually opened.
+            tracing::warn!(
+                target: "ui",
+                external_memory_dma_buf = dmabuf.external_memory_dma_buf,
+                image_drm_format_modifier = dmabuf.image_drm_format_modifier,
+                "this device cannot import decoded video frames"
+            );
+        }
         let graphics = zgui_render_wgpu::SharedGraphics::with_gpu(Arc::clone(&gpu));
         let factory_gpu = Arc::clone(&gpu);
         let factory_display = Rc::clone(&display);

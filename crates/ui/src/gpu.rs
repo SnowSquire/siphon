@@ -5,14 +5,15 @@
 //!
 //! * the Vulkan 1.2 features libplacebo requires (`hostQueryReset`,
 //!   `timelineSemaphore`);
-//! * the video-decode extensions and a queue in the video-decode family, which
-//!   FFmpeg's Vulkan decoder submits on (NVIDIA keeps that family separate from
-//!   the graphics one, so wgpu would never create a queue there).
+//! * the dmabuf import extensions (`VK_EXT_external_memory_dma_buf`,
+//!   `VK_EXT_image_drm_format_modifier`) VA-API frames reach libplacebo
+//!   through (`notes/video-decode.md`). They can only be enabled at device
+//!   creation, so whether to enable them is decided here, from what the
+//!   driver advertises, and reported back: a device without them can
+//!   present the UI but cannot import a decoded frame.
 
 #![allow(dead_code)]
 use std::ffi::CStr;
-use std::ffi::c_void;
-use std::ptr;
 use std::sync::Arc;
 
 use ash::vk;
@@ -20,48 +21,34 @@ use eros::Context as _;
 use zgui::surface::wgpu;
 use zgui_render_wgpu::Gpu;
 
-/// `VK_QUEUE_VIDEO_DECODE_BIT_KHR`; ash has no binding for the video enums.
-const QUEUE_VIDEO_DECODE: vk::QueueFlags = vk::QueueFlags::from_raw(0x20);
-
-/// `VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR`.
-const QUEUE_FAMILY_VIDEO_PROPERTIES: i32 = 1_000_023_012;
-
-/// `VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR`.
-const DECODE_H265: u32 = 0x2;
-
-/// `VkQueueFamilyVideoPropertiesKHR`, absent from ash.
-#[repr(C)]
-struct QueueFamilyVideoProperties {
-    s_type: i32,
-    p_next: *mut c_void,
-    video_codec_operations: u32,
-}
-
-/// The device extensions FFmpeg's Vulkan decoder loads functions from. The two
-/// queue ones are required; the codec ones are enabled when the driver has them.
-const VIDEO_EXTENSIONS: [&CStr; 6] = [
-    c"VK_KHR_video_queue",
-    c"VK_KHR_video_decode_queue",
-    c"VK_KHR_video_decode_h264",
-    c"VK_KHR_video_decode_h265",
-    c"VK_KHR_video_decode_vp9",
-    c"VK_KHR_video_decode_av1",
+/// The device extensions libplacebo needs to import a VA-API surface as a
+/// dmabuf: the memory import itself, and the format-modifier list it uses
+/// to describe the surface's tiling. Both or neither — one without the
+/// other does not make `PL_HANDLE_DMA_BUF` appear.
+const DMA_BUF_EXTENSIONS: [&CStr; 2] = [
+    c"VK_EXT_external_memory_dma_buf",
+    c"VK_EXT_image_drm_format_modifier",
 ];
 
-/// One-priority queue creation, which `DeviceQueueCreateInfo` borrows.
-static PRIORITIES: [f32; 1] = [1.0];
-
-/// A queue family that decodes HEVC, with the codec operations the driver
-/// reports for it. FFmpeg wants both in its device context.
-#[derive(Clone, Copy)]
-pub struct VideoDecode {
-    pub family: u32,
-    pub operations: u32,
+/// Whether this device can import dmabuf-backed images (decoded frames),
+/// per extension, so a failure names the missing half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmabufImport {
+    pub external_memory_dma_buf: bool,
+    pub image_drm_format_modifier: bool,
 }
 
-/// The device plus the video-decode queue FFmpeg must submit on, if the driver
-/// has Vulkan video decode at all.
-pub fn create() -> eros::Result<(Arc<Gpu>, Option<VideoDecode>)> {
+impl DmabufImport {
+    /// Both halves present: libplacebo will advertise dmabuf import.
+    #[must_use]
+    pub const fn supported(self) -> bool {
+        self.external_memory_dma_buf && self.image_drm_format_modifier
+    }
+}
+
+/// Creates the shared device, enabling the dmabuf import extensions the
+/// driver advertises and reporting which of them it had.
+pub fn create() -> eros::Result<(Arc<Gpu>, DmabufImport)> {
     let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     instance_descriptor.backends = wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(instance_descriptor);
@@ -87,12 +74,19 @@ pub fn create() -> eros::Result<(Arc<Gpu>, Option<VideoDecode>)> {
         ..Default::default()
     };
 
-    let (device, queue, decode) = {
+    let (device, queue, imported) = {
         // SAFETY: `as_hal` requires the resource behind the guard not to be
         // destroyed while borrowed. Nothing here destroys it.
         let hal_adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }
             .context("the adapter is not Vulkan")?;
-        let (decode, extensions) = video_support(&hal_adapter);
+        let imported = dmabuf_support(&hal_adapter);
+        let mut extensions: Vec<&'static CStr> = Vec::new();
+        if imported.external_memory_dma_buf {
+            extensions.push(DMA_BUF_EXTENSIONS[0]);
+        }
+        if imported.image_drm_format_modifier {
+            extensions.push(DMA_BUF_EXTENSIONS[1]);
+        }
 
         let callback: Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>> = Box::new(move |args| {
             // The p_next chain points into this after the callback returns,
@@ -108,18 +102,6 @@ pub fn create() -> eros::Result<(Arc<Gpu>, Option<VideoDecode>)> {
             *args.create_info = info.push_next(features);
 
             args.extensions.extend_from_slice(&extensions);
-            if let Some(decode) = decode
-                && !args
-                    .queue_create_infos
-                    .iter()
-                    .any(|info| info.queue_family_index == decode.family)
-            {
-                args.queue_create_infos.push(
-                    vk::DeviceQueueCreateInfo::default()
-                        .queue_family_index(decode.family)
-                        .queue_priorities(&PRIORITIES),
-                );
-            }
         });
 
         // SAFETY: the callback only enables features and extensions the
@@ -133,32 +115,29 @@ pub fn create() -> eros::Result<(Arc<Gpu>, Option<VideoDecode>)> {
                 Some(callback),
             )
         }
-        .context("open Vulkan device with libplacebo and video decode")?;
+        .context("open Vulkan device with libplacebo and dmabuf import")?;
         // SAFETY: `opened` came from this adapter immediately above, and the
         // descriptor states the features and limits it was created with.
         let (device, queue) = unsafe { adapter.create_device_from_hal(opened, &descriptor) }
             .context("adopt the hal device")?;
-        (device, queue, decode)
+        (device, queue, imported)
     };
 
-    Ok((Gpu::from_existing(instance, adapter, device, queue), decode))
+    Ok((Gpu::from_existing(instance, adapter, device, queue), imported))
 }
 
-/// Finds the queue family that decodes HEVC and the decode extensions the
-/// driver has.
-///
-/// Returns `None` when the driver cannot decode video at all, in which case the
-/// decoder falls back to whatever else it finds.
-fn video_support(
-    adapter: &wgpu::hal::vulkan::Adapter,
-) -> (Option<VideoDecode>, Vec<&'static CStr>) {
+/// Which of the dmabuf import extensions the physical device advertises.
+fn dmabuf_support(adapter: &wgpu::hal::vulkan::Adapter) -> DmabufImport {
     let instance = adapter.shared_instance().raw_instance();
     let physical = adapter.raw_physical_device();
 
     // SAFETY: `physical` belongs to `instance`, and both outlive the calls.
     let advertised = unsafe { instance.enumerate_device_extension_properties(physical) };
     let Ok(advertised) = advertised else {
-        return (None, Vec::new());
+        return DmabufImport {
+            external_memory_dma_buf: false,
+            image_drm_format_modifier: false,
+        };
     };
     let has = |name: &CStr| {
         advertised.iter().any(|extension| {
@@ -166,51 +145,8 @@ fn video_support(
             (unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }) == name
         })
     };
-    if !has(VIDEO_EXTENSIONS[0]) || !has(VIDEO_EXTENSIONS[1]) {
-        return (None, Vec::new());
+    DmabufImport {
+        external_memory_dma_buf: has(DMA_BUF_EXTENSIONS[0]),
+        image_drm_format_modifier: has(DMA_BUF_EXTENSIONS[1]),
     }
-
-    // SAFETY: `physical` belongs to `instance`; the returned properties are a
-    // snapshot that owns no handles.
-    let count = unsafe { instance.get_physical_device_queue_family_properties2_len(physical) };
-    let mut video: Vec<QueueFamilyVideoProperties> = (0..count)
-        .map(|_| QueueFamilyVideoProperties {
-            s_type: QUEUE_FAMILY_VIDEO_PROPERTIES,
-            p_next: ptr::null_mut(),
-            video_codec_operations: 0,
-        })
-        .collect();
-    let mut families = vec![vk::QueueFamilyProperties2::default(); count];
-    for (family, video) in families.iter_mut().zip(&mut video) {
-        family.p_next = ptr::from_mut(video).cast();
-    }
-    // SAFETY: every `p_next` points at a live element of `video`, and each
-    // element of `families` is written once.
-    unsafe { instance.get_physical_device_queue_family_properties2(physical, &mut families) };
-
-    let decode =
-        families
-            .iter()
-            .zip(&video)
-            .enumerate()
-            .find_map(|(family, (properties, video))| {
-                (properties
-                    .queue_family_properties
-                    .queue_flags
-                    .contains(QUEUE_VIDEO_DECODE)
-                    && video.video_codec_operations & DECODE_H265 != 0)
-                    .then(|| VideoDecode {
-                        family: u32::try_from(family).unwrap_or(0),
-                        operations: video.video_codec_operations,
-                    })
-            });
-    if decode.is_none() {
-        return (None, Vec::new());
-    }
-
-    let extensions = VIDEO_EXTENSIONS
-        .into_iter()
-        .filter(|name| has(name))
-        .collect();
-    (decode, extensions)
 }
