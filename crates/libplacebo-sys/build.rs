@@ -260,13 +260,17 @@ fn linux() {
     let defines = deps.all_defines();
 
     bindings(&bindings_includes, &defines);
-    shim(&includes, &defines);
+    // Clang compiles the C on Linux too, as it does on Windows (clang-cl):
+    // bindgen's libclang and the C compilations then share one set of
+    // builtin headers, instead of a GCC `cc` shadowing them (the failure
+    // the include split above only works around for GCC).
+    shim(&includes, &defines, Some("clang"));
     if feature("libav") {
         // libplacebo's libav glue includes the FFmpeg headers, which the caller
         // is responsible for having (libavcodec-devel or an FFMPEG_DIR-style
         // prefix). system-deps probes them, so a missing one is a clear error
         // instead of 200 lines of clang diagnostics.
-        glue(&includes, &defines, "cc");
+        glue(&includes, &defines, "clang");
     }
 
     forward_libdir(&deps, link, source);
@@ -348,7 +352,7 @@ fn windows() {
     }
 
     bindings(&includes, &defines);
-    shim(&includes, &defines);
+    shim(&includes, &defines, None);
     if feature("libav") {
         glue(&includes, &defines, "clang-cl");
     }
@@ -861,9 +865,15 @@ fn bindings(includes: &[PathBuf], defines: &Defines<'_>) {
 }
 
 /// Compiles `shim.c`, which turns the versioned `pl_log_create` macro into one
-/// symbol that works against any installed libplacebo.
-fn shim(includes: &[PathBuf], defines: &Defines<'_>) {
+/// symbol that works against any installed libplacebo. `compiler` is the
+/// platform's C compiler where the caller names one (clang on Linux, as in
+/// `glue`); `None` keeps the cc crate's own detection (Windows, where the
+/// environment already routes it to clang-cl).
+fn shim(includes: &[PathBuf], defines: &Defines<'_>, compiler: Option<&str>) {
     let mut build = cc::Build::new();
+    if let Some(compiler) = compiler {
+        build.compiler(compiler);
+    }
     build.file("src/shim.c").warnings(false);
     for dir in includes {
         build.include(dir);
