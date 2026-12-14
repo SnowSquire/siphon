@@ -657,7 +657,7 @@ therefore differs per window, which is the point. There is no separate
 
 `LogEntry` is the daemon's bounded event ring (`LOG_CAP`, 512): `seq`, `at_ms`,
 level, subsystem target, message, and the stream identity beside it (`login`,
-`stream_id`) so the Logs tab can correlate a line with the recording on disk. `Update::Log` is append-only and never coalesced. The ringlives on the bus, not the app, so the registry can log a recording start/stop
+`stream_id`) so the Notifications tab's Logs section can correlate a line with the recording on disk. `Update::Log` is append-only and never coalesced. The ringlives on the bus, not the app, so the registry can log a recording start/stop
 and the snapshot still carries the whole history.
 
 Requests:
@@ -975,8 +975,8 @@ after `open_bi`, which is what completes the server's `accept_bi`.
   the handshake and stops so the code can be shown, `sas()` is what the screen
   displays, `confirm(name)` sends it — over an identity from
   `service::identity()`.
-- The screen is the **Pair a daemon** panel at the top of the Logs tab, under the
-  connection stats. Three fields (address, daemon key, code) and one button,
+- The screen is the **Remote daemon** section of the right-rail Settings tab.
+  Three fields (address, daemon key, code) and one button,
   because two facts come from the terminal and one from the handshake: `pair`
   prints `daemon key:` and the `address:`, and only after the UI has connected
   does it print `pairing code:`. So the button is a **two-step** one — the first
@@ -1056,17 +1056,20 @@ renderers genuinely differ.
 
 ## UI and video context
 
-The window is four tabs plus a disabled fifth: **Channels** (the table,
-per-row notify/record switches, expandable detail, add bar), **Filter** (global
-title/sound switches and the word list), **Recordings** (live `PipelineView`
-recorders plus the one-off `RecordOnce` form), **Logs** (connection, arena and
-downloader counters, pipeline state, notifications and the event ring), and
-**Watch**, which is drawn with a `not-allowed` cursor until the video surface
-exists. zgui-ui controls are themed through one `ThemeProvider` token block in
-`css.rs`'s `THEME_CSS`, so switches, inputs and tooltips share the hand-written
-palette.
-Hovering a row's name, title or game shows its channel id, broadcast id and
-game id; the expanded panel shows those and the stream's start time as fields.
+The window has two modes selected from the top bar: **Manage** is a two-column
+desk — the channels panel (per-row status ball, notify/record switches, Watch,
+pin/remove) with a tabbed right rail (**Recordings** with live `PipelineView`
+rows and the one-off `RecordOnce` form, **Notifications** with the client
+notices and the daemon log ring, **Settings** with the word filter, display,
+notification and recording-directory controls, remote-daemon pairing and the
+read-only account row). **Watch** is the fullscreen-first wall: up to nine live
+channels as equal 16:9 placeholder tiles (no decoder yet), sync groups and
+candidates in the bottom strip, and an in-flow chat dock with honest
+not-connected states for chat and points. zgui-ui controls are themed through
+one `ThemeProvider` token block in `css.rs`'s `THEME_CSS`, so switches, inputs,
+selects, menus and toasts share the hand-written palette.
+The top bar and window controls are client-side decorations; the palette and
+component contract are in `notes/ui-design-direction.md`.
 
 The UI is ZGUI (fine-grained `reactive_graph` signals); `Snapshot`/`Update` map
 onto the reactive state, and the protocol stays free of ZGUI types.

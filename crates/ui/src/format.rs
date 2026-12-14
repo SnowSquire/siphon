@@ -9,18 +9,6 @@ pub fn now_ms() -> i64 {
     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Millis-since-epoch to `HH:MM:SS` UTC, for log lines.
-#[must_use]
-pub fn format_time_ms(millis: i64) -> String {
-    let secs = millis.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs / 3600,
-        secs % 3600 / 60,
-        secs % 60
-    )
-}
-
 /// Milliseconds as `h:mm:ss`, for a recording's position.
 #[must_use]
 pub fn format_duration_ms(millis: u64) -> String {
@@ -64,20 +52,6 @@ pub fn format_count(count: u32) -> String {
         return format!("{:.1}k", f64::from(count) / 1_000.0);
     }
     format!("{:.1}M", f64::from(count) / 1_000_000.0)
-}
-
-/// Millis-since-epoch to `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-pub fn format_iso_ms(millis: i64) -> String {
-    let secs = millis.div_euclid(1000);
-    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
-    let time = secs.rem_euclid(86_400);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        time / 3600,
-        time % 3600 / 60,
-        time % 60,
-        millis.rem_euclid(1000),
-    )
 }
 
 /// Millis-since-epoch to a bare `YYYY-MM-DD` date.

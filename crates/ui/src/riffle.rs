@@ -21,6 +21,7 @@ use siphon_shared::riffle::ArenaSummary;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
+use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::DownloaderSummary;
 use siphon_shared::riffle::LaneView;
@@ -671,6 +672,9 @@ pub struct UiState {
     pub conn: RwSignal<ConnHealth, LocalStorage>,
     pub error: RwSignal<Option<String>, LocalStorage>,
     pub update: RwSignal<Option<UpdateView>, LocalStorage>,
+    /// The daemon's own configuration as last published: recording directory,
+    /// dual-format capture, the cached account and the network surface.
+    pub config: RwSignal<Config, LocalStorage>,
     pub channels: RwSignal<Rc<Vec<RwSignal<ChannelView, LocalStorage>>>, LocalStorage>,
     /// The client's own document: display, notification policy, per-channel
     /// switches, pins and connections. One handle, so one writer.
@@ -892,6 +896,7 @@ impl UiState {
             conn: RwSignal::new_local(state.conn),
             error: RwSignal::new_local(state.error),
             update: RwSignal::new_local(state.update),
+            config: RwSignal::new_local(state.config),
             channels: RwSignal::new_local(Rc::new(Vec::new())),
             settings,
             pins: RwSignal::new_local(Rc::new(pins)),
@@ -919,6 +924,7 @@ impl UiState {
         self.conn.set(state.conn);
         self.error.set(state.error);
         self.update.set(state.update);
+        self.config.set(state.config);
         // A snapshot is a new connection, and its receiver starts its counters
         // from zero. The old numbers described a connection that is gone.
         self.media.set(None);
@@ -1106,6 +1112,7 @@ impl UiState {
             Update::Config(config) => {
                 let ids: Vec<u64> = config.channels.iter().map(|channel| channel.id).collect();
                 retain_rows(self.channels, |channel| ids.contains(&channel.id));
+                self.config.set(config);
             }
             Update::PipelineUpsert(view) => {
                 let recorded = view.recording || view.disk.is_some();

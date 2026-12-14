@@ -1,8 +1,10 @@
 //! The window styling: the zgui-ui theme tokens and the application sheet.
 //!
 //! `THEME_CSS` is the token block every zgui-ui control reads; `SHEET` is the
-//! hand-written CSS for the classes in `app.rs`. Colors the sheet reuses are
-//! declared once in its `:root` palette and referenced through `var()`.
+//! hand-written CSS for the classes in `app.rs`. The palette follows the
+//! Twitch desktop surfaces measured live: hinted greys for the neutral ramp,
+//! with the app's semantic colors (live red, recording violet, error orange)
+//! on top.
 
 use zgui::prelude::*;
 
@@ -10,1003 +12,2210 @@ use zgui::prelude::*;
 /// rather than written as a second style sheet so the provider owns the cascade
 /// and every control is themed by one palette.
 pub const THEME_CSS: &str = r"
-    --zui-color-background: oklch(0.16 0.012 240);
-    --zui-color-foreground: oklch(0.94 0.008 240);
-    --zui-color-card: oklch(0.21 0.015 240);
-    --zui-color-card-foreground: oklch(0.94 0.008 240);
-    --zui-color-popover: oklch(0.23 0.015 240);
-    --zui-color-popover-foreground: oklch(0.94 0.008 240);
-    --zui-color-primary: oklch(0.75 0.13 230);
-    --zui-color-primary-foreground: oklch(0.28 0.05 230);
-    --zui-color-secondary: oklch(0.24 0.016 240);
-    --zui-color-secondary-foreground: oklch(0.94 0.008 240);
-    --zui-color-muted: oklch(0.23 0.016 240);
-    --zui-color-muted-foreground: oklch(0.68 0.018 240);
-    --zui-color-accent: oklch(0.26 0.018 240);
-    --zui-color-accent-foreground: oklch(0.94 0.008 240);
-    --zui-color-destructive: #f43f5e;
-    --zui-color-destructive-foreground: #ffffff;
-    --zui-color-border: oklch(0.32 0.020 240);
-    --zui-color-input: oklch(0.32 0.020 240);
-    --zui-color-ring: oklch(0.75 0.13 230);
-    --zui-color-tooltip: oklch(0.23 0.016 240);
-    --zui-color-tooltip-foreground: oklch(0.94 0.008 240);
-    --zui-color-tooltip-border: oklch(0.32 0.020 240);
+    --zui-color-background: oklch(0.165 0.004 285.9);
+    --zui-color-foreground: oklch(0.953 0.003 286.3);
+    --zui-color-card: oklch(0.210 0.006 285.9);
+    --zui-color-card-foreground: oklch(0.953 0.003 286.3);
+    --zui-color-popover: oklch(0.210 0.006 285.9);
+    --zui-color-popover-foreground: oklch(0.953 0.003 286.3);
+    --zui-color-primary: oklch(0.953 0.003 286.3);
+    --zui-color-primary-foreground: oklch(0.165 0.004 285.9);
+    --zui-color-secondary: oklch(0.271 0.011 285.6);
+    --zui-color-secondary-foreground: oklch(0.953 0.003 286.3);
+    --zui-color-muted: oklch(0.241 0.008 285.8);
+    --zui-color-muted-foreground: oklch(0.571 0.016 285.9);
+    --zui-color-accent: oklch(0.271 0.011 285.6);
+    --zui-color-accent-foreground: oklch(0.953 0.003 286.3);
+    --zui-color-destructive: oklch(0.576 0.209 29.5);
+    --zui-color-destructive-foreground: oklch(1 0 0);
+    --zui-color-border: oklch(0.356 0.015 285.6);
+    --zui-color-input: oklch(0.356 0.015 285.6);
+    --zui-color-ring: oklch(0.546 0.215 262.9);
+    --zui-color-tooltip: oklch(0.210 0.006 285.9);
+    --zui-color-tooltip-foreground: oklch(0.953 0.003 286.3);
+    --zui-color-tooltip-border: oklch(0.356 0.015 285.6);
+    --zui-color-control-switch-off: oklch(0.356 0.015 285.6);
+    --zui-color-control-switch-thumb: oklch(0.953 0.003 286.3);
+    --zui-color-control-switch-thumb-on: oklch(0.165 0.004 285.9);
     --zui-radius-base: 0px;
     /* The switch/checkbox components declare their own transition-property and
        read this token; Terminal sets it to 0ms. Overriding the token is what
        actually makes the stock transitions run. */
-    --zui-motion-duration-normal: 160ms;
+    --zui-motion-duration-normal: 150ms;
     --zui-motion-ease-standard: ease;
     /* A slim bar in a permanently reserved right strip: the engine cannot do
-       `scrollbar-gutter`, so the channels viewport asks for a gutter always. */
+       `scrollbar-gutter`, so the views that scroll reserve their own gutter. */
     --zui-scrollbar-width: 8px;
 ";
 
 pub const SHEET: &str = css!(
     r####"
 :root {
-    /* One palette for the sheet. Every color used more than once is declared
-       here and referenced through var(); the zgui-ui tokens come from
-       THEME_CSS, which owns the widget palette. */
-    --fg: oklch(0.95 0.008 240);
-    --fg-body: oklch(0.88 0.010 240);
-    --fg-muted: oklch(0.70 0.018 240);
-    --fg-faint: oklch(0.62 0.020 240);
-    --fg-dim: oklch(0.56 0.020 240);
-    --fg-disabled: oklch(0.45 0.020 240);
-    --fg-subtle: oklch(0.50 0.020 240);
-    --surface-panel: oklch(0.20 0.013 240);
-    --surface-hover: oklch(0.25 0.016 240);
-    --border-soft: oklch(0.30 0.018 240);
-    --live-bg: #3a1420;
-    --live-fg: #ff6b81;
-    --error-fg: #ff9aa8;
-    background-color: var(--zui-color-background);
-    color: var(--fg);
-    }
-
-    .app {
-        width: 100%;
-        height: 100%;
-    }
-
-    .header {
-        align-items: center;
-        gap: 12px;
-    }
-
-    .banner {
-        align-items: center;
-        gap: 8px;
-        padding: 4px 8px;
-        border-radius: 0;
-        background-color: #1c2a1e;
-        color: #b9e4bd;
-        font-size: 13px;
-    }
-
-    .error {
-        align-items: center;
-        gap: 8px;
-        padding: 8px 10px;
-        border-radius: 0;
-        background-color: #3a1d22;
-        color: #f0b8be;
-        font-size: 13px;
-    }
-
-    .error__text { flex-grow: 1; }
-
-    .tabs {
-        flex-shrink: 0;
-        gap: 0;
-        align-items: center;
-        /* Full-bleed rule under the tabs: the chrome above is inset, the
-           divider between it and the content is not. */
-        margin: 0 -12px;
-        padding: 0 14px;
-        border-bottom: 1px solid var(--zui-color-border);
-    }
-
-    .tab {
-        padding: 5px 10px;
-        /* The count is placed against the tab's corner rather than in its
-           flow, so it cannot push the label off-center or widen the tab. */
-        position: relative;
-        border-radius: 10px 10px 0 0;
-        font-family: BrandFont, Chillax, sans-serif;
-        font-variation-settings: "wght" var(--tab-wght, 200), "wdth" 92;
-        border: 1px solid transparent;
-        border-bottom: 0;
-        color: var(--fg-muted);
-        font-size: 13px;
-        cursor: pointer;
-    }
-
-    .tab:hover {
-        color: var(--fg);
-        background-color: var(--surface-hover);
-    }
-
-    .tab.on {
-        color: #ffffff;
-        background-color: var(--zui-color-secondary);
-        border-color: var(--border-soft);
-    }
-
-    .tab--off {
-        color: var(--fg-disabled);
-        cursor: not-allowed;
-    }
-
-    .tab--off:hover {
-        color: var(--fg-disabled);
-        background-color: transparent;
-    }
-
-    .tabbody {
-        flex-grow: 1;
-        /* Let the body shrink below its content: the tab's own scroll area is
-           the thing that gives, not the header and the tab row above it. */
-        min-height: 0;
-        gap: 10px;
-        padding: 12px;
-        border-radius: 12px;
-        border: 1px solid var(--border-soft);
-        background-color: oklch(0.19 0.012 240);
-    }
-
-    .tablehead {
-        gap: 10px;
-        align-items: center;
-        padding: 6px 10px;
-        /* The cells end 32px from the edge: the 16px the viewport reserves for
-           the scrollbar, the cells' own 10px, and the 6px the list used to
-           keep. The rows paint the gutter strip with a shadow, so the header
-           ends where the cells do, not where the rows do. */
-        padding-right: 32px;
-        border-left: 2px solid transparent;
-        border-bottom: 1px solid var(--zui-color-border);
-    }
-
-    .tablehead .cell {
-        color: var(--fg-faint);
-        font-size: 10px;
-        font-weight: 600;
-        letter-spacing: 0.6px;
-        white-space: nowrap;
-    }
-
-    .cell {
-        font-size: 12px;
-        color: var(--fg-body);
-    }
-
-    .cell--chevron { width: 16px; }
-    .cell--dot { width: 10px; }
-    /* A Twitch login is at most 25 characters; the avatar and the gap take
-       the rest of this column, and the name truncates rather than widening
-       the row. */
-    .cell--channel {
-        width: 230px;
-        flex-shrink: 0;
-        min-width: 0;
-    }
-
-    /* Base zero, grow to the gap left by the fixed columns: a long title
-       truncates inside its own cell instead of pushing Notify to the right. */
-    .cell--title {
-        width: 0;
-        flex-grow: 1;
-        flex-basis: 0;
-        min-width: 0;
-        overflow: hidden;
-    }
-    .cell--notify {
-        width: 78px;
-        display: flex;
-        flex-direction: row;
-        align-items: center;
-        gap: 10px;
-    }
-    /* Column group over the two switches: the labels are read once here
-       instead of being repeated on every row. */
-    .notify-head {
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 0;
-    }
-    .notify-head__group {
-        font-size: 10px;
-    }
-    .notify-head__labels { gap: 10px; }
-    .notify-head__label {
-        width: 34px;
-        font-size: 10px;
-        font-weight: 600;
-        letter-spacing: 0.6px;
-        text-align: center;
-        color: var(--fg-faint);
-    }
-    .tablehead .cell--viewers { text-align: right; }
-    .cell--record {
-        width: 62px;
-        display: flex;
-        align-items: center;
-    }
-    .cell--viewers { width: 92px; text-align: right; }
-    .cell--action { width: 34px; }
-    .cell--quality { width: 90px; }
-    .cell--state { width: 82px; }
-    .cell--position { width: 90px; }
-    .cell--segments { width: 88px; }
-    .cell--size { width: 90px; }
-    .cell--runs { width: 56px; }
-
-    .list {
-        gap: 0;
-        padding: 0;
-    }
-
-    .channels, .recordings, .words, .logs {
-        flex-grow: 1;
-        min-height: 0;
-    }
-
-    .channel {
-        padding: 0;
-    }
-
-    .channel-row {
-        align-items: center;
-        gap: 10px;
-        /* 16px on the right is the scroll gutter the viewport reserves: the
-           cells keep clear of it, and `box-shadow` paints that strip in the
-           row's own color without changing the layout box. */
-        padding: 6px 16px 6px 10px;
-        border-radius: 0;
-        /* A transparent 2px edge on every row keeps the cells aligned with the
-           header; an open row paints it in the channel's color. */
-        border-left: 2px solid transparent;
-        min-height: 30px;
-        background-color: oklch(0.145 0.011 240);
-        box-shadow: 16px 0 0 0 oklch(0.145 0.011 240);
-    }
-
-    .channel-row.pending {
-        opacity: 0.65;
-    }
-
-    .live-dot {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: 10px;
-    }
-
-    /* A drawn box, not a text glyph: in the pinned zgui a scaled glyph drops
-       out except at rest. */
-    .live-dot__lamp {
-        width: 6px;
-        height: 6px;
-        background-color: oklch(0.40 0.015 240);
-    }
-
-    .live-dot.live .live-dot__lamp {
-        background-color: var(--zui-color-destructive);
-        animation: live-pulse 1500ms ease-in-out infinite;
-    }
-
-    @keyframes live-pulse {
-        0%, 100% { opacity: 1; transform: scale(1); }
-        50% { opacity: 0.55; transform: scale(0.8); }
-    }
-
-    .identity {
-        align-items: center;
-        gap: 8px;
-        flex-grow: 1;
-        min-width: 0;
-    }
-
-    .channel-name {
-        flex-grow: 1;
-        min-width: 0;
-        font-family: BrandFont, Chillax, sans-serif;
-        font-variation-settings: "wght" 600, "wdth" 100;
-        font-size: 14px;
-        font-weight: 600;
-        color: var(--fg);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-
-    .channel-title {
-        width: 100%;
-        height: 18px;
-        font-size: 13px;
-        color: var(--fg-muted);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-
-    /* The title cell carries the row's state marks in front of the text: a
-       failure, a recording, and a pin. They are small enough to read as part
-       of the title rather than as extra columns. */
-    .title-cell {
-        align-items: center;
-        gap: 6px;
-        width: 100%;
-        min-width: 0;
-    }
-
-    .mark {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: 12px;
-        height: 12px;
-        flex-shrink: 0;
-        border: 1px solid oklch(0.55 0.14 20);
-    }
-
-    .mark__glyph {
-        font-size: 9px;
-        font-weight: 700;
-        line-height: 1;
-        color: var(--error-fg);
-    }
-
-    .rec-pill {
-        flex-shrink: 0;
-        padding: 0 4px;
-        font-size: 9px;
-        font-weight: 700;
-        letter-spacing: 0.5px;
-        line-height: 13px;
-        color: oklch(0.86 0.13 75);
-        border: 1px solid oklch(0.45 0.08 75);
-        background-color: oklch(0.22 0.04 70);
-    }
-
-    /* A pushpin drawn as a head and a stem: a glyph would need a font that
-       has one, and this stays crisp at 8px. */
-    .pin {
-        display: inline-flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 1px;
-        width: 8px;
-        flex-shrink: 0;
-    }
-
-    .pin__head {
-        width: 8px;
-        height: 3px;
-        background-color: var(--zui-color-primary);
-    }
-
-    .pin__stem {
-        width: 2px;
-        height: 4px;
-        background-color: var(--zui-color-primary);
-    }
-
-    .viewers__value {
-        font-size: 12px;
-        color: var(--fg-body);
-    }
-
-    .viewers__value.stale { color: oklch(0.60 0.015 240); }
-
-    /* The tooltip trigger is an inline-flex box, so `text-align` on the cell
-       never reaches its text. Push the one child to the end instead. */
-    .viewers-cell { justify-content: flex-end; }
-
-    /* The panel is part of the row, not a card under it: no gap, no top
-       border, and the open row's channel-colored edge runs straight through
-       it. The wrapper clips the reveal and animates its own height, so the
-       panel rolls out from under the row and pushes the rows below it down
-       instead of those rows jumping a whole panel height at once. */
-    .detail-clip {
-        overflow: hidden;
-        animation: detail-in 200ms ease-out;
-        /* The panel's 16px strip under the scrollbar. It sits on the wrapper
-           because the wrapper's `overflow: hidden` clips a shadow on
-           `.detail` itself; its own shadow is not clipped. */
-        box-shadow: 16px 0 0 0 oklch(0.12 0.010 240);
-    }
-
-    /* Leaving: the same roll in reverse, held until the row unmounts it. */
-    .detail-clip.closing {
-        animation: detail-out 200ms ease-in forwards;
-    }
-
-    .detail {
-        margin: 0;
-        padding: 10px 16px 10px 10px;
-        gap: 12px;
-        border: 0;
-        border-left: 2px solid var(--channel-color, var(--zui-color-primary));
-        border-radius: 0;
-        /* One step under the rows, close to the table's own surface: the open
-           row casts into it, so the panel reads as a well the row opened
-           rather than a card laid under it. The gradient is the drop shadow:
-           this engine paints only the first shadow in a list and the wrapper
-           already spends its one on the gutter strip. */
-        background-color: oklch(0.12 0.010 240);
-        background-image: linear-gradient(rgba(0, 0, 0, 0.5), rgba(0, 0, 0, 0));
-        background-size: 100% 12px;
-        background-repeat: no-repeat;
-        background-position: top;
-    }
-
-    /* The content is at most a wrapped title plus the grid, so 240px is a
-       ceiling that never clips the settled panel; the reveal finishes when
-       the used height reaches the content and the rest of the curve is flat. */
-    @keyframes detail-in {
-        from { max-height: 0; }
-        to { max-height: 240px; }
-    }
-
-    @keyframes detail-out {
-        from { max-height: 240px; }
-        to { max-height: 0; }
-    }
-
-    .detail-foot {
-        align-items: center;
-        padding-top: 8px;
-        border-top: 1px solid oklch(0.28 0.016 240);
-    }
-
-    /* The component's own scoped rules are what set a button's tone, so the
-       override has to be more specific than :scope[data-variant]. */
-    .app .detail-foot .detail-remove {
-        color: var(--error-fg);
-        border-color: oklch(0.40 0.06 20);
-    }
-
-    .app .detail-foot .detail-remove:hover {
-        color: #ffd3d9;
-        border-color: oklch(0.48 0.08 20);
-        background-color: oklch(0.26 0.035 20);
-    }
-
-    .detail-head {
-        align-items: center;
-        gap: 12px;
-    }
-
-    .detail-login {
-        font-size: 12px;
-        color: var(--fg-faint);
-    }
-
-    .badge {
-        padding: 3px 10px;
-        border-radius: 999px;
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 0.6px;
-        background-color: var(--zui-color-secondary);
-        color: var(--fg-faint);
-    }
-
-    .badge.live {
-        background-color: var(--live-bg);
-        color: var(--live-fg);
-    }
-
-    .detail-grid {
-        gap: 24px;
-        padding-top: 4px;
-    }
-
-    .detail-col {
-        flex-grow: 1;
-        flex-basis: 0;
-        gap: 5px;
-    }
-
-    .detail-item {
-        gap: 10px;
-        align-items: baseline;
-    }
-
-    .detail-key {
-        width: 96px;
-        font-size: 12px;
-        color: var(--fg-faint);
-    }
-
-    .detail-value, .detail-value__text {
-        font-size: 12px;
-        color: var(--fg-body);
-    }
-    .detail-value { flex-grow: 1; }
-
-    .settings { gap: 8px; }
-
-    .switch-row {
-        align-items: center;
-        gap: 12px;
-        padding: 12px 14px;
-        border-radius: 10px;
-        border: 1px solid var(--border-soft);
-        background-color: var(--surface-panel);
-    }
-
-    .switch-copy { gap: 2px; }
-
-    .switch-title {
-        font-size: 14px;
-        font-weight: 600;
-    }
-
-    .switch-hint {
-        font-size: 12px;
-        color: var(--fg-faint);
-    }
-
-    .section-title {
-        padding-top: 6px;
-        font-size: 11px;
-        font-weight: 700;
-        letter-spacing: 0.7px;
-        color: var(--fg-muted);
-    }
-
-    .section-hint {
-        font-size: 12px;
-        color: var(--fg-dim);
-    }
-
-    .add {
-        gap: 8px;
-        align-items: center;
-        padding-top: 2px;
-    }
-
-    .add__input { flex-grow: 1; }
-    .add__quality { width: 170px; }
-
-
-
-    .word {
-        align-items: center;
-        gap: 8px;
-        padding: 6px 10px;
-        border-radius: 8px;
-    }
-
-    .word:hover, .recording-row:hover, .notification:hover,
-    .pipeline:hover, .log:hover { background-color: oklch(0.26 0.017 240); }
-
-    .word__text {
-        font-size: 13px;
-        color: var(--fg-body);
-    }
-
-    .recording { padding: 0; }
-
-    .recording-row {
-        align-items: center;
-        gap: 10px;
-        padding: 8px 10px;
-        border-radius: 9px;
-    }
-
-    .recording__error {
-        padding: 0 10px 6px 10px;
-        font-size: 11px;
-        color: var(--error-fg);
-    }
-
-    .empty {
-        padding: 22px 12px;
-        font-size: 13px;
-        color: var(--fg-faint);
-    }
-
-    .stats { gap: 8px; }
-
-    .pair {
-        gap: 6px;
-        padding: 12px 14px;
-        border-radius: 10px;
-        border: 1px solid var(--border-soft);
-        background-color: var(--surface-panel);
-    }
-
-    .pair__fields {
-        gap: 8px;
-        align-items: center;
-        padding-top: 4px;
-    }
-
-    .pair__endpoint { width: 200px; }
-    .pair__key { flex-grow: 1; }
-    .pair__code { width: 104px; }
-
-    .pair__status {
-        font-size: 12px;
-        color: var(--fg-faint);
-    }
-
-    .pair__status.bad { color: var(--error-fg); }
-    .pair__status.good { color: var(--zui-color-primary); }
-
-    .stat {
-        flex-grow: 1;
-        flex-basis: 0;
-        gap: 2px;
-        padding: 10px 12px;
-        border-radius: 10px;
-        border: 1px solid var(--border-soft);
-        background-color: var(--surface-panel);
-    }
-
-    .stat__label {
-        font-size: 10px;
-        font-weight: 600;
-        letter-spacing: 0.6px;
-        color: var(--fg-faint);
-    }
-
-    .stat__value {
-        font-size: 15px;
-        font-weight: 600;
-        color: var(--fg);
-    }
-
-    .loglist { gap: 1px; }
-
-    .notification {
-        align-items: flex-start;
-        gap: 10px;
-        padding: 6px 10px;
-        border-radius: 8px;
-    }
-
-    .notification__body { gap: 1px; flex-grow: 1; }
-
-    .notification__summary {
-        font-size: 13px;
-        font-weight: 600;
-        color: var(--fg);
-    }
-
-    .notification__text {
-        font-size: 12px;
-        color: var(--fg-muted);
-    }
-
-    .pipeline {
-        align-items: center;
-        gap: 10px;
-        padding: 6px 10px;
-        border-radius: 8px;
-    }
-
-    .pipeline__name {
-        width: 220px;
-        font-size: 13px;
-        font-weight: 600;
-    }
-
-    .pipeline__state {
-        width: 74px;
-        font-size: 12px;
-        color: var(--fg-muted);
-    }
-
-    .pipeline__meta {
-        font-size: 12px;
-        color: var(--fg-faint);
-    }
-
-    .pipeline__rec {
-        display: none;
-        padding: 1px 8px;
-        border-radius: 999px;
-        background-color: var(--live-bg);
-        color: var(--live-fg);
-        font-size: 10px;
-        font-weight: 700;
-    }
-
-    .pipeline__rec.on { display: inline-flex; }
-
-    .log {
-        align-items: baseline;
-        gap: 10px;
-        padding: 5px 10px;
-        border-radius: 0;
-    }
-
-    .log__time {
-        width: 58px;
-        font-size: 11px;
-        color: var(--fg-dim);
-    }
-
-    .log__target {
-        width: 74px;
-        font-size: 11px;
-        color: var(--zui-color-primary);
-    }
-
-    .log__message {
-        flex-grow: 1;
-        font-size: 12px;
-        color: var(--fg-body);
-    }
-
-    .log.bad .log__message { color: var(--error-fg); }
-
-    .log__meta {
-        font-size: 11px;
-        color: var(--fg-faint);
-    }
-
-:root {
+    /* The Twitch hinted-grey ramp, in OKLCH. Semantic colors and per-channel
+       colors are the only other hues. */
+    --ink: oklch(0.953 0.003 286.3);
+    --ink-2: oklch(0.869 0.008 286.2);
+    --ink-3: oklch(0.751 0.016 286.0);
+    --paper: oklch(0.165 0.004 285.9);
+    --panel: oklch(0.210 0.006 285.9);
+    --raised: oklch(0.271 0.011 285.6);
+    --dark-3: oklch(0.241 0.008 285.8);
+    --line: oklch(0.356 0.015 285.6);
+    --line-2: oklch(0.271 0.011 285.6);
+    --red: oklch(0.576 0.209 29.5);
+    --amber: oklch(0.626 0.125 70.4);
+    --green: oklch(0.513 0.117 156.4);
+    --blue: oklch(0.546 0.215 262.9);
+    --error-fg: oklch(0.838 0.090 29.2);
+    --ok-fg: oklch(0.716 0.158 153.0);
+    --warn-fg: oklch(0.796 0.134 81.4);
+    --member-1: oklch(0.714 0.143 254.6);
+    --member-2: oklch(0.773 0.153 163.2);
+    --member-3: oklch(0.837 0.164 84.4);
+    --member-4: oklch(0.725 0.175 349.8);
+    --member-5: oklch(0.709 0.159 293.5);
     font-family: UIFont, Archivo, sans-serif;
     font-variation-settings: "wght" 400, "wdth" 92;
+    background-color: var(--paper);
+    color: var(--ink);
 }
 
-/* Each label keeps a fixed box, measured once for Chillax at the selected
-   weight so the `wght` tween cannot resize the tab or shift the row. The text
-   child is centered by the box, so a fallback font that measures wider spills
-   equally on both sides instead of hanging off the right. The string is an
-   explicit child rather than the box's own text: a flex container's anonymous
-   text item is mis-shaped by this zgui revision once the font variation
-   changes. */
-.tab__label {
+.app {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    background-color: var(--paper);
+    color: var(--ink);
+}
+
+/* ============ Top bar (client-side decorations) ============ */
+.topbar {
+    flex: none;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 0 0 14px;
+    background-color: var(--paper);
+    border-bottom: 1px solid var(--line);
+    color: var(--ink);
+    position: relative;
+    z-index: 30;
+}
+.topbar-left {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    overflow: hidden;
+}
+.topbar-right {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+}
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex: none;
+    min-width: 0;
+}
+.logo-img {
+    height: 28px;
+    width: 28px;
+    display: block;
+    flex: none;
+    border-radius: 8px;
+    object-fit: cover;
+}
+.brand-name {
+    font-family: BrandFont, Chillax, sans-serif;
+    font-variation-settings: "wght" 700;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    font-size: 15px;
+    color: var(--ink);
+}
+.brand-divider {
+    width: 1px;
+    height: 20px;
+    background-color: var(--line);
+    flex: none;
+}
+.topbar-status {
+    min-width: 0;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--ink-2);
+    white-space: nowrap;
+}
+.topbar-status__strong {
+    color: var(--ink);
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+}
+.status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: var(--amber);
+    flex: none;
+    opacity: 0.9;
+}
+.status-dot.connected {
+    background-color: oklch(0.689 0.187 148.9);
+    box-shadow: 0 0 0 3px oklch(0.689 0.187 148.9 / 0.16);
+    animation: livePulse 2.2s ease-in-out infinite;
+}
+.status-sep {
+    width: 1px;
+    height: 13px;
+    background-color: var(--line);
+    flex: none;
+}
+.seg {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    background-color: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+}
+.seg-btn {
+    border: 0;
+    background-color: transparent;
+    color: var(--ink-3);
+    padding: 6px 22px;
+    border-radius: 999px;
+    font-family: BrandFont, Chillax, sans-serif;
+    font-variation-settings: "wght" 600;
+    font-weight: 600;
+    font-size: 13.5px;
+    letter-spacing: 0.01em;
     display: flex;
     align-items: center;
     justify-content: center;
-    width: var(--tab-label-w, 60px);
+    white-space: nowrap;
+}
+.seg-btn:hover {
+    color: var(--ink);
+}
+.seg-btn.on {
+    background-color: var(--ink);
+    color: var(--paper);
+}
+.account-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+}
+.account-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+}
+.account-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background-color: oklch(0.569 0.180 291.8);
+    color: var(--ink);
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 800;
+    line-height: 1;
+}
+.account-avatar.signed-out {
+    background-color: oklch(0.447 0.019 285.6);
+}
+.caption-btns {
+    display: flex;
+    align-items: stretch;
+    flex: none;
+    height: 44px;
+    margin-left: 2px;
+}
+.caption-btn {
+    width: 46px;
+    height: 44px;
+    border: 0;
+    background-color: transparent;
+    color: var(--ink);
+    border-radius: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    line-height: 1;
+    transition-property: background-color, color;
+    transition-duration: 120ms;
+}
+.caption-btn:hover {
+    background-color: oklch(0.953 0.003 286.3 / 0.09);
+}
+.caption-btn:active {
+    background-color: oklch(0.953 0.003 286.3 / 0.17);
+}
+.caption-close:hover {
+    background-color: oklch(0.536 0.191 30.1);
+}
+.caption-glyph {
+    display: block;
+    flex: none;
+    width: 10px;
+    height: 10px;
+}
+.caption-btn .glyph-restore {
+    display: none;
+}
+.caption-btn.is-maximized .glyph-restore {
+    display: block;
+}
+.caption-btn.is-maximized .glyph-max {
+    display: none;
+}
+@media (max-width: 900px) {
+    .status-count {
+        display: none;
+    }
+    .account-name {
+        display: none;
+    }
 }
 
-.tab__text { white-space: nowrap; }
-/* A count in the tab's corner. It is out of flow so it can neither widen the
-   tab nor push its label off-center; only its opacity changes with the count. */
-.tab__count {
+/* ============ Error strip and update banner ============ */
+.error {
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 0;
+    background-color: oklch(0.27 0.045 25);
+    color: oklch(0.86 0.08 25);
+    font-size: 12px;
+}
+.error__text {
+    flex-grow: 1;
+    font-size: 12px;
+}
+.banner {
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border-radius: 0;
+    background-color: oklch(0.25 0.035 155);
+    color: oklch(0.84 0.09 155);
+    font-size: 12px;
+}
+.banner__text {
+    flex-grow: 1;
+    font-size: 12px;
+}
+
+/* ============ Shared controls ============ */
+.app .zui-input {
+    height: 32px;
+    padding: 4px 9px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background-color: var(--dark-3);
+    color: var(--ink);
+    font-family: UIFont, Archivo, sans-serif;
+    font-size: 13px;
+    line-height: 1.3;
+}
+.app .zui-input:focus-visible {
+    border-color: var(--blue);
+    box-shadow: 0 0 0 2px oklch(0.546 0.215 262.9 / 0.35);
+}
+.app .zui-native-select {
+    height: 30px;
+    padding: 4px 30px 4px 8px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background-color: var(--dark-3);
+    color: var(--ink);
+    font-family: UIFont, Archivo, sans-serif;
+    font-size: 12.5px;
+    line-height: 1.3;
+}
+.app .zui-native-select:focus-visible {
+    border-color: var(--blue);
+    box-shadow: 0 0 0 2px oklch(0.546 0.215 262.9 / 0.35);
+}
+.btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    position: absolute;
-    top: 3px;
-    right: 3px;
-    min-width: 12px;
-    height: 12px;
-    padding: 0 2px;
+    gap: 5px;
+    height: 32px;
+    padding: 7px 13px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background-color: var(--raised);
+    color: var(--ink);
     font-family: UIFont, Archivo, sans-serif;
-    font-size: 9px;
-    font-weight: 700;
+    font-size: 13px;
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
     line-height: 1;
-    opacity: 0;
+    white-space: nowrap;
 }
-.tab__count.on { opacity: 1; }
-.tab__count--error { background-color: oklch(0.45 0.16 20); color: #ffffff; }
-.tab__count--rec { background-color: oklch(0.58 0.13 75); color: oklch(0.18 0.03 70); }
-.tabbody {
-    min-height: 0;
-    gap: 0;
-    padding: 0;
+.btn:hover {
+    background-color: oklch(0.30 0.013 285.6);
+}
+.btn-dark {
+    background-color: var(--ink);
+    color: var(--paper);
+    border-color: var(--ink);
+}
+.btn-dark:hover {
+    background-color: var(--ink-2);
+}
+.btn-ghost-dark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 32px;
+    padding: 7px 13px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background-color: transparent;
+    color: var(--ink);
+    font-family: UIFont, Archivo, sans-serif;
+    font-size: 12.5px;
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+}
+.btn-ghost-dark:hover {
+    background-color: var(--raised);
+}
+.btn-sync {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 32px;
+    white-space: nowrap;
     border: 0;
-    border-radius: 0;
+    background-color: var(--ink);
+    color: var(--paper);
+    border-radius: 8px;
+    padding: 7px 16px;
+    font-family: UIFont, Archivo, sans-serif;
+    font-size: 13px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+}
+.btn-sync:hover {
+    background-color: var(--ink-2);
+}
+.btn-sync.disabled {
+    opacity: 0.45;
+}
+.btn.disabled {
+    opacity: 0.5;
+}
+.icon {
+    display: block;
+    flex: none;
+    width: 14px;
+    height: 14px;
+}
+.pin-btn .icon {
+    width: 13px;
+    height: 13px;
+}
+.tag-pin .icon {
+    width: 10px;
+    height: 10px;
+}
+.watch-row-btn .icon {
+    width: 10px;
+    height: 10px;
+}
+.wall-mute .icon {
+    width: 14px;
+    height: 14px;
+}
+.fs-btn .icon {
+    width: 16px;
+    height: 16px;
+}
+.edge-btn .icon {
+    width: 16px;
+    height: 16px;
+}
+
+/* A rounded pill switch, matching the prototype's row and settings toggles. */
+.app .zui-switch,
+.app .zui-switch.zui-switch--sm {
+    width: 37px;
+    height: 21px;
+    border: 0;
+    border-radius: 999px;
+    background-color: var(--line);
+    box-shadow: none;
+    padding: 0;
+    align-items: center;
+    flex: none;
+}
+.app .zui-switch.zui-switch--sm {
+    width: 37px;
+    height: 21px;
+}
+.app .zui-switch:checked,
+.app .zui-switch.zui-switch--sm:checked {
+    background-color: var(--ink);
+}
+.app .zui-switch > .zui-switch__thumb,
+.app .zui-switch.zui-switch--sm > .zui-switch__thumb {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    margin-left: 3px;
+    margin-right: 0;
+    background-color: var(--ink);
+    box-shadow: 0 1px 2px oklch(0 0 0 / 0.25);
+    transform: translateX(0);
+    transition-property: transform;
+    transition-duration: var(--zui-motion-duration-normal);
+    transition-timing-function: ease;
+}
+.app .zui-switch:checked > .zui-switch__thumb,
+.app .zui-switch.zui-switch--sm:checked > .zui-switch__thumb {
+    background-color: var(--paper);
+    transform: translateX(15px);
+}
+
+/* Custom scroll hosts: engine thumb transparent, ListThumb draws the visible one. */
+.scrollable {
+    flex-grow: 1;
+    min-height: 0;
     background-color: transparent;
 }
-.channels {
-    background-color: oklch(0.11 0.010 240);
-}
-/* The bar lives in a permanent right strip. `scrollbar-gutter` is unsupported
-   here, so `overflow: scroll` keeps the gutter reserved whether or not the
-   rows overflow; expanding a row can no longer pull the columns sideways. */
-.channels .zui-scroll-area__viewport {
+.scrollable .zui-scroll-area__viewport {
     overflow-y: scroll;
     overflow-x: hidden;
-    /* The engine's thumb is painted under the rows, so `ListThumb` draws the
-       visible one after them; this keeps the hidden one from showing through
-       the empty area below the last row. */
     --zgui-scrollbar-thumb: transparent;
 }
-.list { gap: 0; padding: 0; }
-
-/* The visible thumb `ListThumb` draws: the engine's position, the engine's
-   look (a slim light capsule centered in the gutter), after the rows. */
+.channels {
+    background-color: var(--panel);
+}
 .list-thumb {
     position: absolute;
     top: 0;
     right: 5px;
     width: 6px;
     border-radius: 3px;
-    background-color: rgba(255, 255, 255, 0.5);
+    background-color: var(--line);
+    pointer-events: none;
+}
+.list-thumb.hidden {
+    display: none;
+}
+
+/* ============ Manage: two independent scrolling columns ============ */
+.manage-view {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background-color: var(--paper);
+}
+.manage-wrap {
+    max-width: 1440px;
+    width: 100%;
+    margin: 0 auto;
+    padding: 10px 14px 14px;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+.manage-grid {
+    display: flex;
+    gap: 10px;
+    align-items: stretch;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+.panel {
+    background-color: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 0;
+}
+.channels-panel {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.desk-right {
+    flex: 0 0 352px;
+    width: 352px;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+}
+.right-tabs {
+    flex: none;
+    display: flex;
+    gap: 2px;
+    padding: 3px;
+    background-color: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+}
+.right-tab-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    border: 0;
+    background-color: transparent;
+    color: var(--ink-3);
+    padding: 6px 4px;
+    border-radius: 999px;
+    font-family: BrandFont, Chillax, sans-serif;
+    font-variation-settings: "wght" 600;
+    font-weight: 600;
+    font-size: 13px;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.right-tab-btn:hover {
+    color: var(--ink);
+}
+.right-tab-btn.on {
+    background-color: var(--ink);
+    color: var(--paper);
+}
+.right-tab-panel {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background-color: var(--panel);
+    border: 1px solid var(--line);
+}
+.panel-head {
+    flex: none;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 8px 12px 7px;
+    border-bottom: 1px solid var(--line-2);
+}
+.panel-title {
+    font-size: 14.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: var(--ink);
+}
+.head-note {
+    font-size: 12px;
+    color: var(--ink-3);
+    font-weight: 400;
+}
+.toolbar {
+    flex: none;
+    display: flex;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--line-2);
+    flex-wrap: wrap;
+    align-items: center;
+}
+.app .filter-input {
+    flex: 1 1 140px;
+    min-width: 0;
+    width: auto;
+}
+.add-form {
+    display: flex;
+    gap: 8px;
+    flex: 1 1 220px;
+    min-width: 0;
+    align-items: center;
+}
+.app .add-input {
+    flex: 1;
+    min-width: 90px;
+    width: auto;
+}
+
+/* Channel rows */
+.channel {
+    display: flex;
+    flex-direction: column;
+}
+.channel-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--line-2);
+    border-left: 3px solid var(--channel-color, transparent);
+    border-radius: 0;
+    min-height: 48px;
+    background-color: transparent;
+    transition-property: background-color;
+    transition-duration: 150ms;
+}
+.channel-row:hover {
+    background-color: var(--raised);
+}
+.channel-row.is-error {
+    background-color: oklch(0.238 0.027 76.1);
+}
+.channel-row.pending {
+    opacity: 0.65;
+    min-height: 34px;
+}
+.channel-row.narrow {
+    flex-wrap: wrap;
+    padding-top: 8px;
+    padding-bottom: 8px;
+}
+.channel-row.narrow .ch-main {
+    flex: 1 0 calc(100% - 84px);
+}
+.channel-row.narrow .ch-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.channel-row.narrow .ch-toggles {
+    margin-left: auto;
+}
+.avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink);
+    font-size: 12px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    overflow: hidden;
+}
+.avatar--sm {
+    width: 24px;
+    height: 24px;
+    font-size: 10px;
+}
+.avatar-img {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    object-fit: cover;
+}
+.ch-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+.ch-name-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.status-ball {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex: none;
+    background-color: oklch(0.447 0.019 285.6);
+}
+.status-ball.is-live {
+    background-color: var(--red);
+    animation: livePulse 1.8s ease-in-out infinite;
+}
+.status-ball.is-recording {
+    background-color: oklch(0.62 0.19 300);
+    animation: livePulse 1.8s ease-in-out infinite;
+}
+.status-ball.is-error {
+    background-color: var(--amber);
+}
+@keyframes livePulse {
+    0%, 100% {
+        opacity: 1;
+        transform: scale(1);
+    }
+    50% {
+        opacity: 0.55;
+        transform: scale(0.72);
+    }
+}
+.ch-name {
+    font-family: BrandFont, Chillax, sans-serif;
+    font-variation-settings: "wght" 700;
+    font-weight: 700;
+    font-size: 14px;
+    color: var(--ink);
+    white-space: nowrap;
+}
+.ch-login {
+    color: var(--ink-3);
+    font-size: 12px;
+    font-weight: 400;
+    white-space: nowrap;
+}
+.pin-btn {
+    border: 0;
+    background-color: transparent;
+    color: var(--ink-3);
+    padding: 2px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    flex: none;
+    border-radius: 4px;
+    opacity: 0;
+    transition-property: opacity, color;
+    transition-duration: 120ms;
+}
+.pin-btn:hover {
+    color: oklch(0.85 0.12 75);
+}
+.pin-btn.is-pinned {
+    color: oklch(0.75 0.14 75);
+    opacity: 0.9;
+}
+.tag {
+    font-size: 10.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.tag-pin {
+    background-color: var(--raised);
+    color: var(--ink-2);
+    border: 1px solid var(--line);
+}
+.ch-title {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--ink-2);
+    font-size: 13px;
+    margin-top: 1px;
+}
+.ch-title.err-title {
+    color: var(--warn-fg);
+}
+.ch-meta.err-meta {
+    color: var(--warn-fg);
+}
+.ch-meta {
+    color: var(--ink-3);
+    font-size: 12px;
+    margin-top: 1px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-variation-settings: "wght" 400, "wdth" 85;
+}
+.ch-toggles {
+    display: flex;
+    gap: 14px;
+    flex: none;
+    align-items: flex-start;
+}
+.toggle-unit {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+}
+.toggle-caption {
+    font-size: 9.5px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: var(--ink-3);
+    white-space: nowrap;
+}
+.watch-row-btn {
+    flex: none;
+    border: 1px solid var(--ink);
+    background-color: var(--ink);
+    color: var(--paper);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-family: UIFont, Archivo, sans-serif;
+    font-size: 12.5px;
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    min-width: 86px;
+    height: 32px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+}
+.watch-row-btn:hover {
+    background-color: var(--ink-2);
+    border-color: var(--ink-2);
+}
+.row-status-word {
+    flex: none;
+    min-width: 86px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--ink-3);
+}
+.row-remove-btn {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border: 1px solid var(--line);
+    background-color: transparent;
+    color: var(--ink-3);
+    border-radius: 4px;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition-property: opacity, background-color, color;
+    transition-duration: 120ms;
+}
+.channel-row:hover .pin-btn,
+.channel-row:hover .row-remove-btn {
+    opacity: 1;
+}
+.pin-btn.is-pinned {
+    opacity: 0.9;
+}
+.row-remove-btn:hover {
+    background-color: oklch(0.285 0.035 19.5);
+    color: var(--ink);
+}
+.empty-row {
+    padding: 22px 16px;
+    text-align: center;
+    color: var(--ink-3);
+    font-size: 13px;
+}
+
+/* ============ Right rail contents ============ */
+.merged-subhead {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 9px 12px 7px;
+    border-bottom: 1px solid var(--line-2);
+    font-size: 11px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    letter-spacing: 0.09em;
+    color: var(--ink-2);
+    text-transform: uppercase;
+}
+.merged-subhead .head-note {
+    font-size: 12px;
+    font-weight: 400;
+    letter-spacing: 0;
+    text-transform: none;
+}
+.rec-row {
+    display: flex;
+    gap: 9px;
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--line-2);
+    border-left: 3px solid var(--channel-color, transparent);
+    border-radius: 0;
+    align-items: flex-start;
+    transition-property: background-color;
+    transition-duration: 150ms;
+}
+.rec-row:hover {
+    background-color: var(--raised);
+}
+.rec-avatar {
+    width: 32px;
+    height: 32px;
+    font-size: 11px;
+}
+.rec-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+.rec-title {
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--ink);
+}
+.rec-meta {
+    font-size: 12px;
+    color: var(--ink-3);
+    margin-top: 1px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.rec-status {
+    font-size: 11px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    flex: none;
+    padding-top: 2px;
+    display: inline-flex;
+    align-items: center;
+}
+.rec-status.done {
+    color: var(--ok-fg);
+}
+.rec-status.writing {
+    color: var(--warn-fg);
+}
+.rec-status.gap {
+    color: oklch(0.730 0.140 76.3);
+}
+.rec-status.failed {
+    color: var(--amber);
+}
+.rec-status.idle {
+    color: var(--ink-3);
+}
+.rec-error {
+    font-size: 11px;
+    color: var(--error-fg);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.rec-bar {
+    height: 5px;
+    border-radius: 0;
+    background-color: var(--raised);
+    margin-top: 5px;
+    overflow: hidden;
+    position: relative;
+    width: 100%;
+}
+.rec-bar__fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background-color: var(--ink-3);
+    border-radius: 0;
+}
+.rec-bar__fill.writing {
+    background-color: var(--amber);
+}
+.orient-tag {
+    display: inline-block;
+    font-size: 10px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: var(--ink-3);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 1px 5px;
+    margin-left: 6px;
+}
+.rec-stop-btn {
+    flex: none;
+    border: 1px solid var(--line);
+    background-color: var(--raised);
+    color: var(--ink);
+    border-radius: 4px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    margin-top: 2px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+}
+.rec-stop-btn:hover {
+    background-color: var(--line);
+}
+.adhoc-record-form {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--line-2);
+    align-items: center;
+    background-color: var(--panel);
+}
+.app .adhoc-input {
+    flex: 1 1 150px;
+    min-width: 0;
+    width: auto;
+}
+.app .adhoc-quality-input {
+    flex: 0 1 92px;
+    min-width: 60px;
+    width: 92px;
+}
+.adhoc-portrait {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    color: var(--ink);
+    flex: none;
+}
+
+.notif-row {
+    display: flex;
+    gap: 9px;
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--line-2);
+    border-radius: 0;
+    align-items: flex-start;
+    transition-property: background-color;
+    transition-duration: 150ms;
+}
+.notif-row:hover {
+    background-color: var(--raised);
+}
+.notif-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: var(--raised);
+    color: var(--ink-2);
+    font-size: 13px;
+}
+.notif-icon.live {
+    color: oklch(0.72 0.18 29.5);
+}
+.notif-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.notif-summary {
+    font-size: 13px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: var(--ink);
+}
+.notif-body {
+    font-size: 12.5px;
+    color: var(--ink-2);
+    line-height: 1.35;
+}
+.notif-time {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    flex: none;
+    padding-top: 2px;
+}
+.notif-empty {
+    padding: 9px 12px;
+    font-size: 12px;
+    color: var(--ink-3);
+    text-align: center;
+}
+.utility-body {
+    padding: 9px 12px 11px;
+    display: flex;
+    flex-direction: column;
+}
+.filter-sub-inline {
+    padding-bottom: 10px;
+    font-size: 12px;
+    color: var(--ink-3);
+}
+.chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-bottom: 11px;
+}
+.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background-color: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 4px 6px 4px 11px;
+    font-size: 12.5px;
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    color: var(--ink);
+}
+.chip__text {
+    font-size: 12.5px;
+    color: var(--ink);
+}
+.chip__x {
+    border: 0;
+    background-color: var(--line);
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    line-height: 1;
+    color: var(--ink);
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    flex: none;
+}
+.chip__x:hover {
+    background-color: var(--ink);
+    color: var(--paper);
+}
+.inline-add {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+.app .inline-add__input {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+}
+.log-lines {
+    display: flex;
+    flex-direction: column;
+}
+.log-line {
+    font-family: monospace;
+    font-size: 11.5px;
+    line-height: 1.75;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.log-line.warn {
+    color: var(--warn-fg);
+}
+.setting-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--line-2);
+    font-size: 13px;
+}
+.setting-row.last {
+    border-bottom: 0;
+}
+.s-label {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    font-size: 13px;
+    color: var(--ink);
+}
+.s-label__name {
+    font-size: 13px;
+    color: var(--ink);
+}
+.s-sub {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    font-weight: 400;
+}
+.setting-edit {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    padding: 0 0 8px;
+    border-bottom: 1px solid var(--line-2);
+}
+.app .setting-edit__input {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    height: 30px;
+}
+.settings-subhead {
+    padding: 10px 0 2px;
+    font-size: 11px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+}
+.remote-daemon {
+    border-top: 1px solid var(--line-2);
+    margin-top: 9px;
+    padding-top: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+}
+.remote-daemon__title {
+    font-size: 11px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+}
+.remote-fields {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+.app .remote-field {
+    flex: 1 1 130px;
+    min-width: 0;
+    width: auto;
+    font-size: 12.5px;
+}
+.app .remote-field--code {
+    flex: 0 1 112px;
+}
+.remote-status {
+    font-size: 12px;
+    color: var(--ink-3);
+}
+.remote-status.bad {
+    color: var(--error-fg);
+}
+.remote-status.good {
+    color: var(--ok-fg);
+}
+.account-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border-top: 1px solid var(--line-2);
+    margin-top: 9px;
+    padding-top: 11px;
+}
+.account-row__avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background-color: oklch(0.569 0.180 291.8);
+    color: var(--ink);
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    line-height: 1;
+}
+.account-row__avatar.signed-out {
+    background-color: oklch(0.447 0.019 285.6);
+}
+.account-row__main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+.account-row__name {
+    font-size: 13px;
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.account-row__sub {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* ============ Watch ============ */
+.watch-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--paper);
+    overflow: hidden;
+}
+.watch-main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+    position: relative;
+}
+.video-col {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background-color: var(--paper);
+    overflow: hidden;
+}
+.wall-wrap {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding: 8px 8px 3px;
+    overflow: hidden;
+}
+.wall-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.wall-row {
+    display: flex;
+    gap: 2px;
+    justify-content: center;
+}
+.wall-tile {
+    position: relative;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    background-color: oklch(0 0 0);
+    border-radius: 0;
+}
+.wall-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background-color: transparent;
+    align-items: stretch;
+}
+.wall-video {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    flex: 1;
+    border-radius: 0;
+    overflow: hidden;
+    background-color: oklch(0 0 0);
+}
+.pic-initials {
+    font-size: 40px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    color: var(--ink);
+    opacity: 0.8;
+}
+.tile-underline {
+    flex: none;
+    height: 1px;
+    width: 100%;
+    display: flex;
+}
+.tile-bar {
+    height: 1px;
+}
+.tile-bar--rest {
+    flex: 1;
+}
+.fs-btn {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 20;
+    width: 36px;
+    height: 36px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background-color: var(--paper);
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    transition-property: background-color, opacity;
+    transition-duration: 120ms;
+}
+.fs-btn:hover {
+    background-color: var(--raised);
+}
+.fs-btn .fs-compress {
+    display: none;
+}
+.app.immersive .fs-btn .fs-compress {
+    display: block;
+}
+.app.immersive .fs-btn .fs-expand {
+    display: none;
+}
+.edge-btn {
+    position: absolute;
+    z-index: 15;
+    width: 36px;
+    height: 36px;
+    border-radius: 4px;
+    display: none;
+    border: 1px solid var(--line);
+    background-color: var(--paper);
+    color: var(--ink);
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    opacity: 0;
+    pointer-events: none;
+    transition-property: opacity, background-color;
+    transition-duration: 150ms;
+}
+.edge-btn:hover {
+    background-color: var(--raised);
+}
+.app.immersive .edge-btn {
+    display: flex;
+}
+.app.immersive .wall-wrap:hover .edge-btn {
+    opacity: 1;
+    pointer-events: auto;
+}
+.edge-right {
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+}
+.app.immersive .topbar {
+    display: none;
+}
+.app.immersive .chat-dock {
+    display: none;
+}
+.app.immersive.chat-open .chat-dock {
+    display: flex;
+}
+.app.immersive .strip-hover-zone {
+    display: block;
+}
+.strip-hover-zone {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 24px;
+    z-index: 12;
+    display: none;
+}
+.app.immersive .functional-strip {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 16;
+    transform: translateY(105%);
+    transition-property: transform;
+    transition-duration: 180ms;
+    transition-timing-function: ease;
+}
+.app.immersive.strip-peek .functional-strip {
+    transform: translateY(0);
+}
+.app.immersive.controls-idle .fs-btn {
+    opacity: 0;
+    pointer-events: none;
+}
+.app.immersive.controls-idle .wall-wrap .edge-btn {
+    opacity: 0;
     pointer-events: none;
 }
 
-.list-thumb.hidden { display: none; }
-
-/* Zebra rows; hover/open must follow the even-row rule to win. Each one also
-   carries the 16px strip that paints under the scrollbar in its own color. */
-.channel:nth-child(even) .channel-row {
-    background-color: oklch(0.165 0.012 240);
-    box-shadow: 16px 0 0 0 oklch(0.165 0.012 240);
+.functional-strip {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 10px 8px;
+    border-top: 1px solid var(--line);
+    background-color: var(--panel);
 }
-.channel-row:hover {
-    background-color: oklch(0.19 0.014 240);
-    box-shadow: 16px 0 0 0 oklch(0.19 0.014 240);
-}
-.channel-row.open, .channel:nth-child(even) .channel-row.open {
-    background-color: oklch(0.215 0.014 240);
-    box-shadow: 16px 0 0 0 oklch(0.215 0.014 240);
-    border-left-color: var(--channel-color, var(--zui-color-primary));
-}
-/* A live row is full weight; offline rows step back so the live ones carry
-   the eye without introducing another accent. */
-.channel-row.offline .channel-name { color: oklch(0.78 0.010 240); }
-.channel-row.offline .channel-title__run { color: oklch(0.56 0.014 240); }
-.channel-title__run {
-    display: inline-block;
-    white-space: nowrap;
-    line-height: 18px;
-    font-size: 12px;
-    color: var(--fg-muted);
-}
-/* The row truncates the title to keep Notify aligned; the expanded panel is
-   where the whole thing goes, wrapped rather than clipped. */
-.detail-title {
-    width: 100%;
-    font-size: 13px;
-    line-height: 1.4;
-    color: var(--fg);
-    white-space: normal;
-    overflow-wrap: anywhere;
-}
-.detail-error {
-    width: 100%;
-    font-size: 12px;
-    line-height: 1.4;
-    color: var(--error-fg);
-    white-space: normal;
-    overflow-wrap: anywhere;
-}
-
-/* A bordered box instead of a text glyph: zgui does not paint text inside a
-   transformed element, but it does transform boxes. The tip is a bottom-right
-   corner, so -45deg points right and +45deg points down when the row is open.
-   The outer box stretches to the row and centers the tip vertically. */
-.chevron {
-    display: inline-flex;
-    align-self: stretch;
+.strip-row {
+    display: flex;
     align-items: center;
-    justify-content: center;
-    width: 16px;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
 }
-.chevron__tip {
-    width: 6px;
-    height: 6px;
-    border-right: 1px solid var(--fg-subtle);
-    border-bottom: 1px solid var(--fg-subtle);
-    transform: rotate(-45deg);
-    transition-property: transform, border-color;
-    transition-duration: 160ms;
-    transition-timing-function: ease;
+.strip-label {
+    flex: none;
+    width: 96px;
+    display: flex;
+    align-items: center;
 }
-.chevron.open .chevron__tip {
-    border-color: var(--channel-color, var(--zui-color-primary));
-    transform: rotate(45deg);
+.strip-label__text {
+    font-size: 10px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    letter-spacing: 0.09em;
+    color: var(--ink-3);
+    text-transform: uppercase;
+    white-space: nowrap;
 }
-
-/* The stock switch is a rounded pill, which is the wrong shape and too small
-   for a dense desktop tool. Rebuild it as a hard-edged track with a square
-   thumb on the same 4px grid. The checked color comes from --channel-color
-   (the channel's Twitch chat color, with a generated fallback); the global
-   settings have no channel, so they fall through to the app's primary. The
-   extra class in each selector outranks the component's own scoped sheet. */
-.app .zui-switch,
-.app .zui-switch.zui-switch--sm {
-    width: 40px;
-    height: 22px;
-    border: 1px solid var(--zui-color-border);
-    border-radius: 0;
-    background-color: var(--zui-color-control-switch-off);
-    box-shadow: none;
+.groups-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    min-width: 0;
 }
-/* The component's small size is a class in this revision, not a data
-   attribute; the dense rows are the only place that asks for it. */
-.app .zui-switch.zui-switch--sm {
-    width: 34px;
-    height: 18px;
+.groups-empty {
+    font-size: 12px;
+    color: var(--ink-3);
 }
-.app .zui-switch:checked {
-    background-color: var(--channel-color, var(--zui-color-primary));
-    border-color: var(--channel-color, var(--zui-color-primary));
+.group-chip-unit {
+    display: inline-flex;
+    align-items: stretch;
+    gap: 4px;
 }
-.app .zui-switch > .zui-switch__thumb,
-.app .zui-switch.zui-switch--sm > .zui-switch__thumb {
-    width: 18px;
-    height: 18px;
-    border-radius: 0;
-    margin-left: 2px;
-    margin-right: 2px;
-    background-color: var(--zui-color-control-switch-thumb);
-    transform: translateX(0);
-    transition-property: transform;
-    transition-duration: var(--zui-motion-duration-normal);
-    transition-timing-function: var(--zui-motion-ease-standard);
+.group-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    background-color: var(--dark-3);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 8px;
+    color: var(--ink);
+    font-size: 12px;
+    max-width: 340px;
+    min-width: 0;
 }
-.app .zui-switch.zui-switch--sm > .zui-switch__thumb {
+.group-chip:hover {
+    background-color: var(--raised);
+}
+.group-chip.editing {
+    border-color: var(--gcolor, var(--ink-3));
+    box-shadow: inset 0 0 0 1px var(--gcolor, var(--ink-3));
+}
+.group-bar {
     width: 14px;
-    height: 14px;
+    height: 10px;
+    flex: none;
+    border-radius: 2px;
 }
-.app .zui-switch:checked > .zui-switch__thumb {
-    background-color: var(--zui-color-control-switch-thumb-on);
-    transform: translateX(16px);
-}
-.app .zui-switch.zui-switch--sm:checked > .zui-switch__thumb {
-    transform: translateX(14px);
-}
-/* Only translate is animated: in this pinned zgui, glyphs under a scale
-   transform are dropped except at the rest keyframe. Eight copies sliding by
-   one copy (-12.5%) keep the loop seamless and the window filled. */
-.app { padding: 14px 12px 10px; gap: 6px; }
-.header {
-    height: 30px;
-    /* Chrome does not give way to content: the body's scroll area does. */
-    flex-shrink: 0;
-    min-height: 0;
-    padding: 0 10px;
-    background-color: oklch(0.12 0.010 240);
-    border-bottom: 1px solid var(--zui-color-border);
+.group-names {
+    display: flex;
+    align-items: center;
+    font-size: 12px;
+    white-space: nowrap;
     overflow: hidden;
 }
-.tabs .conn {
-    flex: 0 0 auto;
-    padding: 0 6px;
-    color: oklch(0.80 0.012 240);
+.group-name {
     font-size: 12px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
 }
-/* The channel filter sits in the tab strip rather than in a row of its own: a
-   whole row for one field cost more height than the field is worth. Scoped to
-   the strip so it outranks the input's own `width: 100%`/34px, and shorter than
-   that 34px so the strip keeps its own height. */
-.tabs .tabs__filter {
-    flex: 0 0 auto;
-    width: 190px;
-    height: 26px;
-    margin-right: 10px;
-    padding: 0 8px;
+.group-sep {
+    font-size: 12px;
+    color: var(--ink-2);
 }
-.ticker {
-    flex: 1 1 auto;
+.group-status {
+    font-size: 10.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: var(--ink-3);
+    white-space: nowrap;
+    flex: none;
+}
+.group-status.synced {
+    color: oklch(0.838 0.121 159.6);
+}
+.group-sync-btn {
+    border: 1px solid var(--line);
+    background-color: var(--raised);
+    color: var(--ink);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    flex: none;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+}
+.group-sync-btn:hover {
+    background-color: var(--line);
+}
+.group-sync-btn.disabled {
+    opacity: 0.6;
+}
+.group-del {
+    border: 1px solid var(--line);
+    background-color: var(--raised);
+    color: var(--ink-3);
+    border-radius: 6px;
+    width: 26px;
+    font-size: 13px;
+    line-height: 1;
+    padding: 0;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+.group-del:hover {
+    background-color: oklch(0.285 0.035 19.5);
+    color: oklch(0.838 0.090 29.2);
+}
+.rowb-status {
+    flex: none;
+    width: 285px;
     min-width: 0;
-    height: 100%;
     display: flex;
     align-items: center;
     overflow: hidden;
 }
-.ticker__run {
-    display: inline-block;
-    white-space: nowrap;
-    line-height: 1;
+.rowb-status__text {
+    width: 100%;
     font-size: 12px;
-    color: oklch(0.68 0.018 240);
-    animation: ticker-scroll var(--ticker-duration, 40s) linear infinite;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
-/* The toast band is portalled at the window corner, which puts it over the
-   add bar. The region has no transform of its own, so lifting the whole stack
-   clears that row without touching the slots' own transforms. */
-.toast-lift { transform: translateY(-52px); }
-@keyframes ticker-scroll {
-    from { transform: translateX(0); }
-    to { transform: translateX(-12.5%); }
+.wall-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    min-width: 0;
+}
+.wall-chip-unit {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+}
+.wall-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background-color: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 4px 9px;
+    font-size: 12px;
+    transition-property: background-color, border-color;
+    transition-duration: 150ms;
+}
+.wall-chip:hover {
+    border-color: oklch(0.438 0.030 265.3);
+}
+.wall-chip.selected {
+    background-color: var(--raised);
+    border-color: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--ink);
+}
+.wall-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    flex: none;
+}
+.wall-chip-name {
+    font-family: BrandFont, Chillax, sans-serif;
+    font-variation-settings: "wght" 700;
+    font-weight: 700;
+    white-space: nowrap;
+    font-size: 12px;
+}
+.wall-chip-check {
+    width: 13px;
+    flex: none;
+    font-weight: 800;
+    color: oklch(0.838 0.121 159.6);
+    text-align: center;
+    font-size: 11px;
+}
+.wall-chip-gdot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+}
+.wall-mute {
+    width: 22px;
+    height: 22px;
+    border: 1px solid var(--line);
+    background-color: var(--dark-3);
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink);
+    padding: 0;
+    flex: none;
+    margin-left: 3px;
+}
+.wall-mute.is-muted {
+    color: var(--ink-3);
+}
+.wall-chip-remove {
+    width: 20px;
+    height: 20px;
+    border: 1px solid var(--line);
+    background-color: var(--raised);
+    color: var(--ink-3);
+    border-radius: 4px;
+    font-size: 12px;
+    line-height: 1;
+    padding: 0;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+.wall-chip-remove:hover {
+    background-color: oklch(0.285 0.035 19.5);
+    color: oklch(0.838 0.090 29.2);
+}
+.sync-progress {
+    height: 3px;
+    background-color: var(--raised);
+    border-radius: 0;
+    overflow: hidden;
+    position: relative;
+}
+.sync-progress__i {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 38%;
+    background-color: oklch(0.837 0.164 84.4);
+    animation: progSlide 900ms ease-in-out infinite;
+}
+@keyframes progSlide {
+    from {
+        transform: translateX(-110%);
+    }
+    to {
+        transform: translateX(270%);
+    }
+}
+.candidate-strip {
+    flex: none;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding-top: 6px;
+    border-top: 1px solid var(--line);
+    min-width: 0;
+}
+.cand-label {
+    flex: none;
+    width: 80px;
+    padding-top: 26px;
+    font-size: 10px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    letter-spacing: 0.09em;
+    color: var(--ink-3);
+    text-transform: uppercase;
+    line-height: 1.5;
+}
+.cand-label.full {
+    color: oklch(0.837 0.164 84.4);
+    width: 118px;
+}
+.cand-scroll {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 118px;
+    display: flex;
+    overflow-x: scroll;
+    overflow-y: hidden;
+    --zgui-scrollbar-thumb: oklch(0.356 0.015 285.6);
+}
+.cand-row {
+    display: flex;
+    gap: 10px;
+    min-width: 0;
+    padding-bottom: 2px;
+    align-items: flex-start;
+}
+.cand {
+    position: relative;
+    flex: none;
+    width: 128px;
+    display: flex;
+    flex-direction: column;
+}
+.cand-video {
+    display: flex;
+    width: 128px;
+    height: 72px;
+    border-radius: 0;
+    overflow: hidden;
+    position: relative;
+    padding: 0;
+    border: 0;
+    align-items: center;
+    justify-content: center;
+    transition-property: transform, filter;
+    transition-duration: 150ms;
+}
+.cand-video:hover {
+    transform: translateY(-1px);
+    filter: brightness(1.12);
+}
+.cand-video .pic-initials {
+    font-size: 22px;
+}
+.cand-underline {
+    height: 1px;
+    width: 128px;
+}
+.cand-name-line {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    padding-top: 4px;
+    min-width: 0;
+}
+.cand-name {
+    font-size: 11.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+.cand-meta {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    font-weight: 400;
+    white-space: nowrap;
+    flex: none;
+}
+.cand-add {
+    display: flex;
+    width: 128px;
+    height: 22px;
+    margin-top: 3px;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    background-color: var(--raised);
+    color: var(--ink);
+    font-size: 11.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    padding: 0;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+}
+.cand-add:hover {
+    background-color: var(--line);
+}
+.cand-add.disabled {
+    opacity: 0.45;
+}
+
+/* Chat dock */
+.chat-dock {
+    flex: 0 0 320px;
+    width: 320px;
+    border-left: 1px solid var(--line);
+    background-color: var(--panel);
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+}
+.chat-head {
+    padding: 9px 12px 8px;
+    border-bottom: 1px solid var(--line);
+    flex: none;
+    display: flex;
+    flex-direction: column;
+}
+.chat-title {
+    font-size: 12px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    display: block;
+    margin-bottom: 9px;
+}
+.chat-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+}
+.chat-pill {
+    border: 1.5px solid var(--line);
+    background-color: var(--dark-3);
+    color: var(--ink-3);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    display: inline-flex;
+    gap: 6px;
+    align-items: center;
+}
+.chat-pill:hover {
+    color: var(--ink);
+}
+.chat-pill.active {
+    color: var(--ink);
+    background-color: var(--raised);
+}
+.pill-num {
+    min-width: 17px;
+    height: 17px;
+    border-radius: 99px;
+    background-color: var(--line);
+    color: var(--ink);
+    font-size: 10.5px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 4px;
+}
+.points-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 12px 0;
+    padding: 9px 11px;
+    background-color: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-size: 12.5px;
+    flex: none;
+    min-height: 35px;
+}
+.pb-guest {
+    color: var(--ink-3);
+    font-size: 12.5px;
+}
+.chat-messages {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+}
+.chat-empty {
+    padding: 18px 8px;
+    font-size: 12.5px;
+    color: var(--ink-3);
+    text-align: center;
+}
+.chat-input-row {
+    display: flex;
+    gap: 8px;
+    padding: 9px 12px;
+    border-top: 1px solid var(--line);
+    flex: none;
+    align-items: center;
+}
+.app .chat-input {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    height: 40px;
+    background-color: var(--dark-3);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    color: var(--ink);
+    padding: 8px 12px;
+    font-size: 13.5px;
+}
+.chat-send {
+    border: 0;
+    background-color: var(--ink);
+    color: var(--paper);
+    border-radius: 9px;
+    padding: 9px 16px;
+    font-family: UIFont, Archivo, sans-serif;
+    font-size: 13px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    height: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+}
+.chat-send.disabled {
+    opacity: 0.45;
+}
+
+/* ============ Toasts ============ */
+.zui-toast.zui-toast {
+    border-radius: 0;
+    background-color: var(--panel);
+    border: 1px solid var(--line);
+    color: var(--ink);
+    font-family: UIFont, Archivo, sans-serif;
+    box-shadow: 0 6px 24px oklch(0 0 0 / 0.45);
+    padding: 10px 12px;
+    gap: 10px;
+}
+.zui-toast.zui-toast .zui-toast__close {
+    display: none;
+}
+.zui-toast.zui-toast .zui-toast__action {
+    border: 1px solid var(--line);
+    background-color: var(--dark-3);
+    color: var(--ink);
+    border-radius: 4px;
+    padding: 0 10px;
+    height: 26px;
+    font-size: 12px;
+    font-weight: 700;
+}
+.zui-toast.zui-toast .zui-toast__action:hover {
+    background-color: var(--line);
+}
+
+/* ============ Resize grips (client-side decorations) ============ */
+.grip {
+    position: absolute;
+    z-index: 100;
+}
+.grip--n {
+    top: 0;
+    left: 6px;
+    right: 6px;
+    height: 5px;
+}
+.grip--s {
+    bottom: 0;
+    left: 6px;
+    right: 6px;
+    height: 5px;
+}
+.grip--w {
+    left: 0;
+    top: 6px;
+    bottom: 6px;
+    width: 5px;
+}
+.grip--e {
+    right: 0;
+    top: 6px;
+    bottom: 6px;
+    width: 5px;
+}
+.grip--nw {
+    top: 0;
+    left: 0;
+    width: 10px;
+    height: 10px;
+}
+.grip--ne {
+    top: 0;
+    right: 0;
+    width: 10px;
+    height: 10px;
+}
+.grip--sw {
+    bottom: 0;
+    left: 0;
+    width: 10px;
+    height: 10px;
+}
+.grip--se {
+    bottom: 0;
+    right: 0;
+    width: 10px;
+    height: 10px;
+}
+
+@media (max-width: 1020px) {
+    .rowb-status {
+        width: 230px;
+        flex: 0 1 230px;
+    }
 }
 "####
 );

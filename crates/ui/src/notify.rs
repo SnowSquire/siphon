@@ -58,7 +58,7 @@ pub fn decide(
                 return None;
             }
             let body = match (event.view.game.as_deref(), event.view.title.as_deref()) {
-                (Some(game), Some(title)) => format!("{title} — {game}"),
+                (Some(game), Some(title)) => format!("{title} · {game}"),
                 (Some(game), None) => game.to_owned(),
                 (None, Some(title)) => title.to_owned(),
                 (None, None) => String::new(),
@@ -316,7 +316,7 @@ mod tests {
         let shown = decide(&settings, &event(StreamEventKind::Live, true), None)
             .expect("a live edge with defaults on");
         assert_eq!(shown.0, "[Someone] is LIVE");
-        assert_eq!(shown.1, "new title — Some Game");
+        assert_eq!(shown.1, "new title · Some Game");
 
         let mut opted_out = ClientSettings::default();
         opted_out.set_channel(
