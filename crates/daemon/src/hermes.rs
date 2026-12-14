@@ -1050,7 +1050,7 @@ impl App {
                     // rejected: it is dead for Hermes purposes, so take
                     // the one-way transition to "log in again" (which
                     // also drops this socket back to public-only).
-                    self.mark_login_again("Hermes authentication was rejected")
+                    self.mark_login_again("Hermes authentication was rejected", false)
                         .await;
                 }
             }

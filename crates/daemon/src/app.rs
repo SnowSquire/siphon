@@ -175,6 +175,9 @@ pub enum JobDone {
     LoginExchangeFinished(Generation, Result<crate::login::Enrollment, String>),
     /// A TV refresh-token exchange finished.
     TvRefreshed(Result<crate::auth::TokenGrant, String>),
+    /// The startup validation of the stored TV access token finished:
+    /// the token it validated and the account it reports, or the failure.
+    TvAccessValidated(String, Result<siphon_shared::riffle::Account, String>),
     /// The startup account-avatar backfill finished: the user id it was
     /// for and the picture's content id, if one resolved.
     AccountAvatarResolved(u64, Option<String>),
@@ -455,7 +458,8 @@ impl App {
             login_epoch: Generation::default(),
             tv_access: None,
             tv_refreshing: false,
-            tv_refresh_due: crate::auth::load_tv_refresh().is_some(),
+            tv_refresh_due: crate::auth::load_tv_access().is_some()
+                || crate::auth::load_tv_refresh().is_some(),
             account_avatar_due,
             watchpoints: crate::watchpoints::Watchpoints::default(),
             hermes_authenticated: false,
@@ -488,10 +492,11 @@ impl App {
             trust_at: Instant::now(),
             media_wake: Rc::new(crate::media::lane::PipeSignal::default()),
         };
-        // A stored TV credential refreshes once at startup (the loop's
-        // first pass spawns it, via `tv_refresh_due`), so the socket
-        // authenticates and points can credit from the first cycle; a
-        // dead one transitions to "log in again" exactly once.
+        // A stored TV credential is validated once at startup (the
+        // loop's first pass spawns it, via `tv_refresh_due`), so the
+        // socket authenticates and points can credit from the first
+        // cycle; a definitively dead one transitions to "log in again"
+        // exactly once.
         app
     }
 
@@ -504,7 +509,7 @@ impl App {
         loop {
             if self.tv_refresh_due {
                 self.tv_refresh_due = false;
-                self.request_tv_refresh();
+                self.request_startup_tv_token();
             }
             if self.account_avatar_due {
                 self.account_avatar_due = false;
@@ -1067,6 +1072,9 @@ impl App {
             }
             JobDone::TvRefreshed(result) => {
                 self.on_tv_refreshed(result).await;
+            }
+            JobDone::TvAccessValidated(access, result) => {
+                self.on_tv_access_validated(access, result).await;
             }
             JobDone::AccountAvatarResolved(user_id, avatar) => {
                 self.on_account_avatar_resolved(user_id, avatar);

@@ -5,10 +5,14 @@
 //! baseline: jobs do the HTTP (device code request, one poll, the
 //! exchange+validate), completions land as `JobDone`s, and every
 //! generation is epoch-tagged so a cancel really cancels — a late
-//! completion from a superseded attempt changes nothing. The refresh
-//! token is the only credential stored (in `auth.json`, via `auth`);
-//! the access token lives in memory on the app and is refreshed at
-//! startup and whenever Twitch rejects it (see `request_tv_refresh`).
+//! completion from a superseded attempt changes nothing. Both halves
+//! of the TV credential are stored (in `auth.json`, via `auth`):
+//! startup validates and reuses the stored access token, because this
+//! client cannot be refreshed without its client secret (probed live:
+//! the refresh grant answers `missing client secret`, the device-code
+//! exchange does not). The refresh grant is attempted only when the
+//! stored access token is definitively rejected, so a client that
+//! gains a secret later still works (see `request_startup_tv_token`).
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -329,7 +333,7 @@ impl App {
         }
         match result {
             Ok(enrollment) => {
-                if let Err(error) = auth::save_tv_refresh(&enrollment.refresh) {
+                if let Err(error) = auth::save_tv(&enrollment.access, &enrollment.refresh) {
                     self.fail_login(format!("could not store the login credential: {error}"));
                     return;
                 }
@@ -410,6 +414,97 @@ impl App {
         self.queue_save();
     }
 
+    /// Startup credential: validate and reuse the stored access token.
+    /// These tokens are long-lived and this client cannot be refreshed
+    /// without its client secret (see the module doc), so the refresh
+    /// grant is the fallback for a definitively rejected access token,
+    /// not the normal path. Installs from before access tokens were
+    /// stored have only a refresh token and go straight there.
+    pub(crate) fn request_startup_tv_token(&mut self) {
+        if self.tv_refreshing {
+            return;
+        }
+        if let Some(access) = auth::load_tv_access() {
+            self.tv_refreshing = true;
+            let client = Rc::clone(&self.client);
+            self.spawn_job(async move {
+                let result = auth::validate(&client, &access).await;
+                JobDone::TvAccessValidated(access, result)
+            });
+        } else {
+            self.request_tv_refresh();
+        }
+    }
+
+    /// The startup validation landed. Success adopts the token (and the
+    /// identity validate reports, merging any cached avatar) exactly as
+    /// an enrollment would. A 401 means the stored access token is dead:
+    /// try the refresh grant when one is stored, else sign out and clear.
+    /// Any other failure (transport, 5xx) keeps the stored credentials —
+    /// the next relaunch retries from the same place.
+    pub(crate) async fn on_tv_access_validated(
+        &mut self,
+        access: String,
+        result: Result<Account, String>,
+    ) {
+        self.tv_refreshing = false;
+        match result {
+            Ok(mut account) => {
+                if self
+                    .config
+                    .account
+                    .as_ref()
+                    .is_some_and(|cached| cached.user_id == account.user_id)
+                {
+                    account.avatar = self
+                        .config
+                        .account
+                        .as_ref()
+                        .and_then(|cached| cached.avatar.clone());
+                }
+                let changed = self.config.account.as_ref() != Some(&account);
+                self.config.account = Some(account.clone());
+                self.tv_access = Some(access.clone());
+                self.registry.set_playback_auth(Some(access));
+                self.auth.login_again = false;
+                self.auth.account = Some(account);
+                self.publish_auth();
+                if changed {
+                    self.publish_config();
+                    self.queue_save();
+                }
+                self.ensure_oauth_subs();
+                self.send_authenticate().await;
+                self.request_account_avatar_backfill();
+            }
+            Err(error) => {
+                if error.contains("401") {
+                    if auth::load_tv_refresh().is_some() {
+                        self.request_tv_refresh();
+                    } else {
+                        self.mark_login_again("the stored TV access token was rejected", true)
+                            .await;
+                    }
+                } else {
+                    tracing::warn!(
+                        target: "auth",
+                        "stored TV access token could not be validated ({error}); \
+                         keeping the stored credentials for the next relaunch"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether a token-endpoint failure definitively kills the stored
+    /// credential (Twitch saying the refresh token itself is invalid),
+    /// as opposed to a client-configuration answer like `missing client
+    /// secret` or a transport failure, after which the stored login may
+    /// still be usable by a fixed client or on a healthier network.
+    fn definitive_tv_rejection(error: &str) -> bool {
+        error.to_ascii_lowercase().contains("invalid")
+    }
+
     /// Refreshes the TV access token from the stored refresh token.
     /// Deduped: concurrent callers (startup, auth rejection mid-flight)
     /// share the one exchange in flight.
@@ -442,12 +537,17 @@ impl App {
         self.tv_refreshing = false;
         match result {
             Ok(grant) => {
-                if let Some(rotated) = &grant.refresh_token
-                    && let Err(error) = auth::save_tv_refresh(rotated)
-                {
+                // Persist the minted pair either way: the access token is
+                // what startup reuses, and a rotated refresh replaces the
+                // stored one when Twitch issues it.
+                let stored = match &grant.refresh_token {
+                    Some(rotated) => auth::save_tv(&grant.access_token, rotated),
+                    None => auth::save_tv_access(&grant.access_token),
+                };
+                if let Err(error) = stored {
                     tracing::error!(
                         target: "auth",
-                        "could not store the rotated TV token: {error}"
+                        "could not store the refreshed TV token: {error}"
                     );
                 }
                 self.tv_access = Some(grant.access_token.clone());
@@ -458,16 +558,23 @@ impl App {
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
             }
-            Err(error) => self.mark_login_again(&error).await,
+            Err(error) => {
+                let dead = Self::definitive_tv_rejection(&error);
+                self.mark_login_again(&error, dead).await;
+            }
         }
     }
 
     /// The stored credential stopped working: signed out until the user
-    /// logs in again, with exactly one notice per transition. The dead
-    /// refresh token is cleared so a restart does not re-notice (or
-    /// re-ask) forever; the legacy web token field is preserved here —
-    /// only an explicit logout clears everything.
-    pub(crate) async fn mark_login_again(&mut self, reason: &str) {
+    /// logs in again, with exactly one notice per transition. The stored
+    /// TV tokens are cleared only when Twitch definitively rejected them
+    /// (`clear_tokens`): a client-configuration or transport failure must
+    /// not destroy a login the next relaunch (or a fixed build) could
+    /// still reuse — relaunching used to clear the token and then ask
+    /// for a fresh login forever. The notice goes to both the tracing
+    /// file and the UI log bus: living only in the bus made this failure
+    /// invisible in `daemon.log`, where it was debugged from.
+    pub(crate) async fn mark_login_again(&mut self, reason: &str, clear_tokens: bool) {
         self.tv_access = None;
         self.registry.set_playback_auth(None);
         if self.auth.login_again {
@@ -476,15 +583,13 @@ impl App {
         self.auth.login_again = true;
         self.auth.account = None;
         self.drop_oauth_subs();
-        if let Err(error) = auth::save_tv_refresh("") {
+        if clear_tokens && let Err(error) = auth::clear_tv() {
             tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
         }
         self.publish_auth();
-        self.bus.log(
-            LogLevel::Error,
-            "auth",
-            format!("TV login no longer works ({reason}); log in again"),
-        );
+        let message = format!("TV login no longer works ({reason}); log in again");
+        tracing::error!(target: "auth", "{message}");
+        self.bus.log(LogLevel::Error, "auth", message);
         if self.hermes.open().is_some() {
             self.on_disconnect("tv-revoked").await;
         }

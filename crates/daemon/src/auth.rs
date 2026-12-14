@@ -7,6 +7,12 @@
 //! - `tvRefresh`: the TV device-flow refresh token, added in schema v2 for
 //!   the claim mutations the web client now gates behind an integrity token
 //!   (`notes/points-and-drops.md`). Absent in every v1 file.
+//! - `tvAccess`: the TV device-flow access token itself, stored because
+//!   this client cannot be refreshed without its client secret (the token
+//!   endpoint answers `missing client secret` to the refresh grant, while
+//!   the device-code exchange needs none) and these access tokens are
+//!   long-lived (`expires_in` 0 at validate). Startup validates and reuses
+//!   it; the refresh grant is only attempted when it is definitively dead.
 //!
 //! The login and user id that go with the web token are cached in
 //! `config.json` (`account`) because they are not secret and a few queries
@@ -55,6 +61,9 @@ struct Stored {
     /// `token` under the same file-wide `protection`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tv_refresh: Option<String>,
+    /// The TV device-flow access token. Wrapped like `tv_refresh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tv_access: Option<String>,
 }
 
 /// Where the token lives: per-machine state, never a roaming config directory.
@@ -69,25 +78,26 @@ pub fn path() -> PathBuf {
 /// answer for both: ask for new credentials. A blob DPAPI refuses loses
 /// only its own credential. The daemon still starts and serves everything
 /// that does not need Twitch.
-fn load_both() -> (Option<String>, Option<String>) {
+fn load_both() -> (Option<String>, Option<String>, Option<String>) {
     let path = path();
     let stored: Stored = match siphon_shared::store::read(&path) {
         Ok(Some(stored)) => stored,
-        Ok(None) => return (None, None),
+        Ok(None) => return (None, None, None),
         Err(error) => {
             tracing::info!(target: "auth", "no token: {error}");
-            return (None, None);
+            return (None, None, None);
         }
     };
     if stored.version > VERSION {
         tracing::info!(target: "auth", "ignoring token file version {}", stored.version);
-        return (None, None);
+        return (None, None, None);
     }
     let protection = stored.protection;
     let tv_refresh = stored
         .tv_refresh
         .and_then(|value| unwrap(protection, value));
-    (unwrap(protection, stored.token), tv_refresh)
+    let tv_access = stored.tv_access.and_then(|value| unwrap(protection, value));
+    (unwrap(protection, stored.token), tv_refresh, tv_access)
 }
 
 fn unwrap(protection: Protection, value: String) -> Option<String> {
@@ -116,13 +126,20 @@ pub fn load_tv_refresh() -> Option<String> {
     load_both().1
 }
 
+/// Reads the stored TV access token, or `None` when none is stored (every
+/// enrollment before access tokens were kept, or after a logout).
+#[must_use]
+pub fn load_tv_access() -> Option<String> {
+    load_both().2
+}
+
 /// Writes both credentials, wrapping each with DPAPI where that exists.
 /// An empty web token stores an empty field (a TV-only file); an absent
 /// TV refresh stays absent.
 ///
 /// A failure is returned so the caller can say so; a daemon that cannot write
 /// a credential still runs with the one it was given.
-fn write(web: &str, tv_refresh: Option<&str>) -> Result<(), StoreError> {
+fn write(web: &str, tv_refresh: Option<&str>, tv_access: Option<&str>) -> Result<(), StoreError> {
     let seal = |value: &str| match protect(value.as_bytes()) {
         Ok(blob) => (Protection::Dpapi, encode(&blob)),
         Err(error) => {
@@ -136,6 +153,7 @@ fn write(web: &str, tv_refresh: Option<&str>) -> Result<(), StoreError> {
         protection,
         token,
         tv_refresh: tv_refresh.map(|value| seal(value).1),
+        tv_access: tv_access.map(|value| seal(value).1),
     };
     let path = path();
     if let Some(dir) = path.parent() {
@@ -148,18 +166,39 @@ fn write(web: &str, tv_refresh: Option<&str>) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Writes the web session token, preserving any stored TV refresh token.
+/// Writes the web session token, preserving any stored TV credentials.
 pub fn save(token: &str) -> Result<(), StoreError> {
-    let (_, tv_refresh) = load_both();
-    write(token, tv_refresh.as_deref())
+    let (_, tv_refresh, tv_access) = load_both();
+    write(token, tv_refresh.as_deref(), tv_access.as_deref())
 }
 
-/// Writes (or, given an empty value, clears) the TV refresh token,
-/// preserving any stored web session token.
-pub fn save_tv_refresh(refresh: &str) -> Result<(), StoreError> {
-    let (web, _) = load_both();
+/// Writes both halves of a TV enrollment at once, preserving the web
+/// session token. An empty refresh token stores no refresh credential.
+pub fn save_tv(access: &str, refresh: &str) -> Result<(), StoreError> {
+    let (web, _, _) = load_both();
     let tv_refresh = (!refresh.trim().is_empty()).then_some(refresh);
-    write(web.as_deref().unwrap_or(""), tv_refresh)
+    let tv_access = (!access.trim().is_empty()).then_some(access);
+    write(web.as_deref().unwrap_or(""), tv_refresh, tv_access)
+}
+
+/// Writes the TV access token, preserving the refresh token.
+pub fn save_tv_access(access: &str) -> Result<(), StoreError> {
+    let (web, tv_refresh, _) = load_both();
+    let tv_access = (!access.trim().is_empty()).then_some(access);
+    write(
+        web.as_deref().unwrap_or(""),
+        tv_refresh.as_deref(),
+        tv_access,
+    )
+}
+
+/// Clears both TV credentials, preserving the web session token. Only for
+/// a credential Twitch itself definitively rejected — clearing on a
+/// transient or client-configuration failure would destroy a login a
+/// relaunch could still have reused.
+pub fn clear_tv() -> Result<(), StoreError> {
+    let (web, _, _) = load_both();
+    write(web.as_deref().unwrap_or(""), None, None)
 }
 
 /// The token an ad-hoc run (`play`, `record`) should use: the flag wins and is
@@ -236,7 +275,7 @@ pub async fn validate(
 /// Clears both stored credentials: logout, or a TV refresh token Twitch
 /// has rejected for good. The file stays, holding two empty values.
 pub fn clear() -> Result<(), StoreError> {
-    write("", None)
+    write("", None, None)
 }
 
 /// What the device endpoint answered: the code to poll with and the code
@@ -660,11 +699,13 @@ mod tests {
             protection: Protection::None,
             token: "abc123".to_owned(),
             tv_refresh: Some("tv456".to_owned()),
+            tv_access: Some("tv789".to_owned()),
         };
         let json = siphon_shared::store::to_json(&stored).expect("serialize");
         let read_back: Stored = sonic_rs::from_slice(json.as_bytes()).expect("parse");
         assert_eq!(read_back.token, "abc123");
         assert_eq!(read_back.tv_refresh.as_deref(), Some("tv456"));
+        assert_eq!(read_back.tv_access.as_deref(), Some("tv789"));
         assert_eq!(read_back.protection, Protection::None);
         assert_eq!(
             unwrap(read_back.protection, read_back.token),
@@ -679,6 +720,7 @@ mod tests {
         let v1 = br#"{"version":1,"protection":"none","token":"abc123"}"#;
         let stored: Stored = sonic_rs::from_slice(v1).expect("parse v1");
         assert_eq!(stored.tv_refresh, None);
+        assert_eq!(stored.tv_access, None);
         assert_eq!(
             unwrap(stored.protection, stored.token),
             Some("abc123".to_owned())
