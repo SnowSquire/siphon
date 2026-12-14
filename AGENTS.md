@@ -37,6 +37,9 @@ through `recordDir`; nothing records until a directory is configured.
   monitors owned by a single loop.
 - `nix-build.md` — the Nix payload, the clippy and installer derivations, and
   the pins behind them.
+- `points-and-drops.md` — channel points, watch streaks, and the Drops
+  collector: what Twitch actually credits (measured), the slot gate, the
+  streak lane, and the HLS HEAD watcher. Design only, not implemented.
 
 ## Commands
 

@@ -24,3 +24,6 @@ servermock/node_modules/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Design prototypes (standalone HTML explorations, not part of the build)
+prototypes/
