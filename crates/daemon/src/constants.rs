@@ -26,14 +26,12 @@ pub const DEFAULT_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 /// client, not an OAuth device client — the device endpoint answers
 /// `invalid client` for it.) See `notes/points-and-drops.md` (Auth).
 pub const TV_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
-/// This client is registered confidential: the token endpoint demands its
-/// secret at exchange time (`missing client secret`, probed live
-/// 2026-12-14 — the device-code request itself needs none). The secret is
-/// embedded in the Nintendo Switch app (not the Android TV app, whose
-/// auth carries no secret at all); until it is filled in here, live
-/// enrollment fails at the exchange step with Twitch's own message and
-/// the mock remains the working path. Omitted from the form while empty.
-pub const TV_CLIENT_SECRET: &str = "";
+/// No client secret: this is a public-client device flow. The token
+/// endpoint accepts polls/refreshes carrying the miner-style session
+/// headers (`Client-ID`, `X-Device-Id`, a browser UA — see `auth.rs`),
+/// probed live 2026-12-14 (`authorization_pending`, no secret demanded).
+/// An early scopeless curl probe drew a transient `missing client
+/// secret` for that one code; it does not reproduce.
 /// Scopes the TV enrollment requests: the set a working TV token was
 /// issued with (measured), space-delimited for the device endpoint.
 pub const TV_SCOPES: &str =

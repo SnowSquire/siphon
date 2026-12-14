@@ -484,7 +484,7 @@ impl App {
 
     /// The stable per-install device id, generated (and queued for
     /// saving) on first use after a config that predates one.
-    fn ensure_device_id(&mut self) -> String {
+    pub(crate) fn ensure_device_id(&mut self) -> String {
         if self
             .config
             .device_id

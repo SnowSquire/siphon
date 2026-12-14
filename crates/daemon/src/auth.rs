@@ -277,13 +277,20 @@ pub enum LoginPollError {
 const TOKEN_BODY_MAX: usize = 8 * 1024;
 const TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The browser user agent the known-working device-flow clients send:
+/// the token endpoint classifies a poll by its session headers, and this
+/// is the shape the miners use (probed live 2026-12-14).
+const DEVICE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36";
+
 /// One form POST to an OAuth endpoint, answered as `(status, json)`.
 /// The body may carry secrets (refresh tokens): errors describe the
-/// failure without ever echoing it.
+/// failure without ever echoing it. `device_id` rides along as the
+/// `X-Device-Id` session header the working clients send.
 async fn post_form(
     client: &crate::http::Client,
     url: &str,
     fields: &[(&str, &str)],
+    device_id: &str,
 ) -> Result<(u16, sonic_rs::Value), String> {
     let mut body = String::new();
     for (index, (key, value)) in fields.iter().enumerate() {
@@ -294,13 +301,18 @@ async fn post_form(
         body.push('=');
         body.push_str(&crate::hermes::percent_encode(value));
     }
+    let headers: [(&str, &str); 3] = [
+        ("Client-ID", crate::constants::TV_CLIENT_ID),
+        ("X-Device-Id", device_id),
+        ("User-Agent", DEVICE_USER_AGENT),
+    ];
     let mut response = crate::http::timeout(
         TOKEN_TIMEOUT,
         client.post(
             url,
             "application/x-www-form-urlencoded",
             body.as_bytes(),
-            &[],
+            &headers,
         ),
     )
     .await
@@ -355,24 +367,26 @@ fn poll_error(status: u16, value: &sonic_rs::Value) -> LoginPollError {
 }
 
 /// Starts a device-flow login: asks the device endpoint for a code pair.
-/// The secret rides along only once one is configured (see
-/// `TV_CLIENT_SECRET`); the device request itself needs none.
+/// No client secret: this is a public-client flow, like the miners'.
 pub async fn request_device_code(
     client: &crate::http::Client,
     client_id: &str,
-    client_secret: &str,
+    device_id: &str,
     scopes: &str,
 ) -> Result<DeviceCodeGrant, String> {
     use sonic_rs::JsonValueTrait as _;
 
     let mut fields: Vec<(&str, &str)> = vec![("client_id", client_id)];
-    if !client_secret.is_empty() {
-        fields.push(("client_secret", client_secret));
-    }
     if !scopes.is_empty() {
         fields.push(("scopes", scopes));
     }
-    let (status, value) = post_form(client, crate::constants::device_endpoint(), &fields).await?;
+    let (status, value) = post_form(
+        client,
+        crate::constants::device_endpoint(),
+        &fields,
+        device_id,
+    )
+    .await?;
     if status != 200 {
         let detail = value["message"]
             .as_str()
@@ -401,18 +415,22 @@ pub async fn request_device_code(
 pub async fn poll_device_token(
     client: &crate::http::Client,
     client_id: &str,
-    client_secret: &str,
+    device_id: &str,
     device_code: &str,
 ) -> Result<TokenGrant, LoginPollError> {
-    let mut fields: Vec<(&str, &str)> = vec![
+    let fields: Vec<(&str, &str)> = vec![
         ("client_id", client_id),
         ("device_code", device_code),
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
     ];
-    if !client_secret.is_empty() {
-        fields.push(("client_secret", client_secret));
-    }
-    match post_form(client, crate::constants::token_endpoint(), &fields).await {
+    match post_form(
+        client,
+        crate::constants::token_endpoint(),
+        &fields,
+        device_id,
+    )
+    .await
+    {
         Ok((200, value)) => token_grant(&value).map_err(LoginPollError::Other),
         Ok((status, value)) => Err(poll_error(status, &value)),
         Err(error) => Err(LoginPollError::Other(error)),
@@ -425,18 +443,21 @@ pub async fn poll_device_token(
 pub async fn refresh_tv_token(
     client: &crate::http::Client,
     client_id: &str,
-    client_secret: &str,
+    device_id: &str,
     refresh_token: &str,
 ) -> Result<TokenGrant, String> {
-    let mut fields: Vec<(&str, &str)> = vec![
+    let fields: Vec<(&str, &str)> = vec![
         ("client_id", client_id),
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
     ];
-    if !client_secret.is_empty() {
-        fields.push(("client_secret", client_secret));
-    }
-    let (status, value) = post_form(client, crate::constants::token_endpoint(), &fields).await?;
+    let (status, value) = post_form(
+        client,
+        crate::constants::token_endpoint(),
+        &fields,
+        device_id,
+    )
+    .await?;
     if status != 200 {
         use sonic_rs::JsonValueTrait as _;
 

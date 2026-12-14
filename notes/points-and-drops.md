@@ -93,9 +93,12 @@ mint, prompt for, or depend on it.
   `ue6666qo983tsx6so1t0vnawi233wa`, which has no integrity gate (Android
   TV's `kd1unb4b3q4t58fwlpcbzcbnm76a8fp` is a passport-login client, not
   an OAuth device client — the device endpoint answers `invalid client`
-  for it, probed live; the Switch client is confidential, so the token
-  exchange needs its embedded secret, which the Android TV APK does not
-  contain):
+  for it, probed live. No secret is needed for the Switch client either:
+  polls carrying miner-style session headers (`Client-ID`, `X-Device-Id`,
+  a browser UA) are accepted as the public-client device flow
+  (`authorization_pending`, probed live 2026-12-14 — an early scopeless
+  curl probe drew a transient `missing client secret` that does not
+  reproduce):
   `ClaimCommunityPoints` and `ClaimDropRewards`. Probed live 2026-12-14: the
   TV token also authenticates Hermes (web client id in the socket URL) and
   subscribes to `viewer-milestones`/`community-points-user-v1`, its validate

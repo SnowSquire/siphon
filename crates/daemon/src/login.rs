@@ -143,11 +143,12 @@ impl App {
         self.auth.login_again = false;
         self.publish_auth();
         let client = Rc::clone(&self.client);
+        let device_id = self.ensure_device_id();
         self.spawn_job(async move {
             let result = auth::request_device_code(
                 &client,
                 crate::constants::TV_CLIENT_ID,
-                crate::constants::TV_CLIENT_SECRET,
+                &device_id,
                 crate::constants::TV_SCOPES,
             )
             .await;
@@ -245,11 +246,12 @@ impl App {
         }
         let device_code = device_code.clone();
         let client = Rc::clone(&self.client);
+        let device_id = self.ensure_device_id();
         self.spawn_job(async move {
             let result = auth::poll_device_token(
                 &client,
                 crate::constants::TV_CLIENT_ID,
-                crate::constants::TV_CLIENT_SECRET,
+                &device_id,
                 &device_code,
             )
             .await;
@@ -354,11 +356,12 @@ impl App {
         };
         self.tv_refreshing = true;
         let client = Rc::clone(&self.client);
+        let device_id = self.ensure_device_id();
         self.spawn_job(async move {
             let result = auth::refresh_tv_token(
                 &client,
                 crate::constants::TV_CLIENT_ID,
-                crate::constants::TV_CLIENT_SECRET,
+                &device_id,
                 &refresh,
             )
             .await;
