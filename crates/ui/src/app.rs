@@ -622,7 +622,7 @@ fn App(
                     // Quit means quit: the daemon goes down with the UI
                     // instead of outliving it headless.
                     crate::service::stop();
-                    windows.quit()
+                    windows.quit();
                 }
                 TrayAction::Restart => {
                     if let Err(error) = std::thread::Builder::new()
