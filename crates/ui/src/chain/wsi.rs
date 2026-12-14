@@ -46,7 +46,12 @@ pub struct Chain {
     surface_ext: khr::surface::Instance,
     width: u32,
     height: u32,
+    /// Whether the swapchain was last hinted for HDR; compared against the
+    /// live setting in `apply_display` so a toggle recreates it in place.
     hdr: bool,
+    /// The display settings, re-read per frame so an HDR change is followed
+    /// without the renderer knowing settings exist.
+    display: Rc<crate::settings::Display>,
     /// The Win32 window the display subscription is subclassed on; zero on
     /// other platforms, where there is no subscription to remove.
     #[cfg_attr(
@@ -90,6 +95,28 @@ impl PresentPhase {
             false
         }
     }
+}
+
+/// Hints the swapchain for an HDR (PQ / BT.2020) surface format.
+fn hint_hdr(swapchain: pl::pl_swapchain) {
+    let colorspace = pl::pl_color_space {
+        primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_2020,
+        transfer: pl::pl_color_transfer::PL_COLOR_TRC_PQ,
+        ..Default::default()
+    };
+    // SAFETY: the swapchain is live and the color space is a local.
+    unsafe { pl::pl_swapchain_colorspace_hint(swapchain, &colorspace) };
+}
+
+/// Hints the swapchain back for an SDR (sRGB / BT.709) surface format.
+fn hint_sdr(swapchain: pl::pl_swapchain) {
+    let colorspace = pl::pl_color_space {
+        primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
+        transfer: pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
+        ..Default::default()
+    };
+    // SAFETY: the swapchain is live and the color space is a local.
+    unsafe { pl::pl_swapchain_colorspace_hint(swapchain, &colorspace) };
 }
 
 impl Chain {
@@ -209,13 +236,7 @@ impl Chain {
         // when the display advertises one and stays SDR when it does not.
         let hdr = cfg!(windows) && display.present().hdr != siphon_shared::settings::HdrMode::Off;
         if hdr {
-            let colorspace = pl::pl_color_space {
-                primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_2020,
-                transfer: pl::pl_color_transfer::PL_COLOR_TRC_PQ,
-                ..Default::default()
-            };
-            // SAFETY: the swapchain is live and the color space is a local.
-            unsafe { pl::pl_swapchain_colorspace_hint(swapchain, &colorspace) };
+            hint_hdr(swapchain);
         }
 
         // Follow the display's SDR white and peak from here on; the values
@@ -234,6 +255,7 @@ impl Chain {
             width,
             height,
             hdr,
+            display: Rc::clone(display),
             hwnd: hwnd_raw,
             phase: Cell::new(PresentPhase::Ready),
         };
@@ -300,9 +322,28 @@ impl Chain {
     /// which only a renderer that finishes held frames can release.
     pub const fn request_frame(&self) {}
 
-    /// The present mode and color space are chosen when the chain is created;
-    /// changing a setting rebuilds the chain rather than mutating it here.
-    pub const fn apply_display(&mut self) {}
+    /// Follows the HDR setting: when it flips, the swapchain is re-hinted
+    /// and resized, which makes libplacebo recreate the underlying
+    /// `VkSwapchainKHR` with the new surface format now — without this the
+    /// creation-time format stuck until the window was restarted. Called
+    /// before a frame is acquired, so no frame is in flight across it.
+    pub fn apply_display(&mut self) {
+        let want =
+            cfg!(windows) && self.display.present().hdr != siphon_shared::settings::HdrMode::Off;
+        if want == self.hdr {
+            return;
+        }
+        self.hdr = want;
+        if want {
+            hint_hdr(self.swapchain);
+        } else {
+            hint_sdr(self.swapchain);
+        }
+        // The hint only marks the swapchain for recreation when the picked
+        // format actually changes; resizing at the same extent is what
+        // performs it (and is a no-op when the format stayed the same).
+        self.resize(self.width, self.height);
+    }
 
     pub const fn wait_for_frame(&self, _timeout_ms: u32) -> bool {
         true

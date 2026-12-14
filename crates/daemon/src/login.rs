@@ -95,11 +95,9 @@ pub struct Enrollment {
 /// existing GQL user fetch and avatar cache. Any failure before the
 /// account resolves fails the enrollment — the device code is spent
 /// either way, so signing in half-way helps nobody.
-async fn enroll(
-    client: &crate::http::Client,
-    grant: auth::TokenGrant,
-) -> Result<Enrollment, String> {
-    let mut account = auth::validate(client, &grant.access_token).await?;
+/// Best-effort: resolves the account's profile picture through the GQL
+/// user fetch and caches it. Leaves `avatar` untouched on any failure.
+async fn resolve_account_avatar(client: &crate::http::Client, account: &mut Account) {
     if let Ok(fetched) = gql::fetch_channels(
         client,
         Some(crate::constants::DEFAULT_CLIENT_ID),
@@ -114,6 +112,14 @@ async fn enroll(
     {
         account.avatar = crate::avatar::ensure(client, &user.profile_image_url).await;
     }
+}
+
+async fn enroll(
+    client: &crate::http::Client,
+    grant: auth::TokenGrant,
+) -> Result<Enrollment, String> {
+    let mut account = auth::validate(client, &grant.access_token).await?;
+    resolve_account_avatar(client, &mut account).await;
     let refresh = grant
         .refresh_token
         .ok_or_else(|| "token response has no refresh token".to_owned())?;
@@ -344,6 +350,64 @@ impl App {
             }
             Err(error) => self.fail_login(format!("login failed: {error}")),
         }
+    }
+
+    /// Accounts stored before enrollment resolved a picture (or whose
+    /// enrollment-time fetch failed) have no avatar id for the UI to ask
+    /// for: resolve one in the background, once at startup.
+    pub(crate) fn request_account_avatar_backfill(&self) {
+        let Some(account) = &self.config.account else {
+            return;
+        };
+        if account.avatar.is_some() {
+            return;
+        }
+        let user_id = account.user_id;
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let mut probe = Account {
+                login: String::new(),
+                user_id,
+                avatar: None,
+            };
+            resolve_account_avatar(&client, &mut probe).await;
+            JobDone::AccountAvatarResolved(user_id, probe.avatar)
+        });
+    }
+
+    /// The backfill landed: adopt the picture id on both cached accounts
+    /// and publish, so a connected UI fetches it through the usual avatar
+    /// path instead of showing the initial.
+    pub(crate) fn on_account_avatar_resolved(&mut self, user_id: u64, avatar: Option<String>) {
+        let Some(avatar) = avatar else {
+            return;
+        };
+        if self
+            .config
+            .account
+            .as_ref()
+            .is_none_or(|account| account.user_id != user_id || account.avatar.is_some())
+        {
+            return;
+        }
+        if let Some(account) = self.config.account.as_mut() {
+            account.avatar = Some(avatar.clone());
+        }
+        if self
+            .auth
+            .account
+            .as_ref()
+            .is_some_and(|account| account.user_id == user_id)
+        {
+            if let Some(account) = self.auth.account.as_mut() {
+                account.avatar = Some(avatar);
+            }
+        } else {
+            self.auth.account = self.config.account.clone();
+        }
+        self.publish_auth();
+        self.publish_config();
+        self.queue_save();
     }
 
     /// Refreshes the TV access token from the stored refresh token.

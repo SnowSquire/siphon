@@ -971,7 +971,6 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
             .and_then(|login| login.chars().next())
             .map_or_else(|| "?".to_owned(), |first| first.to_uppercase().collect())
     });
-    let account_menu_open = RwSignal::new_local(false);
     // Open the verification page once per pending code, whichever surface
     // the user is looking at; the panels' "Open browser again" covers a
     // closed tab.
@@ -993,7 +992,6 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     let intents = Rc::clone(&view.intents);
     let cancel_intents = Rc::clone(&intents);
     let login_intents = Rc::clone(&intents);
-    let logout_intents = Rc::clone(&intents);
 
     let minimize = {
         let window = window.clone();
@@ -1107,28 +1105,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                             }
                         ) {{move || login_label.get()}}
                     }
-                    if move || signed_in.get() && !pending.get() && !authorizing.get() {
-                        control(
-                            class = "btn",
-                            tabindex = Focus::Sequential,
-                            on:pointer_down = no_drag,
-                            on:click = move |_| account_menu_open.set(!account_menu_open.get_untracked())
-                        ) {"Account"}
-                    }
-                    if move || account_menu_open.get() && signed_in.get() {
-                        control(
-                            class = "btn",
-                            tabindex = Focus::Sequential,
-                            on:pointer_down = no_drag,
-                            on:click = {
-                                let intents = Rc::clone(&logout_intents);
-                                move |_| {
-                                    account_menu_open.set(false);
-                                    intents.send(Request::Logout);
-                                }
-                            }
-                        ) {"Log out"}
-                    }
+
                 }
                 row(class = "caption-btns") {
                     control(

@@ -940,6 +940,20 @@ impl UiState {
 
     /// Everything, from a snapshot: the first connect, or a reconnect.
     fn reset(&self, state: Snapshot) {
+        // Captured before the moves below: the account's picture id, from
+        // the authoritative auth view or the config cache behind it.
+        let account_avatar = state
+            .auth
+            .account
+            .as_ref()
+            .and_then(|account| account.avatar.clone())
+            .or_else(|| {
+                state
+                    .config
+                    .account
+                    .as_ref()
+                    .and_then(|account| account.avatar.clone())
+            });
         self.conn.set(state.conn);
         self.error.set(state.error);
         self.update.set(state.update);
@@ -952,6 +966,7 @@ impl UiState {
         // A reconnect is the one moment to re-ask: whatever a dropped connection
         // never answered is still unanswered.
         self.avatar_requests.borrow_mut().clear();
+        self.ensure_account_avatar(account_avatar.as_deref());
         self.ensure_avatars(&state.channels);
         sync_rows(self.channels, state.channels, |channel| channel.id);
         self.reorder();
@@ -1009,6 +1024,16 @@ impl UiState {
                 .filtered_words
                 .retain(|existing| existing != word);
         });
+    }
+
+    /// Makes sure the signed-in account's picture is fetched like a row's:
+    /// the top bar and the Settings account row draw from the same cache,
+    /// and nothing else ever asked for this id, so the avatar circle kept
+    /// its initial even though the daemon had the bytes.
+    fn ensure_account_avatar(&self, id: Option<&str>) {
+        if let Some(id) = id {
+            self.ensure_avatar(id);
+        }
     }
 
     /// Makes sure every row's picture is either in this client's cache or on its
@@ -1131,6 +1156,11 @@ impl UiState {
             // preference for a channel that is no longer followed is left alone:
             // it is inert, and pruning it would lose the switches on a re-add.
             Update::Config(config) => {
+                let account_avatar = config
+                    .account
+                    .as_ref()
+                    .and_then(|account| account.avatar.clone());
+                self.ensure_account_avatar(account_avatar.as_deref());
                 let ids: Vec<u64> = config.channels.iter().map(|channel| channel.id).collect();
                 retain_rows(self.channels, |channel| ids.contains(&channel.id));
                 self.config.set(config);
@@ -1193,7 +1223,14 @@ impl UiState {
             }
             Update::Error(error) => self.error.set(error),
             Update::Update(update) => self.update.set(update),
-            Update::Auth(auth) => self.auth.set(auth),
+            Update::Auth(auth) => {
+                let account_avatar = auth
+                    .account
+                    .as_ref()
+                    .and_then(|account| account.avatar.clone());
+                self.ensure_account_avatar(account_avatar.as_deref());
+                self.auth.set(auth);
+            }
             Update::PointsBalance(balance) => self.points_balance.set(balance),
             // The segment ring is queried on demand by the detail view.
             Update::Segment { .. } => {}

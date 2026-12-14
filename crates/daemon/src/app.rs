@@ -175,6 +175,9 @@ pub enum JobDone {
     LoginExchangeFinished(Generation, Result<crate::login::Enrollment, String>),
     /// A TV refresh-token exchange finished.
     TvRefreshed(Result<crate::auth::TokenGrant, String>),
+    /// The startup account-avatar backfill finished: the user id it was
+    /// for and the picture's content id, if one resolved.
+    AccountAvatarResolved(u64, Option<String>),
     /// A streak-list read finished.
     StreaksFetched(Result<crate::watchpoints::StreaksData, String>),
     /// One heartbeat attempt finished (transport only; credit reads
@@ -331,6 +334,9 @@ pub struct App {
     /// spawns it on its first pass (spawning in `new` would panic
     /// outside a runtime, and tests construct `App` directly).
     pub(crate) tv_refresh_due: bool,
+    /// The stored account has no avatar id yet; the loop resolves one on
+    /// its first pass, like the startup refresh above.
+    pub(crate) account_avatar_due: bool,
     /// The login state as published, cached for snapshots.
     pub(crate) auth: AuthView,
     /// Runtime watchpoints state (slots, rows, balance); the persisted
@@ -408,6 +414,10 @@ impl App {
         } else {
             ConnHealth::Connecting
         };
+        let account_avatar_due = config
+            .account
+            .as_ref()
+            .is_some_and(|account| account.avatar.is_none());
         let channels: HashMap<u64, ChannelDetail> = HashMap::new();
         let auth = AuthView {
             account: config.account.clone(),
@@ -446,6 +456,7 @@ impl App {
             tv_access: None,
             tv_refreshing: false,
             tv_refresh_due: crate::auth::load_tv_refresh().is_some(),
+            account_avatar_due,
             watchpoints: crate::watchpoints::Watchpoints::default(),
             hermes_authenticated: false,
             auth,
@@ -494,6 +505,10 @@ impl App {
             if self.tv_refresh_due {
                 self.tv_refresh_due = false;
                 self.request_tv_refresh();
+            }
+            if self.account_avatar_due {
+                self.account_avatar_due = false;
+                self.request_account_avatar_backfill();
             }
             self.maybe_reconnect();
             if Instant::now() >= self.update_check_at {
@@ -1052,6 +1067,9 @@ impl App {
             }
             JobDone::TvRefreshed(result) => {
                 self.on_tv_refreshed(result).await;
+            }
+            JobDone::AccountAvatarResolved(user_id, avatar) => {
+                self.on_account_avatar_resolved(user_id, avatar);
             }
             JobDone::StreaksFetched(result) => {
                 self.on_streaks_fetched(result);
