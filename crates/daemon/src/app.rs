@@ -2033,7 +2033,7 @@ mod tests {
                 Rc::new(DownloaderMetrics::new(1)),
                 RegistryOptions {
                     client_id: None,
-                    auth_token: None,
+                    device_id: None,
                     low_latency: true,
                     recording: Recording {
                         output: None,

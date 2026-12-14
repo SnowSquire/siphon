@@ -89,7 +89,10 @@ use crate::variant::withheld_above;
 /// Options shared by every stream the registry creates.
 pub struct Options {
     pub client_id: Option<String>,
-    pub auth_token: Option<String>,
+    /// The stable per-install device id for playback requests. No auth
+    /// token lives here: playback rides the TV access token the app
+    /// loop pushes in via `set_playback_auth`, or stays anonymous.
+    pub device_id: Option<String>,
     pub low_latency: bool,
     /// Recording settings at startup. The live values are on the registry,
     /// because the UI can change them while the daemon runs.
@@ -127,7 +130,11 @@ pub struct Registry {
     arena: Rc<ArenaSet>,
     downloaders: AsyncSender<ToDownloader>,
     client_id: Option<String>,
-    auth_token: Option<String>,
+    /// The current TV access token for user-bound playback, pushed by
+    /// the app loop on enrollment/refresh/logout. `None` is anonymous.
+    playback_token: RefCell<Option<String>>,
+    /// The stable per-install device id for playback requests.
+    playback_device_id: RefCell<Option<String>>,
     low_latency: bool,
     notify: Option<Notifier>,
     keep_runs: bool,
@@ -475,7 +482,7 @@ impl Registry {
     ) -> Self {
         let Options {
             client_id,
-            auth_token,
+            device_id,
             low_latency,
             recording,
             notify,
@@ -486,7 +493,8 @@ impl Registry {
             arena,
             downloaders,
             client_id,
-            auth_token,
+            playback_token: RefCell::new(None),
+            playback_device_id: RefCell::new(device_id),
             low_latency,
             notify,
             keep_runs,
@@ -501,6 +509,39 @@ impl Registry {
             fixture: RefCell::new(None),
             #[cfg(all(test, not(miri)))]
             fixture_consumers: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Pushes the current TV access token (or `None` on logout/revoke):
+    /// enrolled playback is user-bound under the TV client id, anything
+    /// else stays anonymous under the configured web client id. The
+    /// legacy web token is never used here.
+    pub fn set_playback_auth(&self, token: Option<String>) {
+        *self.playback_token.borrow_mut() = token;
+    }
+
+    /// Pushes the stable per-install device id once one exists.
+    pub fn set_device_id(&self, device_id: String) {
+        *self.playback_device_id.borrow_mut() = Some(device_id);
+    }
+
+    /// The `(client_id, auth_token, device_id)` one playback resolve
+    /// should present right now.
+    fn playback_auth(&self) -> (String, Option<String>, String) {
+        let device_id = self.playback_device_id.borrow().clone().unwrap_or_default();
+        match self.playback_token.borrow().clone() {
+            Some(token) => (
+                crate::constants::TV_CLIENT_ID.to_owned(),
+                Some(token),
+                device_id,
+            ),
+            None => (
+                self.client_id
+                    .clone()
+                    .unwrap_or_else(|| crate::constants::DEFAULT_CLIENT_ID.to_owned()),
+                None,
+                device_id,
+            ),
         }
     }
 
@@ -749,10 +790,12 @@ impl Registry {
         };
         let title = row.title.unwrap_or_else(|| login.to_owned());
 
+        let (client_id, auth_token, device_id) = self.playback_auth();
         let resolved = resolve_variants(
             &self.client,
-            self.client_id.as_deref(),
-            self.auth_token.as_deref(),
+            Some(client_id.as_str()),
+            auth_token.as_deref(),
+            &device_id,
             login,
             self.low_latency,
         )
@@ -1826,7 +1869,7 @@ mod tests {
             Rc::new(DownloaderMetrics::new(4)),
             Options {
                 client_id: None,
-                auth_token: None,
+                device_id: None,
                 low_latency: true,
                 recording: Recording {
                     output: None,

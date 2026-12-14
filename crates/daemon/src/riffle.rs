@@ -811,7 +811,7 @@ mod tests {
                 downloader_metrics,
                 RegistryOptions {
                     client_id: None,
-                    auth_token: None,
+                    device_id: None,
                     low_latency: true,
                     recording: crate::registry::Recording {
                         output: Some(dir.clone()),
@@ -1021,7 +1021,7 @@ mod tests {
             downloader_metrics,
             RegistryOptions {
                 client_id: None,
-                auth_token: None,
+                device_id: None,
                 low_latency: true,
                 recording: crate::registry::Recording {
                     output: None,

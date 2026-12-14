@@ -193,6 +193,7 @@ pub async fn fetch_variant_playlist(
     channel: &str,
     client_id: &str,
     auth_token: Option<&str>,
+    device_id: &str,
     low_latency: bool,
 ) -> Result<String, VariantPlaylistError> {
     let body = sonic_rs::to_vec(&sonic_rs::json!({
@@ -213,7 +214,14 @@ pub async fn fetch_variant_playlist(
         }
     }))?;
 
-    let device_id = random_id();
+    // A stable per-install device id when the caller has one (farm
+    // sessions must keep one); an empty one keeps the old per-fetch
+    // random id the CLI paths use.
+    let device_id = if device_id.is_empty() {
+        random_id()
+    } else {
+        device_id.to_owned()
+    };
     let authorization = auth_token.map(|token| format!("OAuth {token}"));
     let mut headers: Vec<(&str, &str)> = vec![("Device-ID", &device_id), ("Client-ID", client_id)];
     if let Some(authorization) = &authorization {
@@ -556,13 +564,21 @@ pub async fn resolve_variants(
     client: &Client,
     client_id: Option<&str>,
     auth_token: Option<&str>,
+    device_id: &str,
     channel: &str,
     low_latency: bool,
 ) -> Result<(Vec<Variant>, u64, Vec<Unavailable>), VariantPlaylistError> {
     let client_id = choose_client_id(client, client_id, auth_token).await?;
 
-    let variant_playlist =
-        fetch_variant_playlist(client, channel, &client_id, auth_token, low_latency).await?;
+    let variant_playlist = fetch_variant_playlist(
+        client,
+        channel,
+        &client_id,
+        auth_token,
+        device_id,
+        low_latency,
+    )
+    .await?;
     let withheld = unavailable_media(&variant_playlist);
 
     let (variants, stream_id) = parse_variant_playlist(&variant_playlist);

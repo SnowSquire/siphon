@@ -174,6 +174,7 @@ impl App {
         self.login_epoch.bump();
         self.login = LoginFlow::Idle;
         self.tv_access = None;
+        self.registry.set_playback_auth(None);
         self.tv_refreshing = false;
         self.auth.login_again = false;
         self.auth.account = None;
@@ -326,7 +327,8 @@ impl App {
                     self.fail_login(format!("could not store the login credential: {error}"));
                     return;
                 }
-                self.tv_access = Some(enrollment.access);
+                self.tv_access = Some(enrollment.access.clone());
+                self.registry.set_playback_auth(Some(enrollment.access));
                 let login = enrollment.account.login.clone();
                 self.config.account = Some(enrollment.account.clone());
                 self.auth.account = Some(enrollment.account);
@@ -384,7 +386,8 @@ impl App {
                         "could not store the rotated TV token: {error}"
                     );
                 }
-                self.tv_access = Some(grant.access_token);
+                self.tv_access = Some(grant.access_token.clone());
+                self.registry.set_playback_auth(Some(grant.access_token));
                 self.auth.login_again = false;
                 self.auth.account.clone_from(&self.config.account);
                 self.publish_auth();
@@ -402,6 +405,7 @@ impl App {
     /// only an explicit logout clears everything.
     pub(crate) async fn mark_login_again(&mut self, reason: &str) {
         self.tv_access = None;
+        self.registry.set_playback_auth(None);
         if self.auth.login_again {
             return;
         }

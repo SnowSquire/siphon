@@ -494,7 +494,11 @@ impl App {
             self.config.device_id = Some(crate::config::generate_device_id());
             self.queue_save();
         }
-        self.config.device_id.clone().unwrap_or_default()
+        let device_id = self.config.device_id.clone().unwrap_or_default();
+        if !device_id.is_empty() {
+            self.registry.set_device_id(device_id.clone());
+        }
+        device_id
     }
 
     /// The per-install client session id, generated on first use.

@@ -463,6 +463,7 @@ async fn resolve_record_variants(
         client,
         cfg.client_id.as_deref(),
         auth_token,
+        "",
         login,
         cfg.low_latency,
     )
@@ -500,6 +501,7 @@ async fn resolve_record_variants(
                     client,
                     cfg.client_id.as_deref(),
                     auth_token,
+                    "",
                     login,
                     cfg.low_latency,
                 )
@@ -638,32 +640,12 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
     // Loaded before the registry because the recording settings live in the
     // persisted config: a `--output` on the command line is a dev override only.
     let config_path = config::default_path(config::APP_ID);
-    let mut config = config::load(&config_path);
-    // The daemon has no `--auth-token`: the token lives in `auth.json`, so no
-    // command line and no startup entry carries a secret.
-    let auth_token = auth::load();
-    // The token's identity is cached in the config so the daemon does not have
-    // to ask Twitch for it on every start; a file that already has it is left
-    // alone, and a failure here only means the id is unknown.
-    if config.account.is_none()
-        && let Some(token) = auth_token.as_deref()
-    {
-        match auth::validate(&client, token).await {
-            Ok(account) => {
-                tracing::info!(
-                    target: "auth",
-                    "token belongs to {} ({})",
-                    account.login,
-                    account.user_id
-                );
-                config.account = Some(account);
-                if let Err(error) = config::save(&config, &config_path).await {
-                    error!(%error, "failed to persist the account");
-                }
-            }
-            Err(error) => tracing::info!(target: "auth", "could not resolve the account: {error}"),
-        }
-    }
+    let config = config::load(&config_path);
+    // No legacy web token at startup: the account in config is the cache
+    // enrollment wrote, and the TV credential refreshes itself from
+    // `auth.json` in the app loop. A stored legacy web token is ignored
+    // by the daemon (the CLI's explicit `--auth-token` flag still works
+    // for ad-hoc record/play runs).
     // Unbounded by design: every producer is a job already in flight (one
     // connect, one baseline, one save or update at a time, one timeout per
     // subscription, one avatar per channel), and the app loop drains this on
@@ -677,7 +659,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         Rc::clone(&downloader_metrics),
         RegistryOptions {
             client_id: cfg.client_id.clone(),
-            auth_token: auth_token.clone(),
+            device_id: config.device_id.clone(),
             low_latency: cfg.low_latency,
             recording: RegistryRecording {
                 output: args
