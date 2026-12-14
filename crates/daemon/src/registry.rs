@@ -316,7 +316,11 @@ impl StreamRuntime {
         let slot = self.registration.borrow().clone()?;
         let wake = ConsumerWake::new();
         self.wakes.register(&wake);
-        Some(LaneConsumer { slot, wake })
+        Some(LaneConsumer {
+            slot,
+            wake,
+            reader_wake: Rc::clone(&self.reader_wake),
+        })
     }
 
     fn stop(&self) {

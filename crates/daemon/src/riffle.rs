@@ -391,7 +391,8 @@ impl Conn {
     /// used.
     pub fn push(&self, message: &ServerMessage) -> bool {
         let mut out = self.out.borrow_mut();
-        if codec::encode(message, &mut out).is_err() {
+        if let Err(error) = codec::encode(message, &mut out) {
+            tracing::warn!(target: "rpc", "encode: {error}");
             return false;
         }
         out.len() <= MAX_OUT
@@ -1279,6 +1280,29 @@ mod tests {
 
             // One HLS segment, as the scheduler would have spooled it.
             let arena = Rc::new(ArenaSet::new());
+            // Collect from before the segment is fed: the producer may send
+            // the whole segment the moment it lands, and datagrams the
+            // client is not yet receiving are dropped by the carrier.
+            let datagrams = client.datagrams().expect("a datagram channel");
+            let budget = datagrams.max_size().expect("a negotiated budget");
+            let (done_tx, done_rx) = kanal::bounded(1);
+            let collector_datagrams = datagrams.clone();
+            compio::runtime::spawn(async move {
+                let datagrams = collector_datagrams;
+                let mut received = Vec::new();
+                while let Ok(Some(datagram)) =
+                    compio::time::timeout(Duration::from_millis(300), datagrams.recv()).await
+                {
+                    received.push(datagram);
+                }
+                let _ = done_tx.send(received);
+            })
+            .detach();
+            // Let the collector park in recv before the producer can blast:
+            // datagrams that land before the first poll can be dropped by
+            // the carrier's receive buffer.
+            compio::time::sleep(Duration::from_millis(50)).await;
+
             daemon
                 .fixture
                 .fixture
@@ -1298,17 +1322,11 @@ mod tests {
                     )))
                     .expect("fixture segment");
             };
+            let _ = &send;
 
-            // Collect until the lane goes quiet; the whole segment is inside
-            // the client's buffer, so the producer sends all of it.
-            let datagrams = client.datagrams().expect("a datagram channel");
-            let budget = datagrams.max_size().expect("a negotiated budget");
-            let mut received = Vec::new();
-            while let Ok(Some(datagram)) =
-                compio::time::timeout(Duration::from_millis(300), datagrams.recv()).await
-            {
-                received.push(datagram);
-            }
+            // Until the lane goes quiet; the whole segment is inside the
+            // client's buffer, so the producer sends all of it.
+            let received = done_rx.to_async().recv().await.expect("collector finished");
             assert!(
                 received.len() > 1,
                 "a 2 s segment is many datagrams, got {}",

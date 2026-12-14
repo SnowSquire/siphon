@@ -231,9 +231,13 @@ impl Carrier {
         }
     }
 
-    fn send(&self, datagram: &[u8]) -> Carried {
+    async fn send(&self, datagram: &[u8]) -> Carried {
         match self {
-            Self::Datagrams(datagrams) => match datagrams.send(datagram) {
+            // Wait for send-buffer space rather than letting quinn discard
+            // the oldest queued datagrams: a segment burst is far larger
+            // than the buffer, and the dropped head of the burst is exactly
+            // the keyframe the client needs first.
+            Self::Datagrams(datagrams) => match datagrams.send_wait(datagram).await {
                 Ok(()) => Carried::Queued,
                 Err(error) => {
                     debug!(%error, "media: datagram not queued");
@@ -391,7 +395,7 @@ impl Sink for MediaSender {
 /// the queue, so a priority is never reordered and nothing is dropped to make
 /// room. `true` means at least one frame left, so a producer waiting for space
 /// may now have it.
-fn send_priority(
+async fn send_priority(
     carrier: &Carrier,
     pool: &DatagramPool,
     stats: &MediaStats,
@@ -408,7 +412,7 @@ fn send_priority(
                 Ok(None) | Err(_) => break,
             }
         };
-        match carrier.send(&buffer) {
+        match carrier.send(&buffer).await {
             Carried::Queued => {
                 pool.give(buffer);
                 sent = true;
@@ -441,34 +445,32 @@ async fn run(
     let mut held_high: Option<Vec<u8>> = None;
     let mut held_low: Option<Vec<u8>> = None;
     loop {
-        let open = poll_fn(|context| {
-            let sent = send_priority(&carrier, &pool, &stats, &mut held_high, &high)
-                | send_priority(&carrier, &pool, &stats, &mut held_low, &low);
-            if sent {
-                // Room was freed: every producer waiting for it may go on.
-                space.wake_all();
-                carrier.notify();
-            }
-            if high.is_closed() && low.is_closed() {
-                return Poll::Ready(false);
-            }
+        let sent = send_priority(&carrier, &pool, &stats, &mut held_high, &high).await
+            | send_priority(&carrier, &pool, &stats, &mut held_low, &low).await;
+        if sent {
+            // Room was freed: every producer waiting for it may go on.
+            space.wake_all();
+            carrier.notify();
+        }
+        if high.is_closed() && low.is_closed() {
+            // Everything queued has been sent and nothing can be offered again.
+            return;
+        }
+        // Park until an offer or a resume wakes us. The queue is the latch:
+        // a datagram offered between the drain above and the park is still
+        // in it, so this second look is what closes the race. The waker
+        // only saves a poll.
+        poll_fn(|context| {
             queued.park(context);
-            // The queue is the latch: a datagram offered between the drain
-            // above and the park is still in it, so this second look is what
-            // closes the race. The waker only saves a poll.
             let pending = (held_high.is_none() && !high.is_empty())
                 || (held_low.is_none() && !low.is_empty());
             if pending {
-                Poll::Ready(true)
+                Poll::Ready(())
             } else {
                 Poll::Pending
             }
         })
         .await;
-        if !open {
-            // Everything queued has been sent and nothing can be offered again.
-            return;
-        }
     }
 }
 
@@ -479,6 +481,12 @@ pub struct LaneConsumer {
     /// The wake this lane's spool reads park on. It has to be one of the
     /// pipeline's, because that is the set a publisher wakes.
     pub wake: Rc<ConsumerWake>,
+    /// The wake a parked scheduler parks on. Registering must signal it:
+    /// a producer that paused, deregistered and re-registers is exactly
+    /// the reader a parked scheduler is waiting for, and nothing else
+    /// ever wakes it (the disk consumer does not pause, which is why this
+    /// only bites watch-only pipelines).
+    pub reader_wake: Rc<ConsumerWake>,
 }
 
 /// A lane's input: the segment messages the scheduler dispatches to it.
@@ -489,6 +497,8 @@ pub struct LaneConsumer {
 struct SegmentStream {
     /// The pipeline's registration channel, for (re-)registering.
     slot: kanal::Sender<ConsumerRegistration>,
+    /// The parked scheduler's wake (see `LaneConsumer::reader_wake`).
+    reader_wake: Rc<ConsumerWake>,
     /// Our end of the current registration. Closing it is what makes the
     /// scheduler drop us and what wakes a parked `recv`.
     tx: kanal::Sender<SegmentMessage>,
@@ -498,7 +508,11 @@ struct SegmentStream {
 impl SegmentStream {
     /// Registers a consumer. `backlog` replays the pipeline's retained window
     /// first, which is what a lane that is behind the edge needs.
-    fn register(slot: kanal::Sender<ConsumerRegistration>, backlog: bool) -> Option<Self> {
+    fn register(
+        slot: kanal::Sender<ConsumerRegistration>,
+        backlog: bool,
+        reader_wake: &Rc<ConsumerWake>,
+    ) -> Option<Self> {
         let (tx, rx) = kanal::bounded(crate::constants::MAX_CONSUMER_LAG);
         let registration = ConsumerRegistration {
             tx: tx.clone(),
@@ -509,8 +523,13 @@ impl SegmentStream {
             lossy: true,
         };
         slot.send(registration).ok()?;
+        // A scheduler parked for want of a reader is waiting on this wake
+        // (and on nothing else): the registration alone sits in its
+        // channel until something signals. See `LaneConsumer::reader_wake`.
+        reader_wake.wake();
         Some(Self {
             slot,
+            reader_wake: Rc::clone(reader_wake),
             tx,
             messages: rx.to_async(),
         })
@@ -519,7 +538,7 @@ impl SegmentStream {
     /// Registers again after a pause. A paused lane is behind by construction,
     /// so it replays the window: that is where the segment it needs next is.
     fn reregister(&mut self) {
-        match Self::register(self.slot.clone(), true) {
+        match Self::register(self.slot.clone(), true, &self.reader_wake) {
             Some(next) => *self = next,
             // The pipeline is gone; nothing will ever be dispatched again. The
             // closed channel is what ends the producer.
@@ -703,8 +722,19 @@ pub struct LaneProducer<S: Sink> {
     /// re-sends even an unchanged config: the re-send is the client's cue
     /// to flush and reopen.
     sent_config: Option<StreamConfig>,
+    /// Whether the playhead estimate has been anchored to the broadcast
+    /// timeline. A seek-at-open anchors it in `app` (the GOP keyframe);
+    /// a live open anchors it at the first access unit (see `feed_units`).
+    live_anchored: bool,
     /// A seek's start, until the segment that holds its keyframe arrives.
     start: Option<Start>,
+    /// Per track, the last `(segment sequence, index within the segment)`
+    /// this producer sent or deliberately dropped. Replay dedup must key on
+    /// demux order, not on the scalar-max pts the handle keeps for buffer
+    /// accounting: video access units arrive in decode order, whose pts are
+    /// non-monotonic (B-frames), so a pts frontier falsely skips every
+    /// B-frame behind a later P-frame's pts.
+    sent_through: [Option<(u64, u64)>; 2],
 
     packer: Packer,
     /// One segment's bytes, reused.
@@ -743,7 +773,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // starting segment may be older still.
         let start = handle.take_start();
         let backlog = start.is_some() || !handle.at_edge(Instant::now());
-        let stream = SegmentStream::register(consumer.slot, backlog)?;
+        let stream = SegmentStream::register(consumer.slot, backlog, &consumer.reader_wake)?;
         let control = stream.control();
         let (stop_tx, stop_rx) = kanal::bounded(1);
         let budget = sink.budget();
@@ -759,7 +789,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
             demux: Demux::default(),
             config,
             sent_config: None,
+            live_anchored: false,
             start,
+            sent_through: [None, None],
             packer: Packer::for_lane(lane_id, lane.wrapping_mul(LANE_ID_SPAN), budget),
             segment: Vec::new(),
             scratch: Vec::new(),
@@ -798,6 +830,30 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     } else {
                         None
                     };
+                    if align.is_some() {
+                        // A seek replays from its keyframe: units sent
+                        // before the seek must go again, so the dedup
+                        // frontier does not carry across it.
+                        self.sent_through = [None, None];
+                    }
+                    // A pause/resume replay reaches back to the window's
+                    // oldest segment, most of which this producer already
+                    // sent. Demuxing those again is the dominant cost of a
+                    // resume cycle (measured: ~70% duty cycle), so skip
+                    // whole segments behind the frontier both tracks have
+                    // sent through. The frontier segment itself is still
+                    // demuxed (its tail is unsent) and per-unit dedup in
+                    // `feed_units` skips what already went.
+                    let resume_seq = match (
+                        self.sent_through[0].map(|(seq, _)| seq),
+                        self.sent_through[1].map(|(seq, _)| seq),
+                    ) {
+                        (Some(v), Some(a)) => Some(v.min(a)),
+                        _ => None,
+                    };
+                    if resume_seq.is_some_and(|seq| segment.meta.sequence < seq) {
+                        continue;
+                    }
                     if !self.feed(segment, align).await {
                         break;
                     }
@@ -809,6 +865,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     // it comes back identical.
                     self.demux.reset();
                     self.sent_config = None;
+                    self.sent_through = [None, None];
                 }
                 // A prefetch pointer, an ad marker and a control-plane seek
                 // carry no media this producer owns.
@@ -915,7 +972,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // The iterator borrows the source, which is out of `self` for exactly
         // this reason: packing needs `self` mutably.
         let outcome = self
-            .feed_units(source.access_units(), meta.start_ms.get(), align)
+            .feed_units(
+                source.access_units(),
+                meta.sequence,
+                meta.start_ms.get(),
+                align,
+            )
             .await;
         self.demux.restore(source);
         match outcome {
@@ -932,10 +994,17 @@ impl<S: Sink + 'static> LaneProducer<S> {
     async fn feed_units(
         &mut self,
         units: AccessUnits<'_>,
+        sequence: u64,
         segment_ms: u64,
         align: Option<u64>,
     ) -> Outcome {
+        let (mut seen_v, mut seen_a) = (0u64, 0u64);
         for unit in units {
+            if unit.track == Track::Video {
+                seen_v += 1;
+            } else {
+                seen_a += 1;
+            }
             if self.stream.is_closed() {
                 return Outcome::Closed;
             }
@@ -943,6 +1012,35 @@ impl<S: Sink + 'static> LaneProducer<S> {
             // the whole track, and the units before the keyframe are still part
             // of the segment's clock.
             let media_ms = self.anchor(unit, segment_ms);
+            if !self.live_anchored {
+                self.live_anchored = true;
+                // Only when the estimate is still unanchored: a lane the
+                // app already placed (positioned open) must not have its
+                // playhead reset to this segment's first unit.
+                let unanchored = self
+                    .handle
+                    .playback()
+                    .is_none_or(|playback| playback.position_ms() == 0);
+                if align.is_none() && self.start.is_none() && unanchored {
+                    // A live open: the estimate was anchored at attach time
+                    // to the pipeline position then — zero when this very
+                    // open spawned the pipeline and nothing had published
+                    // yet. The first access unit's own broadcast time is
+                    // the anchor the push rule needs; without it the lane
+                    // sits Paused until wall-clock playhead catches up
+                    // with a broadcast that may be an hour in. (A seek
+                    // open anchors in `app`, at its keyframe.)
+                    tracing::info!(target: "media", sequence, media_ms, segment_ms, "live anchor set at first access unit");
+                    self.handle.begin_at(
+                        Start {
+                            sequence,
+                            pts_ms: media_ms,
+                        },
+                        Some(segment_ms),
+                        Instant::now(),
+                    );
+                }
+            }
             // A seek starts at the located keyframe. What precedes it is the
             // part of the broadcast the client discards, so it is never sent —
             // and it is not loss, so it is not counted as a drop.
@@ -959,12 +1057,36 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 return Outcome::Paused;
             }
             // A replayed window starts with what this lane already has.
-            if self.handle.already_sent(unit.track, media_ms) {
+            // Dedup keys on demux order — (segment, per-track index) —
+            // because video pts are non-monotonic in decode order and a
+            // scalar pts frontier would skip B-frames behind a P-frame.
+            // Until this producer has sent anything on a track (a fresh
+            // producer on a lane a previous one served), the handle's pts
+            // frontier is the only record; it can only over-skip within
+            // the first segment it serves.
+            let slot = match unit.track {
+                Track::Video => 0,
+                Track::Audio => 1,
+            };
+            let idx = if unit.track == Track::Video {
+                seen_v - 1
+            } else {
+                seen_a - 1
+            };
+            let already = match self.sent_through[slot] {
+                Some((seq, through)) => sequence < seq || (sequence == seq && idx <= through),
+                None => self.handle.already_sent(unit.track, media_ms),
+            };
+            if already {
                 continue;
             }
             // An access unit the playhead has passed is superseded whole.
             if self.handle.superseded(media_ms, now) {
                 self.handle.note_drop(unit.track, now);
+                // Deliberately dropped for good (the playhead never goes
+                // back): advance the frontier so replays skip it by index
+                // instead of re-counting it as superseded every cycle.
+                self.sent_through[slot] = Some((sequence, idx));
                 continue;
             }
 
@@ -994,6 +1116,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 }
             }
             self.handle.note_sent(unit.track, media_ms);
+            self.sent_through[slot] = Some((sequence, idx));
         }
         Outcome::Done
     }
@@ -1028,12 +1151,19 @@ impl<S: Sink + 'static> LaneProducer<S> {
     /// reading.
     async fn pause(&mut self) {
         self.stream.close_registration();
+        // Resume only once the buffer has drained a margin below full.
+        // Resuming at the exact threshold replays the retained window to
+        // send a handful of units, pauses again, and repeats — measured
+        // at ~1 AU per replay cycle. The margin amortizes the replay
+        // over seconds of media.
+        let buffer = u64::from(self.handle.buffer_ms());
+        let resume_below = buffer.saturating_sub((buffer / 4).min(2_000));
         loop {
             let now = Instant::now();
-            if self.handle.may_send(now) {
+            if self.handle.buffered_ahead_ms(now) < resume_below {
                 break;
             }
-            let sleep = compio::time::sleep(self.pause_for(now)).fuse();
+            let sleep = compio::time::sleep(self.pause_for(now, resume_below)).fuse();
             let stop = self.stop.recv().fuse();
             pin_mut!(sleep, stop);
             match select(sleep, stop).await {
@@ -1045,13 +1175,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
     }
 
     /// How long the playhead needs to advance before one more access unit fits.
-    fn pause_for(&self, now: Instant) -> Duration {
+    fn pause_for(&self, now: Instant, resume_below: u64) -> Duration {
         let ahead = self.handle.buffered_ahead_ms(now);
-        let buffer = u64::from(self.handle.buffer_ms());
         // The playhead advances by wall clock, so this is a deadline and not a
         // guess: the buffer is a duration of media and the rate is how fast the
         // client consumes it.
-        let needed = ahead.saturating_sub(buffer).saturating_add(1);
+        let needed = ahead.saturating_sub(resume_below).saturating_add(1);
         let rate = self
             .handle
             .playback()
@@ -1263,6 +1392,7 @@ mod tests {
             let consumer = LaneConsumer {
                 slot: slot.clone(),
                 wake: ConsumerWake::new(),
+                reader_wake: ConsumerWake::new(),
             };
             let collector = Collector::with_budget(budget);
             let config_out: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1349,6 +1479,7 @@ mod tests {
             let consumer = LaneConsumer {
                 slot: self.slot.clone(),
                 wake: ConsumerWake::new(),
+                reader_wake: ConsumerWake::new(),
             };
             let config = ConfigSink::new(
                 Rc::clone(&self.config_out),
@@ -1392,6 +1523,23 @@ mod tests {
 
     fn ts_fixture() -> Option<Vec<u8>> {
         fixture("servermock/live/000000.ts").map(|path| std::fs::read(path).expect("fixture"))
+    }
+
+    /// Registering signals the reader wake: a scheduler parked for want
+    /// of a consumer waits on that wake and on nothing else, so a
+    /// producer re-registering after a pause would sit in its channel
+    /// forever without it (watch-only pipelines park; recording ones
+    /// never do, because the disk consumer never deregisters).
+    #[test]
+    fn registering_wakes_a_parked_scheduler() {
+        let (slot, _registrations) = kanal::unbounded();
+        let reader_wake = ConsumerWake::new();
+        let stream = SegmentStream::register(slot, true, &reader_wake).expect("registers");
+        assert!(
+            reader_wake.take_signal(),
+            "the registration signalled the parked scheduler"
+        );
+        drop(stream);
     }
 
     /// The priority rule: audio is never demoted, and an edge lane's video
@@ -1511,7 +1659,12 @@ mod tests {
             assert_eq!(video.codec, VideoCodec::H264);
             assert_eq!(video.timescale, 90_000);
             assert!(video.width > 0 && video.height > 0);
-            assert!(config.audio.is_some(), "and its AAC configuration");
+            let audio = config.audio.as_ref().expect("and its AAC configuration");
+            assert_eq!(
+                audio.timescale, 90_000,
+                "TS packet timestamps are 90 kHz ticks"
+            );
+            assert!(audio.sample_rate > 0);
 
             // A second segment proves nothing new, so sends nothing.
             harness.segment_at(&bytes, 2, 2_000);
@@ -1524,6 +1677,45 @@ mod tests {
             harness.segment_at(&bytes, 3, 4_000);
             until(|| harness.sent_configs().len() == 2).await;
             assert_eq!(harness.sent_configs()[1].1, *config);
+            harness.stop();
+        });
+    }
+
+    /// A live open whose estimate anchored at zero (the pipeline was
+    /// spawned by the open itself, nothing published yet) must re-anchor
+    /// at the first access unit — otherwise the push rule reads the whole
+    /// broadcast as already-sent buffer and the lane sits Paused until
+    /// wall-clock playhead catches up with the broadcast timeline.
+    #[test]
+    fn a_live_open_anchors_at_the_first_access_unit() {
+        let Some(bytes) = ts_fixture() else {
+            println!("captures/ is absent; skipping the live-anchor test");
+            return;
+        };
+        let runtime = compio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            // The estimate starts at zero; the segment is a minute into
+            // the broadcast.
+            let mut harness = Harness::new(0, 1.0, 30_000, 1_182);
+            harness.segment_at(&bytes, 7, 60_000);
+            let handle = harness.handle();
+            until(|| harness.collector.count() > 0).await;
+            compio::time::sleep(Duration::from_millis(100)).await;
+            let now = Instant::now();
+            assert!(
+                handle.playhead_ms(now) >= 59_000,
+                "playhead anchored near the segment, got {}",
+                handle.playhead_ms(now)
+            );
+            let view = harness
+                .lanes
+                .view(&StreamKey::new(1, None), now, 0)
+                .expect("lane");
+            assert_eq!(
+                view.state,
+                siphon_shared::riffle::LaneState::Attached,
+                "feeding, not paused a broadcast behind"
+            );
             harness.stop();
         });
     }

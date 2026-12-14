@@ -58,14 +58,170 @@ impl H264Params {
         extradata.push(1);
         extradata.extend_from_slice(&u16::try_from(pps.len()).ok()?.to_be_bytes());
         extradata.extend_from_slice(pps);
+        let (width, height) = sps_dimensions(sps);
         Some(VideoConfig {
             codec: VideoCodec::H264,
             extradata,
             timescale,
-            // The decoder derives the size from the SPS; the playlist does not
-            // carry it here.
-            width: 0,
-            height: 0,
+            width,
+            height,
+        })
+    }
+}
+
+/// The picture size an SPS declares, `(width, height)` after cropping —
+/// or `(0, 0)` when it does not parse. A truncated or exotic SPS must not
+/// fail the config: the decoder derives the size from the SPS itself at
+/// open, so the fallback is a display hint lost, not a picture lost.
+fn sps_dimensions(sps: &[u8]) -> (u32, u32) {
+    // RBSP: emulation-prevention bytes (`00 00 03` → `00 00`) removed.
+    let mut rbsp: Vec<u8> = Vec::with_capacity(sps.len());
+    let mut zeros = 0u32;
+    for &byte in sps {
+        if zeros >= 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    let mut bits = BitReader {
+        bytes: &rbsp,
+        pos: 0,
+    };
+    let parse = |bits: &mut BitReader<'_>| -> Option<(u32, u32)> {
+        bits.bits(8)?; // NAL header
+        let profile = bits.bits(8)?;
+        bits.bits(8)?; // constraint flags
+        bits.bits(8)?; // level_idc
+        bits.ue()?; // sps_id
+        let mut chroma = 1u32;
+        if matches!(
+            profile,
+            100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+        ) {
+            chroma = bits.ue()?;
+            if chroma == 3 {
+                bits.bits(1)?;
+            }
+            bits.ue()?; // bit_depth_luma_minus8
+            bits.ue()?; // bit_depth_chroma_minus8
+            bits.bits(1)?; // qpprime_y_zero_transform_bypass_flag
+            if bits.bits(1)? == 1 {
+                // seq_scaling_matrix_present: walk the lists to skip them.
+                let count = if chroma == 3 { 12 } else { 8 };
+                for index in 0..count {
+                    if bits.bits(1)? == 1 {
+                        skip_scaling_list(bits, if index < 6 { 16 } else { 64 })?;
+                    }
+                }
+            }
+        }
+        bits.ue()?; // log2_max_frame_num_minus4
+        match bits.ue()? {
+            0 => {
+                bits.ue()?;
+            }
+            1 => {
+                bits.bits(1)?;
+                bits.se()?;
+                bits.se()?;
+                for _ in 0..bits.ue()? {
+                    bits.se()?;
+                }
+            }
+            _ => {}
+        }
+        bits.ue()?; // max_num_ref_frames
+        bits.bits(1)?; // gaps_in_frame_num_value_allowed_flag
+        let width_mbs = u64::from(bits.ue()?) + 1;
+        let height_map = u64::from(bits.ue()?) + 1;
+        let frame_mbs_only = bits.bits(1)?;
+        if frame_mbs_only == 0 {
+            bits.bits(1)?; // mb_adaptive_frame_field_flag
+        }
+        bits.bits(1)?; // direct_8x8_inference_flag
+        let (crop_left, crop_right, crop_top, crop_bottom) = if bits.bits(1)? == 1 {
+            (bits.ue()?, bits.ue()?, bits.ue()?, bits.ue()?)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let (sub_width, sub_height) = match chroma {
+            2 => (2u64, 1u64),
+            3 => (1, 1),
+            _ => (2, 2),
+        };
+        let width = width_mbs
+            .saturating_mul(16)
+            .saturating_sub(u64::from(crop_left + crop_right) * sub_width);
+        let lines = if frame_mbs_only == 1 { 1 } else { 2 };
+        let height = (lines * height_map * 16)
+            .saturating_sub(u64::from(crop_top + crop_bottom) * sub_height * lines);
+        Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
+    };
+    parse(&mut bits).unwrap_or((0, 0))
+}
+
+/// `seq_scaling_list` skipping (ITU-T H.264 §7.3.2.1.1.1): delta-scale
+/// Exp-Golomb values whose count depends on the running scale, so the
+/// walk itself is the parse.
+fn skip_scaling_list(bits: &mut BitReader<'_>, size: u32) -> Option<()> {
+    let (mut last_scale, mut next_scale) = (8i32, 8i32);
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = bits.se()?;
+            next_scale = (last_scale + delta + 256).rem_euclid(256);
+        }
+        last_scale = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
+    }
+    Some(())
+}
+
+/// MSB-first bit reader with Exp-Golomb decoding, over one NAL's RBSP.
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    /// Bit position from the start.
+    pos: usize,
+}
+
+impl BitReader<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        self.bits(1)
+    }
+
+    fn bits(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            let byte = *self.bytes.get(self.pos / 8)?;
+            let shift = 7 - (self.pos % 8);
+            value = (value << 1) | u32::from((byte >> shift) & 1);
+            self.pos += 1;
+        }
+        Some(value)
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0u32;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let suffix = if zeros == 0 { 0 } else { self.bits(zeros)? };
+        Some((1u32 << zeros) - 1 + suffix)
+    }
+
+    fn se(&mut self) -> Option<i32> {
+        let code = i32::try_from(self.ue()?).ok()?;
+        Some(if code % 2 == 0 {
+            -(code / 2)
+        } else {
+            (code + 1) / 2
         })
     }
 }
@@ -304,6 +460,15 @@ mod tests {
         let mut nals = Vec::new();
         assert!(split_annex_b(&au, &mut nals, 100));
         assert_eq!(nals, vec![(103, 105)]);
+    }
+
+    /// A truncated or empty SPS yields no dimensions rather than a
+    /// panic or a wrong size: the decoder still opens from the SPS.
+    #[test]
+    fn a_short_sps_has_no_dimensions() {
+        assert_eq!(sps_dimensions(&[]), (0, 0));
+        assert_eq!(sps_dimensions(&[0x67]), (0, 0));
+        assert_eq!(sps_dimensions(&[0x67, 0x64, 0x00, 0x1f, 0xac]), (0, 0));
     }
 
     #[test]

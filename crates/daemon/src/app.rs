@@ -1489,7 +1489,16 @@ impl App {
         } else {
             (self.registry.place(&key), None)
         };
-        let target_ms = position_of(playback.position, place);
+        let current_ms = conn
+            .lanes
+            .handle(&key)
+            .map(|handle| handle.playhead_ms(now));
+        let buffer_ms = u64::from(
+            playback
+                .buffer_ms
+                .clamp(crate::lane::MIN_BUFFER_MS, crate::lane::MAX_BUFFER_MS),
+        );
+        let target_ms = position_of(playback.position, place, current_ms, buffer_ms);
         let point = match playback.position {
             PlaybackPosition::Live => None,
             PlaybackPosition::Absolute { .. } => self.registry.seek_point(&key, target_ms).await,
@@ -1570,8 +1579,35 @@ impl App {
         }
         let now = Instant::now();
         let place = self.registry.place(key);
-        let position_ms = position_of(playback.position, place);
+        let current_ms = conn.lanes.handle(key).map(|handle| handle.playhead_ms(now));
+        let buffer_ms = u64::from(
+            playback
+                .buffer_ms
+                .clamp(crate::lane::MIN_BUFFER_MS, crate::lane::MAX_BUFFER_MS),
+        );
+        let position_ms = position_of(playback.position, place, current_ms, buffer_ms);
         let live_edge_ms = place.map(|place| place.position_ms);
+        let (dropped_video, dropped_audio, sent_ms, ahead_ms) =
+            conn.lanes.handle(key).map_or((0, 0, 0, 0), |handle| {
+                (
+                    handle.dropped_video(),
+                    handle.dropped_audio(),
+                    handle.sent_ms(),
+                    handle.buffered_ahead_ms(now),
+                )
+            });
+        tracing::debug!(
+            target: "media",
+            channel = key.channel,
+            position_ms,
+            live_edge_ms,
+            dropped_video,
+            dropped_audio,
+            sent_ms,
+            ahead_ms,
+            media_failed = conn.stats(now).lost,
+            "stream update"
+        );
         conn.lanes.open(
             key.clone(),
             playback,
@@ -1627,7 +1663,8 @@ impl App {
         };
         let now = Instant::now();
         let place = self.registry.place(key);
-        let target_ms = position_of(target, place);
+        // A seek to live means the edge itself, not a buffer behind it.
+        let target_ms = position_of(target, place, None, 0);
         // A pipeline that retains nothing yet has no keyframe to name. The
         // answer is where it will start, and it is a clamp: the target was not
         // honored as asked.
@@ -2157,10 +2194,39 @@ impl App {
 /// The position a lane is at from what it reported.
 ///
 /// `Live` is the pipeline's edge at that moment: the client cannot name a
-/// number it does not have, so the daemon resolves it.
-fn position_of(position: PlaybackPosition, place: Option<LanePlace>) -> u64 {
+/// number it does not have, so the daemon resolves it. When the pipeline
+/// has no place yet — nothing published, or parked with its window
+/// dropped while this lane's producer is paused — `Live` keeps the
+/// lane's current estimate instead of zeroing it: zero would strand the
+/// producer Paused against a playhead that then takes the whole
+/// broadcast to catch up. (A producer anchoring at its first access unit
+/// is what establishes the estimate a cold open starts from.)
+fn position_of(
+    position: PlaybackPosition,
+    place: Option<LanePlace>,
+    current_ms: Option<u64>,
+    buffer_ms: u64,
+) -> u64 {
     match position {
-        PlaybackPosition::Live => place.map_or(0, |place| place.position_ms),
+        // A live client consumes from the tail of its buffer, not at the
+        // edge: anchoring at the edge itself makes every heartbeat jump
+        // the playhead to the newest segment end, past access units the
+        // producer has not sent yet — which then read as superseded and
+        // drop whole (measured: 540 video AUs at the first heartbeat).
+        // Anchoring one buffer behind the edge keeps the estimate
+        // continuous while the push rule still forwards on arrival.
+        PlaybackPosition::Live => match place {
+            Some(place) if place.position_ms > 0 => place
+                .position_ms
+                .saturating_sub(buffer_ms)
+                // Never move the estimate backward: the window's edge can
+                // lag what the producer already sent (segments dispatch
+                // to consumers before the window publishes them), and a
+                // backward re-anchor balloons `ahead` and pauses the
+                // producer for the whole regression (measured: 20 s).
+                .max(current_ms.unwrap_or(0)),
+            _ => current_ms.unwrap_or(0),
+        },
         PlaybackPosition::Absolute { pts_ms } => pts_ms,
     }
 }
@@ -2372,6 +2438,63 @@ mod tests {
             "dismiss must publish Error(None): {pending:?}"
         );
         assert!(app.error.is_none());
+    }
+
+    /// A `Live` report against a pipeline with no place yet (parked, its
+    /// window dropped) keeps the lane's current estimate instead of
+    /// zeroing it — zero strands the producer Paused (see `position_of`).
+    #[test]
+    fn a_live_report_without_a_place_keeps_the_current_estimate() {
+        let place = |position_ms: u64| {
+            Some(LanePlace {
+                position_ms,
+                window_start_ms: 0,
+                sequence: 0,
+            })
+        };
+        assert_eq!(
+            position_of(PlaybackPosition::Live, place(0), Some(131_461), 0),
+            131_461
+        );
+        // A live report anchors one buffer behind the edge, so a heartbeat
+        // re-anchor cannot jump the playhead past unsent access units.
+        assert_eq!(
+            position_of(
+                PlaybackPosition::Live,
+                place(200_000),
+                Some(131_461),
+                10_000
+            ),
+            190_000
+        );
+        assert_eq!(
+            position_of(PlaybackPosition::Live, place(200_000), Some(131_461), 0),
+            200_000
+        );
+        // A lagging window edge never pulls the estimate backward.
+        assert_eq!(
+            position_of(
+                PlaybackPosition::Live,
+                place(200_000),
+                Some(195_000),
+                10_000
+            ),
+            195_000
+        );
+        assert_eq!(
+            position_of(PlaybackPosition::Live, None, Some(131_461), 0),
+            131_461
+        );
+        assert_eq!(position_of(PlaybackPosition::Live, None, None, 0), 0);
+        assert_eq!(
+            position_of(
+                PlaybackPosition::Absolute { pts_ms: 42 },
+                place(0),
+                Some(131_461),
+                999
+            ),
+            42
+        );
     }
 
     /// Lanes are per connection, so the snapshot is built from the asking

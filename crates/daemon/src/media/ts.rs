@@ -141,7 +141,16 @@ impl TsDemuxer {
     pub fn stream_config(&self) -> StreamConfig {
         StreamConfig {
             video: self.h264.video_config(TS_TIMESCALE),
-            audio: self.audio_config.clone(),
+            // This demuxer's packet timestamps are TS ticks (90 kHz),
+            // not AAC sample counts, so the wire timescale must say so.
+            // The AAC parser reports the sample rate in this field,
+            // which is the track timescale only for fMP4 (mdhd) sources;
+            // sending it verbatim inflated the client's audio clock by
+            // 90000/sample_rate and every video frame read as late.
+            audio: self.audio_config.clone().map(|mut config| {
+                config.timescale = TS_TIMESCALE;
+                config
+            }),
         }
     }
 
