@@ -111,8 +111,8 @@ mint, prompt for, or depend on it.
   `status` field) succeeded on caedrel and notdianalim, +50 each, no
   integrity token. A real Drop claim under the TV token is still the
   outstanding acceptance test (see Testing).
-- **Device id:** one stable `X-Device-Id` per install, stored in the points
-  state file and sent on every authed GQL request and every playback-token
+- **Device id:** one stable `X-Device-Id` per install, stored in daemon
+  config (persistence below) and sent on every authed GQL request and every playback-token
   request of a farm session. (Today `variant.rs` generates a random device
   id per fetch; that is fine for anonymous playback but farm sessions must
   keep one per session, and the heartbeat must use the configured one.)
@@ -171,23 +171,30 @@ hash already exists in-tree:
   `ChannelDetail.live`/`stream_id` before farming it. `expiresAt` was empty
   on every streak in the reference account sample, due or not — do not build
   deadlines on it; due-ness is the filter.
-- Spade telemetry. Primary: direct POST to the `spade.twitch.tv/track` URL
-  scraped from the channel page's settings script (base64 JSON array, no
-  compression dependency — the daemon has no gzip today), the path the vendor
-  miner and Cyex use. Fallback if that stops crediting: GQL `SendEvents`
-  with `input {data, repository: "twilight", encoding: "GZIP_B64"}`
-  (gzipped base64; needs a flate2 decision) — the path the spike proved and
-  the TS CLI uses. Either way the event needs `player: "site"`, `user_id`,
+- Spade telemetry — the client path, and the only one. GQL mutation
+  `SendEvents($input: SendSpadeEventsInput!) { sendSpadeEvents(input: $input) { statusCode } }`
+  (verified in the twilight bundle: operation `SendEvents`, field
+  `sendSpadeEvents`, input type `SendSpadeEventsInput` — there is no
+  operation named `SendSpadeEvents`, and no persisted hash, raw query text
+  only) with `input {data, repository: "twilight", encoding: "GZIP_B64"}`.
+  `data` is gzip→base64 of `[{event: "minute-watched", properties: {...}}]`
+  in the bundle's shape (`client_time` numeric epoch seconds, the
+  transmitter-merged fields), which needs a `flate2` dependency — accepted
+  as a one-time cost for using the same path the actual client uses.
+  Required credited fields include `player: "site"`, `user_id`,
   `channel_id`, `broadcast_id`, `channel`, `game`/`game_id`, `logged_in`.
+  The direct `spade.twitch.tv/track` POST the vendor miner uses is legacy
+  client residue (still in settings, never POSTed to by the current
+  transmitter) and is not implemented.
 - `PlaybackAccessToken` — reuse `variant.rs` (persisted hash already there).
   Farm sessions must check the token JSON actually carries a non-null
   `user_id`; an anonymous token earns no Drops and must not count as healthy.
 - `ChannelPointsContext` (persisted hash already in the TS CLI) for balance
   and `availableClaim` catch-up on `stream-up`/baseline.
-- Drops (phase 2+): `CurrentDrop` for authoritative progress and
-  `ClaimDropRewards` for claiming. Campaign discovery (`Inventory`) hashes
-  live in the sibling `../twitch-gql-queries` catalog; verify each live
-  before use rather than trusting the catalog blindly.
+- Drops (deferred, unscheduled): `CurrentDrop` for authoritative progress
+  and `ClaimDropRewards` for claiming. Campaign discovery (`Inventory`)
+  hashes live in the sibling `../twitch-gql-queries` catalog; verify each
+  live before use rather than trusting the catalog blindly.
 
 ## The watchpoints module (new `crates/daemon/src/watchpoints.rs`)
 
@@ -196,17 +203,26 @@ work as `spawn_job`s returning new `JobDone` variants, deadlines checked from
 the loop tick. One 20 s cycle:
 
 1. Maybe refresh the streak list (5 min ordinary, 45 s while an attempt
-   awaits confirmation). Settle attempts against it; persist changes.
+   awaits confirmation). Settle attempts only against a successful read —
+   while reads fail, attempts keep counting locally (the user may have
+   watched on another device) and never expire on a local timer. A
+   `SUSPENDED` row settles its attempt dead: clear it and stop farming that
+   channel until the list shows it `ACTIVE` again (recovery methods are
+   deferred, see Risks). Persist changes.
 2. Compute due streak channels (list-driven; local credit-age fallback only
    when the list read fails). Reserve their slots.
-3. Pick credited channels (≤2): due first — they preempt — then sticky
-   fillers in config order, rotating after the slot interval in
-   `constants.rs`. A pipeline-active channel (UI attach or recording, via a
-   new registry query) is always a credited candidate and consumes its slot
-   like any other; this is what makes genuine watching earn points.
-4. Per credited channel: HLS `poll_if_due` (below; skipped entirely when a
-   pipeline is already pulling that channel's segments — the scheduler's
-   segment dispatch is stronger evidence), then claim a slot and send the
+3. Pick credited channels (≤2), precedence **due > genuine > farm**: due
+   streak channels preempt immediately on the next cycle. Genuine
+   pipelines (UI attach or recording, via a new registry query) hold slots
+   in attach order and preempt farm fillers immediately — a third genuine
+   pipeline earns nothing until one detaches or a due streak preempts.
+   Remaining slots go to sticky farm fillers in config order, held until
+   the channel goes offline or its attempt completes (no timer rotation).
+   This is what makes genuine watching earn points.
+4. Per credited channel: HLS `poll_if_due` is deferred with Drops (below);
+   phase 1 sends the heartbeat alone (skipped segment evidence is moot —
+   the scheduler's segment dispatch counts as stronger evidence where a
+   pipeline exists, but no farm HEADs run). Claim a slot and send the
    Spade heartbeat ≤1/min. If the channel is streak-due, record the event
    on its attempt and persist.
 
@@ -215,14 +231,19 @@ for pipeline channels; the watcher only needs "segments flowed for this
 channel since the last heartbeat" from the registry/scheduler counters, not a
 new polling path. Farm mode (no pipeline) is driven by the tick alone.
 
-Persistence: one `points.json` in the state dir (`siphon_shared::store`),
-holding the stable device id, per-channel attempts, and claim ids. Writes are
-low-frequency (per event/round/claim) and go through the existing async
-save pattern. No secrets live there: the TV refresh token is in `auth.json`
-(v2, above; legacy web-token field aside), and `points.json` holds only the
-device id, attempts and claim ids.
+Persistence: daemon `config.json` via schema migration (new version;
+attempts, claim ids and the stable device id alongside channels — daemon
+state in the daemon's config file, not new wire `Channel` fields unless a
+snapshot needs them). Writes are low-frequency (per event/round/claim) and
+go through the existing async save pattern. No secrets live there: the TV
+refresh token is in `auth.json` (v2, above; legacy web-token field aside).
+There is no `points.json`.
 
-## The HLS farm watcher (`hlsWatch` equivalent, inside `watchpoints.rs`)
+## The HLS farm watcher (`hlsWatch` equivalent, inside `watchpoints.rs`) — deferred
+
+Deferred with Drops (unscheduled): retained design for when Drops are picked
+back up. Phase 1 ships no farm watcher — points and streaks need none, and
+genuine pipeline watching already produces the segment traffic.
 
 For credited channels with no pipeline:
 
@@ -252,16 +273,19 @@ For credited channels with no pipeline:
   the session, exactly as measured (a suppressed poll must not re-arm the
   backoff — bug found and fixed in the TS port's tests).
 
-## Drops collector (phased)
+## Drops collector (deferred)
+
+Drops are **deferred, unscheduled** (2026-12-14): the designs above are
+retained for reference, with no phase committed.
 
 - **Phase 1 (this note's core):** points + streaks + bonus claims. No segment
   traffic except genuine pipeline watching.
-- **Phase 2:** the HLS farm watcher above + `CurrentDrop` progress reads +
+- **Deferred:** the HLS farm watcher above + `CurrentDrop` progress reads +
   `ClaimDropRewards` for a config-selected channel/game. Switch away when
   the channel goes offline or progress stays flat while polls succeed
   (the reference miners' "not crediting" fast-switch): rotate channel
   before rotating transport.
-- **Phase 3:** campaign discovery/selection (`Inventory`), priority rules,
+- **Deferred:** campaign discovery/selection (`Inventory`), priority rules,
   and the points/Drops UI (streaks, balance, next-claim). This is a product
   feature, not a transport one; keep it out of the watchpoints module's
   first cut. (The login button is phase 1, above — it is the prerequisite
@@ -270,7 +294,8 @@ For credited channels with no pipeline:
 ## Config, settings, UI
 
 Daemon-side toggles live with the other persisted state; per-channel opt-out
-belongs in `points.json`, not a `Channel` schema migration. UI exposure
+belongs in the daemon config attempt state, not new wire `Channel` fields.
+UI exposure
 (streak count/due, balance, next-claim) is phase 2: new `ChannelView` fields
 in `siphon-shared`'s riffle protocol, both sides together, plus settings
 switches. Phase 1 surfaces only channel log lines through the existing bus,
@@ -282,13 +307,17 @@ enrollment: a daemon intent returns the device code and verification URL,
 the button/panel displays the code and polls status over the existing
 update bus, and completion caches `config.account` (validate under the new
 access token) and stores the refresh token in `auth.json`. Signed in it
-shows the account's display name (avatar when cached — the snapshot
-already carries `config.account`, so display needs no protocol change);
-clicking opens a small account menu: who is logged in, credential
-presence/refresh state, and Log out, which clears `tvRefresh` and
-`config.account`. Login start/status/logout intents are new Riffle protocol
-surface, landed both-sides-together in `siphon-shared` when implemented.
-No web-token prompt exists anywhere in the UI.
+shows the account's display name and avatar (`Account` gains an avatar
+content-id field in `siphon-shared`, resolved daemon-side at enrollment
+and served through the existing avatar cache path); clicking opens a
+small account menu: who is logged in, credential presence/refresh state,
+and Log out, which clears `tvRefresh` and `config.account`. If the refresh
+token stops working (revoked or rotated elsewhere), the button flips to
+"Log in again", every feature stays off, and exactly one notification
+(bus log + webhook) fires per transition into that state — not per cycle.
+Login start/status/logout intents are new Riffle protocol surface, landed
+both-sides-together in `siphon-shared` when implemented. No web-token
+prompt exists anywhere in the UI.
 
 ## Testing
 
@@ -297,17 +326,21 @@ No web-token prompt exists anywhere in the UI.
   move, payout-less first count), playlist parsing (malformed/off-host
   rejection), HLS session behaviour against a fake transport (dedup, poll
   budget, token backoff timing).
-- `servermock/`: extend the mock edge with the points GQL operations, a
-  Hermes points topic pushing `points-earned`/`claim-available`, and
-  usher/playlist/segment routes, so the offline dev loop
-  (`--debug`, `SIPHON_HERMES_URL`) exercises the whole path without Twitch.
+- `servermock/`: extend the mock edge with the points GQL operations (the
+  mock decodes `SendEvents` GZIP_B64 payloads with node's zlib and credits
+  simulated events), a Hermes points topic pushing
+  `points-earned`/`claim-available`, and usher/playlist/segment routes, so
+  the offline dev loop (`--debug`, `SIPHON_HERMES_URL`) exercises the whole
+  path without Twitch. Mock coverage gates the watchpoints state machine;
+  live smoke remains the acceptance test for crediting itself.
 - Live smoke checklist, in order, each against authoritative reads:
-  1. Spade-only: `WATCH +10` push within ~5 min on one credited channel.
+  1. SendEvents-only: `WATCH +10` push within ~5 min on one credited channel.
   2. Streak: `BatchGetWatchStreaks` count moves after 3–5 events on a due
      channel; a second channel credited concurrently; a third earns nothing.
   3. Bonus claim: `+50 CLAIM` under the TV credential, no integrity token.
-  4. Drops A/B: `CurrentDrop` minutes flat with telemetry only, advancing
-     with the HEAD watcher on; then a real claim lands in Inventory.
+  4. (Deferred with Drops) Drops A/B: `CurrentDrop` minutes flat with
+     telemetry only, advancing with the HEAD watcher on; then a real claim
+     lands in Inventory.
   5. Genuine watch: watch/record a channel in Siphon, confirm points accrue
      and no extra farm channel is credited beyond the two slots.
 
@@ -318,11 +351,14 @@ No web-token prompt exists anywhere in the UI.
   authoritative reads and treats transport success as a hint, never proof.
 - `BatchGetWatchStreaks.expiresAt` semantics for an at-risk streak are
   unknown; due-ness from the filter is the only reliable signal today.
-- The TV-credential claim path is proven by other miners, not yet by this
-  codebase; phase 1 is not done until checklist item 3 passes live.
+- The TV-credential claim path is live-verified (Auth, above); phase 1 is
+  not done until checklist items 1–2 pass against the daemon implementation.
+- Streak recovery is deferred: a `SUSPENDED` streak settles dead in v1.
+  Whatever Twitch allows to revive one is future attempt-lifecycle work.
 - Multi-view genuine watching: if the UI pulls 3+ channels, only two can be
-  credited. Decide the precedence (attach order is the obvious default) and
-  make the slot gate own it, so the farm lane never double-sends.
+  credited — settled: attach order holds genuine slots, due streaks preempt
+  immediately, genuine preempts farm immediately (watchpoints step 3). The
+  slot gate owns the precedence so no lane double-sends.
 - `Variant` needs a bandwidth field for lowest-variant selection (see
   above); `get_variants`' authed token path already exists for genuine
   watching.
