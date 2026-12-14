@@ -83,10 +83,15 @@ const REFRESH: Duration = Duration::from_secs(10);
 /// Chunks are whole live segments and at least `TARGETDURATION` long, so nothing
 /// can exist for ~10 s; measured on a fresh broadcast, the playlist was
 /// published 26.7 s after the broadcast started, hence 30 s and a 45 s retry.
-const DISCOVERY_PROBES: [Duration; 3] = [
+/// The two-minute probe covers the public archive's slower publish (its media
+/// playlist can take up to a minute to appear) when every earlier probe ran
+/// before either path answered — a recording armed at stream-up must not give
+/// up on the head of the broadcast for want of a fourth look.
+const DISCOVERY_PROBES: [Duration; 4] = [
     Duration::ZERO,
     Duration::from_secs(30),
     Duration::from_secs(45),
+    Duration::from_secs(120),
 ];
 /// How long the public archive's master may wait for the live variant choice.
 /// The master itself is fetched in parallel; only picking one of its media

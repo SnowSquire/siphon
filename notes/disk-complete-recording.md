@@ -326,6 +326,14 @@ hash-verified (there are few), so a torn map is detected rather than played.
   kept with `--keep-runs`).  `NO_DVR=1` exercises the promotion path.  Checked
   with prefill + hole copies, a mid-prefill kill + restart, and a promoted-live
   restart with the DVR back on.
+- **Late join against a waiting daemon:** `scripts/test-late-join-dvr.sh`
+  automates the common case — the daemon is already running (recording armed)
+  when a broadcast that is already `START_MS` old appears, past the 30 s live
+  window, with the DVR playlist additionally held back by `DVR_LAG_MS` of
+  simulated publish delay. It polls `scripts/check-recording-index.py` until
+  the canonical index starts at elapsed 0 with no holes, then re-verifies
+  after stopping the daemon. Discovery probes at 0/30/45/120 s bound how late
+  a publish can land and still backfill.
 - **fMP4 maps:** a local mock serving an `EXT-X-MAP` live playlist and a DVR
   playlist with a different map produced the expected canonical order: DVR init
   A at 0, live init B before the `Run` marker (`Run.dst = B.offset + B.len`),

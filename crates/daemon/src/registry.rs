@@ -715,12 +715,15 @@ impl Registry {
 
     /// Get or build the fetched half of a channel entry. One GQL fetch per
     /// login, shared by every quality requested while the channel has streams.
+    ///
+    /// The caller holds this login's gate (every current caller does):
+    /// acquiring it again here deadlocks when the caller's key is the
+    /// quality-less one, because the gate is not reentrant and the guard
+    /// that would release it is the very future parked acquiring it. That
+    /// wedge froze the whole app loop on the first cold resolve for a
+    /// recording or a default-quality lane.
     async fn channel_data(&self, login: &str) -> Result<Rc<ChannelData>, ResolveError> {
         self.ensure_row(login);
-        if let Some(data) = self.channel_row(login).and_then(|row| row.data) {
-            return Ok(data);
-        }
-        let _guard = self.gate.acquire(gate_key(login, None)).await;
         if let Some(data) = self.channel_row(login).and_then(|row| row.data) {
             return Ok(data);
         }
@@ -1821,6 +1824,36 @@ mod tests {
                 "no pipeline update in {pending:?}"
             );
             assert_eq!(registry.views().len(), 1);
+        });
+    }
+
+    /// The first cold resolve for a recording used to deadlock: `activate`
+    /// held the quality-less gate while `channel_data` tried to acquire it
+    /// again, parking the app loop (the only caller of `apply`) forever.
+    /// `seed_channel` hid this by pre-populating the cache. The resolve
+    /// itself may fail here (no usable network/token), but it must finish.
+    #[test]
+    fn activate_with_cold_channel_data_does_not_deadlock_on_the_gate() {
+        run(async {
+            let bus = Bus::new();
+            let (registry, jobs) = new_registry(&bus);
+            registry.ensure_row("sunnys");
+            registry.update_row("sunnys", |row| {
+                row.id = Some(7);
+                row.title = Some("sunnys".to_owned());
+                row.followed = true;
+            });
+            registry.set_record("sunnys", true);
+            let done = compio::time::timeout(Duration::from_secs(1), jobs.recv())
+                .await
+                .expect("activation queued")
+                .expect("queue open");
+            let JobDone::Registry(job) = *done else {
+                panic!("the registry queues its own work");
+            };
+            compio::time::timeout(Duration::from_secs(30), Box::pin(registry.apply(job)))
+                .await
+                .expect("activation must not deadlock on the gate");
         });
     }
 

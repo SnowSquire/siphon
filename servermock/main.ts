@@ -120,6 +120,10 @@ const AD_AT_MS = envNumber("AD_AT_MS");
 const AD_LEN_MS = envNumber("AD_LEN_MS") ?? 30_000;
 const AD_DISC = (process.env.AD_DISC ?? "1") !== "0";
 const DVR_403_BEFORE_MS = envNumber("DVR_403_BEFORE_MS");
+// Extra simulated publish lag for the DVR playlist, on top of a chunk having
+// fully landed. Models the public archive taking up to a minute to appear
+// after a broadcast starts, so a late-join test can start with no DVR at all.
+const DVR_LAG_MS = envNumber("DVR_LAG_MS") ?? 0;
 const DISC_AT_MS = envNumber("DISC_AT_MS");
 const CHUNK_SEGS = Math.max(0, Math.floor(envNumber("CHUNK_SEGS") ?? 0));
 
@@ -460,10 +464,11 @@ function generateDvrPlaylist(
   origin: string,
 ): string {
   const content_now = currentContentMs(spark_time_ms);
-  // Only advertise groups that have fully landed. The in-progress group is the
-  // DVR/live edge; that is what gives the DVR playlist its natural ~0-10s lag.
+  // Only advertise groups that have fully landed (plus DVR_LAG_MS of extra
+  // simulated publish delay). The in-progress group is the DVR/live edge;
+  // that is what gives the DVR playlist its natural ~0-10s lag.
   const available_groups = group.dvrGroups.filter(
-    (group) => group.start_ms + group.duration_ms <= content_now,
+    (group) => group.start_ms + group.duration_ms + DVR_LAG_MS <= content_now,
   );
   const target_duration = Math.max(
     12,
