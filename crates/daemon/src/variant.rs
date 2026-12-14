@@ -31,7 +31,7 @@ impl Unavailable {
     /// Twitch's separate muted-audio track and `audio_only` is the one the VOD
     /// endpoint returns only when asked for. A withheld *video* variant means
     /// the request did not ask for something it could have had.
-    fn is_audio(&self) -> bool {
+    pub fn is_audio(&self) -> bool {
         self.resolution.is_empty() || self.id == "ertmpaudio1" || self.id == "audio_only"
     }
 }
@@ -132,6 +132,29 @@ pub fn log_unavailable_media(master: &str, source: &str) {
         withheld = %listed,
         "master withheld video variants; the request did not ask for them"
     );
+}
+
+/// The withheld video renditions strictly above `best` by pixel count: a
+/// higher rendition existed but this request was not entitled to it (the
+/// anonymous cap withholding 1440p is the case that matters). Audio-only
+/// entries and same-pixel-count orientation variants (a portrait track at
+/// the same resolution) never qualify — losing those is not losing quality.
+#[must_use]
+pub fn withheld_above<'a>(unavailable: &'a [Unavailable], best: &Variant) -> Vec<&'a Unavailable> {
+    fn pixels(resolution: &str) -> Option<u64> {
+        let (width, height) = resolution.split_once('x')?;
+        Some(width.parse::<u64>().ok()? * height.parse::<u64>().ok()?)
+    }
+
+    let Some((width, height)) = best.res else {
+        return Vec::new();
+    };
+    let best_pixels = u64::from(width.get()) * u64::from(height.get());
+    unavailable
+        .iter()
+        .filter(|entry| !entry.is_audio())
+        .filter(|entry| pixels(&entry.resolution).is_some_and(|px| px > best_pixels))
+        .collect()
 }
 
 #[derive(Debug, Error)]
@@ -485,17 +508,23 @@ async fn choose_client_id<'a>(
     }
 }
 
-pub async fn get_variants(
+/// Resolve a channel's live master: its variants, the broadcast id, and
+/// what the master withheld (`com.amazon.ivs.unavailable-media`). A
+/// recording that is about to settle for less than the top rendition can
+/// say so instead of silently recording the cap. Parsing still logs the
+/// withheld list at warn.
+pub async fn resolve_variants(
     client: &Client,
     client_id: Option<&str>,
     auth_token: Option<&str>,
     channel: &str,
     low_latency: bool,
-) -> Result<(Vec<Variant>, u64), VariantPlaylistError> {
+) -> Result<(Vec<Variant>, u64, Vec<Unavailable>), VariantPlaylistError> {
     let client_id = choose_client_id(client, client_id, auth_token).await?;
 
     let variant_playlist =
         fetch_variant_playlist(client, channel, &client_id, auth_token, low_latency).await?;
+    let withheld = unavailable_media(&variant_playlist);
 
     let (variants, stream_id) = parse_variant_playlist(&variant_playlist);
     if variants.is_empty() {
@@ -506,10 +535,10 @@ pub async fn get_variants(
         // The broadcast id keys the on-disk files; a one-off session can live
         // without it, it just cannot resume.
         tracing::warn!("master playlist has no BROADCAST-ID, using a random stream id");
-        return Ok((variants, rand::random::<u64>()));
+        return Ok((variants, rand::random::<u64>(), withheld));
     };
 
-    Ok((variants, stream_id))
+    Ok((variants, stream_id, withheld))
 }
 
 #[cfg(test)]
@@ -570,6 +599,43 @@ mod tests {
         assert_eq!(entries[1].groups, "portrait");
         assert_eq!(entries[1].resolution, "1080x1920");
         assert_eq!(entries[1].reasons, "FR_DUALFORMAT_INCOMPATIBLE");
+    }
+
+    #[test]
+    fn only_a_higher_video_rendition_counts_as_withheld_quality() {
+        // debug_variant is 1920x1080: only the 1440p entry is lost quality.
+        // The portrait track has the same pixel count, the audio entries are
+        // not video, and 720p is below what will be recorded anyway.
+        let best = debug_variant("mock");
+        let withheld = [
+            Unavailable {
+                id: "1440p60".to_owned(),
+                groups: "landscape".to_owned(),
+                resolution: "2560x1440".to_owned(),
+                reasons: "FR_PARTNER_ONLY".to_owned(),
+            },
+            Unavailable {
+                id: "1080p60-portrait".to_owned(),
+                groups: "portrait".to_owned(),
+                resolution: "1080x1920".to_owned(),
+                reasons: "FR_DUALFORMAT_INCOMPATIBLE".to_owned(),
+            },
+            Unavailable {
+                id: "audio_only".to_owned(),
+                groups: String::new(),
+                resolution: String::new(),
+                reasons: "FR_AUDIO_DISALLOWED".to_owned(),
+            },
+            Unavailable {
+                id: "720p60".to_owned(),
+                groups: "landscape".to_owned(),
+                resolution: "1280x720".to_owned(),
+                reasons: "FR_EXAMPLE".to_owned(),
+            },
+        ];
+        let above = withheld_above(&withheld, &best);
+        assert_eq!(above.len(), 1);
+        assert_eq!(above[0].id, "1440p60");
     }
 
     #[test]

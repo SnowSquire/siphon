@@ -77,12 +77,14 @@ impl ResolveError {
     }
 }
 
+use crate::variant::Unavailable;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
 use crate::variant::VariantPlaylistError;
 use crate::variant::best_variant;
 use crate::variant::choose_variant;
-use crate::variant::get_variants;
+use crate::variant::resolve_variants;
+use crate::variant::withheld_above;
 
 /// Options shared by every stream the registry creates.
 pub struct Options {
@@ -180,6 +182,9 @@ struct ChannelData {
     title: String,
     variants: Vec<Variant>,
     broadcast_id: u64,
+    /// Renditions the master withheld from this request (entitlement,
+    /// dual-format filtering, …). Empty unless the master said otherwise.
+    unavailable: Vec<Unavailable>,
 }
 
 /// One pipeline's identity: the channel id and the variant, never the login.
@@ -581,6 +586,7 @@ impl Registry {
                 title: login.to_owned(),
                 variants,
                 broadcast_id,
+                unavailable: Vec::new(),
             }));
         });
     }
@@ -743,7 +749,7 @@ impl Registry {
         };
         let title = row.title.unwrap_or_else(|| login.to_owned());
 
-        let resolved = get_variants(
+        let resolved = resolve_variants(
             &self.client,
             self.client_id.as_deref(),
             self.auth_token.as_deref(),
@@ -752,12 +758,13 @@ impl Registry {
         )
         .await;
         let data = match resolved {
-            Ok((variants, broadcast_id)) => Rc::new(ChannelData {
+            Ok((variants, broadcast_id, unavailable)) => Rc::new(ChannelData {
                 id,
                 login: login.to_owned(),
                 title,
                 variants,
                 broadcast_id,
+                unavailable,
             }),
             Err(error) => {
                 // Offline is a 404; anything else (GQL, TLS, usher) may be
@@ -1088,6 +1095,39 @@ impl Registry {
         enqueue(&self.jobs, Job::ActivateOnce(key));
     }
 
+    /// Say, where a recording is about to settle for less than the top
+    /// rendition the master withheld, that the cap is entitlement rather
+    /// than choice: a bus log line for the UI's log tab, plus the webhook
+    /// notifier when one is configured. The master parse already warns in
+    /// the daemon log; this is the version a person recording source
+    /// quality needs to see while it can still change (log in).
+    fn note_withheld(&self, login: &str, data: &ChannelData, variant: &Variant) {
+        let withheld = withheld_above(&data.unavailable, variant);
+        if withheld.is_empty() {
+            return;
+        }
+        let listed = withheld
+            .iter()
+            .map(|entry| format!("{} ({} [{}])", entry.id, entry.resolution, entry.reasons))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let message = format!(
+            "{login}: recording {} but the master withheld {listed}; \
+             anonymous playback is capped — log in with the TV credential for full quality",
+            variant.id
+        );
+        self.bus.log_channel(
+            LogLevel::Error,
+            "variant",
+            message.clone(),
+            Some(login.to_owned()),
+            NonZeroU64::new(data.broadcast_id),
+        );
+        if let Some(notify) = &self.notify {
+            notify.notify(message);
+        }
+    }
+
     async fn activate(&self, key: StreamKey) {
         let Some(login) = self.login_of(key.channel) else {
             return;
@@ -1121,6 +1161,7 @@ impl Registry {
             ))));
             return;
         };
+        self.note_withheld(&login, &data, variant);
         let runtime = self.spawn_runtime(&key, &data, variant, true);
         self.streams.borrow_mut().insert(id, Rc::clone(&runtime));
         self.publish_pipeline(&runtime);
@@ -1151,6 +1192,7 @@ impl Registry {
             ))));
             return;
         };
+        self.note_withheld(&login, &data, variant);
         let runtime = self.spawn_runtime(&key, &data, variant, true);
         self.streams.borrow_mut().insert(id, Rc::clone(&runtime));
         self.publish_pipeline(&runtime);
@@ -1854,6 +1896,46 @@ mod tests {
             compio::time::timeout(Duration::from_secs(30), Box::pin(registry.apply(job)))
                 .await
                 .expect("activation must not deadlock on the gate");
+        });
+    }
+
+    /// A recording that starts below a withheld higher rendition says so on
+    /// the bus (and would webhook): anonymous playback capped at 1080p
+    /// while the master withheld 1440p is the operator's cue to log in.
+    #[test]
+    fn activation_logs_a_withheld_higher_rendition() {
+        run(async {
+            let bus = Bus::new();
+            let (registry, jobs) = new_registry(&bus);
+            registry.seed_channel("sunnys", 7, false, vec![debug_variant("mock")], 42);
+            registry.update_row("sunnys", |row| {
+                if let Some(data) = &mut row.data {
+                    Rc::get_mut(data).expect("seeded").unavailable = vec![Unavailable {
+                        id: "1440p60".to_owned(),
+                        groups: "landscape".to_owned(),
+                        resolution: "2560x1440".to_owned(),
+                        reasons: "FR_EXAMPLE".to_owned(),
+                    }];
+                }
+            });
+            registry.set_record("sunnys", true);
+            let done = compio::time::timeout(Duration::from_secs(1), jobs.recv())
+                .await
+                .expect("activation queued")
+                .expect("queue open");
+            let JobDone::Registry(job) = *done else {
+                panic!("the registry queues its own work");
+            };
+            registry.apply(job).await;
+            let pending = bus.take_pending();
+            assert!(
+                pending.iter().any(|broadcast| matches!(
+                    &broadcast.update,
+                    Update::Log(entry) if entry.message.contains("1440p60")
+                )),
+                "no withheld-rendition log in {pending:?}"
+            );
+            assert_eq!(registry.views().len(), 1, "the recording still starts");
         });
     }
 

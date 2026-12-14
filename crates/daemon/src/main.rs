@@ -90,10 +90,12 @@ use crate::registry::Recording as RegistryRecording;
 use crate::registry::Registry;
 use crate::spool::ConsumerWake;
 use crate::spool::WakeSet;
+use crate::variant::Unavailable;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
 use crate::variant::VariantPlaylistError;
-use crate::variant::get_variants;
+use crate::variant::resolve_variants;
+use crate::variant::withheld_above;
 
 // Miri cannot execute a foreign allocator, so it runs on the system allocator.
 #[cfg(not(miri))]
@@ -297,7 +299,7 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     // which is how a daemon start learns it without a command-line secret.
     let auth_token = auth::resolve(args.auth_token.clone());
 
-    let Some((variants, broadcast_id)) =
+    let Some((variants, broadcast_id, unavailable)) =
         resolve_record_variants(cfg, auth_token.as_deref(), &client, &login, args).await?
     else {
         return Ok(());
@@ -350,6 +352,27 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
         .notify
         .as_ref()
         .map(|url| notify::Notifier::new(Rc::clone(&client), url.clone()));
+    // A withheld higher rendition (the anonymous cap keeping 1440p back) is
+    // worth saying out loud at recording start, on stdout and the webhook:
+    // logging in with the TV credential is the fix, and silence reads as
+    // "this is all there is".
+    let withheld = withheld_above(&unavailable, variant);
+    if !withheld.is_empty() {
+        let listed = withheld
+            .iter()
+            .map(|entry| format!("{} ({} [{}])", entry.id, entry.resolution, entry.reasons))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let message = format!(
+            "record: {login}: recording {} but the master withheld {listed}; \
+             anonymous playback is capped — log in with the TV credential for full quality",
+            variant.id
+        );
+        println!("{message}");
+        if let Some(notify) = &notifier {
+            notify.notify(message);
+        }
+    }
     // One registration for the disk consumer (and one per lane the record
     // command serves): structurally bounded by the consumers, not by traffic.
     let (registration_tx, registration_rx) = kanal::unbounded();
@@ -428,11 +451,11 @@ async fn resolve_record_variants(
     client: &Rc<Client>,
     login: &str,
     args: &Record,
-) -> Result<Option<(Vec<Variant>, u64)>, Box<dyn std::error::Error>> {
+) -> Result<Option<(Vec<Variant>, u64, Vec<Unavailable>)>, Box<dyn std::error::Error>> {
     if let Some((_, variants)) = debug_channel(cfg) {
-        return Ok(Some((variants, 0)));
+        return Ok(Some((variants, 0, Vec::new())));
     }
-    match get_variants(
+    match resolve_variants(
         client,
         cfg.client_id.as_deref(),
         auth_token,
@@ -466,7 +489,7 @@ async fn resolve_record_variants(
             // audio-only stream costs the full wait, then falls back.
             let mut audio_only = None;
             for _ in 0..30 {
-                if let Ok(resolved) = get_variants(
+                if let Ok(resolved) = resolve_variants(
                     client,
                     cfg.client_id.as_deref(),
                     auth_token,
