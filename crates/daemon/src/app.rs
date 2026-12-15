@@ -427,8 +427,17 @@ impl App {
                 .is_none_or(|id| !crate::avatar::cached(*id))
         });
         let channels: HashMap<u64, ChannelDetail> = HashMap::new();
+        // Seed the signed-in identity from the config cache only when a
+        // credential is actually stored to validate at startup. With
+        // neither half stored (an older build cleared it, or a logout
+        // that kept the cache), seeding it would show "signed in" with
+        // no live credential behind it — no Hermes authentication, no
+        // points crediting. The cached account stays in config as the
+        // fallback name behind "log in again".
+        let has_tv_credential =
+            crate::auth::load_tv_access().is_some() || crate::auth::load_tv_refresh().is_some();
         let auth = AuthView {
-            account: config.account.clone(),
+            account: has_tv_credential.then(|| config.account.clone()).flatten(),
             phase: LoginPhase::Idle,
             login_again: false,
         };
