@@ -227,7 +227,10 @@ Display comes from Hermes `pinned-chat-updates-v1.<channel>` (public):
   the segment rendering is enriched from the ring copy (full badges/emotes);
   otherwise the Hermes fragments build a segments-only view (Twitch emotes
   in fragments resolve by id range the same way).
-- `update-message` → new `ends_at`. `unpin-message` → clear.
+- `update-message` → new `ends_at`. `unpin-message` → clear. (Live cycle
+  captured 2026-12-15 on pooshy1k: pin → update → unpin by the broadcaster
+  with `reason: "UNPIN"` → re-pin of the same message under a new pin id;
+  `ends_at` was `starts_at + 1200` for the default 20-minute pin.)
 - Paid cheer pins arrive as ordinary `PRIVMSG`s with `pinned-chat-paid-*`
   tags; v1 renders them as messages with a bits chip (the Hermes topic is
   for moderator pins). Whether the topic also carries cheer pins is a probe.
@@ -289,9 +292,14 @@ exactly like a channel row:
   populated against a real locked prediction (ludwig), unauthenticated and
   with the TV token. `self.prediction` *is* the own-bet snapshot.
 - Own bet live: `predictions-user-v1.<account>` (OAuth topic) emits
-  `prediction-made/updated/result` (payload unmodelled upstream — Phase 0
-  capture). Merged into the room's prediction as `your_bet {outcome_id,
-  points, points_won}` so the card can mark "your pick".
+  `prediction-made/updated/result`. Captured 2026-12-15: `prediction-result`
+  carries `data.prediction {id, event_id, outcome_id, channel_id, points,
+  predicted_at, updated_at, user_id, result {type: WIN|LOSE|REFUND-ish,
+  points_won, is_acknowledged}, user_display_name}`. Merged into the room's
+  prediction as `your_bet {outcome_id, points, points_won}` so the card can
+  mark "your pick". Displaying a result should ack it via the
+  `acknowledgePredictionResult` GQL mutation (web clients jitter 0–60 s;
+  schema-documented, not yet probed).
 - Placing a bet: the web client's GQL `makePrediction` mutation (persisted
   `sha256 b44682ec…881d8`, input `{eventID!, outcomeID!, points!,
   transactionID!}`). The reference points-miner drives it with the TV
@@ -309,7 +317,11 @@ exactly like a channel row:
   pooshy1k, outcome `yes`) returned `error: null`, and the snapshot query's
   `self.prediction` showed the bet (10 points on the chosen outcome).
   Betting on the TV identity works; the error mapping above is the
-  failure surface.
+  failure surface. Full lifecycle captured on Hermes the same day:
+  `event-created` (ACTIVE) → bet → `event-updated` LOCKED at window expiry
+  (top_predictors includes the bet) → broadcaster delete → `CANCEL_PENDING`
+  → user-topic `prediction-result` REFUND → channel `event-updated`
+  CANCELED. Cancelled events leave both snapshot lists.
 - Management (create/lock/resolve/cancel) exists as GQL mutations too
   (`createPredictionEvent`, `lockPredictionEvent`, `resolvePredictionEvent`,
   `cancelPredictionEvent`) and is broadcaster-gated server-side. Out of v1
