@@ -810,6 +810,45 @@ mod tests {
         assert_eq!(path, "/");
     }
 
+    /// Live Twitch IRC-over-WebSocket: a TLS 1.2 endpoint (unlike hermes'
+    /// 1.3). Connecting and greeting must survive the handshake's final
+    /// discard drain — a regression test for the undrained CCS+Finished
+    /// bytes that used to decrypt twice. Needs the probe TV token at
+    /// `~/.twitch-tv-token.json`; ignored otherwise.
+    #[test]
+    #[ignore = "live: connects to irc-ws.chat.twitch.tv with the probe token"]
+    fn live_twitch_irc_connects() {
+        use sonic_rs::JsonValueTrait as _;
+
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let token_path = std::path::PathBuf::from(std::env::var_os("HOME").expect("home"))
+                .join(".twitch-tv-token.json");
+            let Ok(token) = std::fs::read_to_string(&token_path) else {
+                println!("skip: no probe token at {token_path:?}");
+                return;
+            };
+            let value: sonic_rs::Value =
+                sonic_rs::from_slice(token.as_bytes()).expect("token json");
+            let access = value["access_token"].as_str().expect("access");
+            let mut ws = WsStream::connect("wss://irc-ws.chat.twitch.tv:443")
+                .await
+                .expect("ws connect");
+            for line in [
+                format!("PASS oauth:{access}"),
+                "NICK snyozeniken".to_owned(),
+                "CAP REQ :twitch.tv/commands twitch.tv/tags".to_owned(),
+            ] {
+                ws.send_text(&line).await.expect("greeting send");
+            }
+            let first = timeout(std::time::Duration::from_secs(10), ws.next_text())
+                .await
+                .expect("first frame timed out")
+                .expect("first frame read")
+                .expect("closed before first frame");
+            assert!(first.contains("001"), "welcome: {first:.200}");
+        });
+    }
+
     /// Live Hermes: write a burst of subscriptions while responses and pings
     /// arrive, then keep reading. The TLS transport used to decrypt inbound
     /// records seen during a write without discarding their ciphertext, so the

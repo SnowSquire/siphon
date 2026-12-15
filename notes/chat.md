@@ -1,10 +1,27 @@
 # Chat
 
-Status: design only — nothing here is implemented yet (2026-12-15). The Watch
-dock already renders the shell (channel pills, points bar, "Chat is not
-connected yet.", disabled composer in `crates/ui/src/app.rs`); this note is
-the plan to fill it: live messages, replies and threads, pinned messages,
-predictions (and polls), and Twitch/7TV/BTTV/FFZ emotes.
+Status: implemented 2026-12-15 (phases 1–7 below), driven over the daemon's
+IRC socket, Hermes pin/prediction/poll topics, and GQL snapshots/actions.
+The Watch dock renders live messages with badges/emotes, replies and
+thread view, the pin card, prediction/poll cards with betting, and the
+composer. Deviations from the plan as written:
+
+- Twitch emote ranges count UTF-16 code units (astral characters count
+  two), the indexing Twitch's web client slices with; `chat/irc.rs` pins
+  it with a unit test rather than a live astral probe.
+- 7TV EventAPI live set updates are **not** in v1: sets load on room
+  join (stale-while-revalidate against the disk cache, 1 h TTL) and
+  refetch on the next join. BTTV live updates were already phase 2.
+- Badge images are not done: badges render as text chips (v1 as planned).
+- Animated emotes render their first frame (static renditions are what
+  the providers are asked for where they offer one).
+- Polls are display-only and have no join snapshot (the accepted gap
+  below); a running poll surfaces on its next Hermes update.
+- Sending needs `chat:edit`: tokens enrolled before it was added get a
+  "needs a fresh sign-in" composer notice, never a silent no-op.
+- Live smoke test: `crates/daemon/tests/live_chat.rs` (ignored) joins
+  yugi2x's real chat through a spawned daemon and asserts messages with
+  resolved emote segments.
 
 ## Goal
 

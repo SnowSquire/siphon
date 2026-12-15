@@ -2231,6 +2231,11 @@ pub const SHEET: &str = css!(
 .hidden {
     display: none;
 }
+.msg-action.hidden,
+.chat-emote.hidden,
+.chat-emote-fallback.hidden {
+    display: none;
+}
 .chat-mention {
     color: var(--ink);
     font-weight: 700;

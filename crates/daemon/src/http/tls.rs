@@ -92,6 +92,7 @@ impl TlsConn {
             let action;
             let discard;
 
+            let mut done = false;
             {
                 let status = self.conn.process_tls_records(&mut self.ct);
                 discard = status.discard;
@@ -100,7 +101,16 @@ impl TlsConn {
                         self.failed = true;
                         return Err(error.into());
                     }
-                    Ok(ConnectionState::WriteTraffic(_)) => return Ok(()),
+                    // Not an early return: the discard drain below must run
+                    // first. The step that reaches WriteTraffic reports the
+                    // CCS+Finished bytes it consumed, and leaving them in
+                    // `ct` makes the next process_tls_records decrypt them a
+                    // second time (TLS 1.2 servers report a nonzero discard
+                    // here; TLS 1.3's is 0, which hid this).
+                    Ok(ConnectionState::WriteTraffic(_)) => {
+                        done = true;
+                        Action::None
+                    }
                     Ok(ConnectionState::EncodeTlsData(mut encode)) => {
                         Action::Write(encode.encode(&mut self.out).map_err(encode_error)?)
                     }
@@ -116,6 +126,9 @@ impl TlsConn {
 
             if discard > 0 {
                 self.ct.drain(..discard);
+            }
+            if done {
+                return Ok(());
             }
 
             match action {
