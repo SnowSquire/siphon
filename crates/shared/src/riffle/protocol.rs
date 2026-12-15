@@ -1723,6 +1723,143 @@ mod tests {
     }
 
     #[test]
+    fn chat_views_round_trip_through_postcard_and_json() {
+        let message = ChatMessageView {
+            channel: 7,
+            id: "m1".to_owned(),
+            sender: ChatUserView {
+                id: 42,
+                login: "alice".to_owned(),
+                display_name: "Alice".to_owned(),
+                color: Some(ChatColor::Twitch(0xff_0000)),
+                badges: vec![ChatBadge {
+                    set: "moderator".to_owned(),
+                    version: "1".to_owned(),
+                }],
+            },
+            sent_at_ms: 1_797_000_000_000,
+            kind: ChatKind::Action,
+            text: "hi Kappa".to_owned(),
+            segments: vec![
+                ChatSegment::Text("hi ".to_owned()),
+                ChatSegment::Emote {
+                    image: 9,
+                    code: "Kappa".to_owned(),
+                    animated: true,
+                    zero_width: false,
+                },
+                ChatSegment::Mention {
+                    login: "bob".to_owned(),
+                    display_name: "Bob".to_owned(),
+                },
+                ChatSegment::Link {
+                    host: "example.com".to_owned(),
+                },
+            ],
+            reply: Some(ReplyRef {
+                parent_id: "p1".to_owned(),
+                thread_root_id: Some("root".to_owned()),
+                sender_login: "bob".to_owned(),
+                sender_display_name: "Bob".to_owned(),
+                body: "parent".to_owned(),
+            }),
+            bits: Some(100),
+            first_msg: true,
+            deleted: false,
+            own: false,
+            source: Some(SharedSource {
+                channel_login: "other".to_owned(),
+            }),
+        };
+        let bytes = postcard::to_allocvec(&message).expect("encode");
+        let back: ChatMessageView = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(back, message);
+        let json = sonic_rs::to_vec(&message).expect("json encode");
+        let from_json: ChatMessageView = sonic_rs::from_slice(&json).expect("json decode");
+        assert_eq!(from_json, message);
+
+        let room = ChatRoomView {
+            channel: 7,
+            status: ChatRoomStatus::Joined,
+            room_state: RoomModes {
+                slow_seconds: Some(30),
+                emote_only: true,
+                followers_only: None,
+                subs_only: false,
+                r9k: false,
+            },
+            own_mod: true,
+            own_vip: false,
+            pinned: Some(PinnedChatView {
+                pin_id: "pin".to_owned(),
+                message: message.clone(),
+                pinned_by_login: "mod".to_owned(),
+                pinned_by_display_name: "Mod".to_owned(),
+                starts_at_ms: 1,
+                ends_at_ms: Some(2),
+                updated_at_ms: 3,
+            }),
+            prediction: Some(PredictionView {
+                id: "pred".to_owned(),
+                title: "P".to_owned(),
+                status: PredictionStatus::Locked,
+                outcomes: vec![PredictionOutcomeView {
+                    id: "o1".to_owned(),
+                    title: "yes".to_owned(),
+                    color: OutcomeColor::Blue,
+                    points: 10,
+                    users: 2,
+                    top_predictors: vec![TopPredictor {
+                        display_name: "a".to_owned(),
+                        points: 5,
+                        points_won: None,
+                    }],
+                }],
+                winning_outcome_id: None,
+                started_at_ms: 1,
+                locks_at_ms: Some(2),
+                ended_at_ms: None,
+                window_seconds: 300,
+                your_bet: Some(YourBet {
+                    outcome_id: "o1".to_owned(),
+                    points: 10,
+                    points_won: None,
+                    result: Some("REFUND".to_owned()),
+                }),
+            }),
+            poll: Some(PollView {
+                id: "poll".to_owned(),
+                title: "Q".to_owned(),
+                status: "ACTIVE".to_owned(),
+                choices: vec![PollChoiceView {
+                    id: "c1".to_owned(),
+                    title: "A".to_owned(),
+                    votes_total: 1,
+                    votes_bits: 0,
+                    votes_channel_points: 1,
+                    voters: 1,
+                }],
+                total_votes: 1,
+                started_at_ms: 1,
+                ended_at_ms: None,
+                duration_seconds: 60,
+                multi_choice: false,
+            }),
+            recent: vec![message],
+        };
+        let snapshot = Snapshot {
+            chat_rooms: vec![room],
+            ..Snapshot::default()
+        };
+        let bytes = postcard::to_allocvec(&snapshot).expect("snapshot encode");
+        let back: Snapshot = postcard::from_bytes(&bytes).expect("snapshot decode");
+        assert_eq!(back.chat_rooms, snapshot.chat_rooms);
+        let json = sonic_rs::to_vec(&snapshot).expect("snapshot json encode");
+        let from_json: Snapshot = sonic_rs::from_slice(&json).expect("snapshot json decode");
+        assert_eq!(from_json.chat_rooms, snapshot.chat_rooms);
+    }
+
+    #[test]
     fn a_fresh_drop_with_no_video_dropped_is_not_recovering() {
         let stats = ConnStats {
             dropped_audio: 3,

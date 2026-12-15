@@ -254,6 +254,97 @@ mod tests {
     }
 
     #[test]
+    fn chat_entities_coalesce_by_message_or_room() {
+        use siphon_shared::riffle::ChatColor;
+        use siphon_shared::riffle::ChatKind;
+        use siphon_shared::riffle::ChatMessageView;
+        use siphon_shared::riffle::ChatRoomStatus;
+        use siphon_shared::riffle::ChatUserView;
+        use siphon_shared::riffle::RoomModes;
+
+        let message = |id: &str, text: &str| ChatMessageView {
+            channel: 7,
+            id: id.to_owned(),
+            sender: ChatUserView {
+                id: 1,
+                login: "alice".to_owned(),
+                display_name: "Alice".to_owned(),
+                color: Some(ChatColor::Twitch(0)),
+                badges: Vec::new(),
+            },
+            sent_at_ms: 0,
+            kind: ChatKind::Normal,
+            text: text.to_owned(),
+            segments: Vec::new(),
+            reply: None,
+            bits: None,
+            first_msg: false,
+            deleted: false,
+            own: false,
+            source: None,
+        };
+        let bus = Bus::new();
+        bus.publish(Update::ChatMessage(Box::new(message("a", "1"))));
+        bus.publish(Update::ChatMessage(Box::new(message("a", "2"))));
+        bus.publish(Update::ChatMessage(Box::new(message("b", "1"))));
+        bus.publish(Update::ChatPin {
+            channel: 7,
+            pinned: None,
+        });
+        bus.publish(Update::ChatPin {
+            channel: 7,
+            pinned: None,
+        });
+        bus.publish(Update::ChatPrediction {
+            channel: 7,
+            prediction: None,
+        });
+        bus.publish(Update::ChatPoll {
+            channel: 7,
+            poll: None,
+        });
+        bus.publish(Update::ChatRoomState {
+            channel: 7,
+            status: ChatRoomStatus::Joined,
+            room_state: RoomModes::default(),
+            own_mod: false,
+            own_vip: false,
+        });
+        bus.publish(Update::ChatNotice {
+            channel: 7,
+            message: "x".to_owned(),
+        });
+        bus.publish(Update::ChatNotice {
+            channel: 7,
+            message: "y".to_owned(),
+        });
+
+        let pending = bus.take_pending();
+        assert_eq!(pending.len(), 8);
+        let messages: Vec<&ChatMessageView> = pending
+            .iter()
+            .filter_map(|broadcast| match &broadcast.update {
+                Update::ChatMessage(message) => Some(&**message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.id == "a" && message.text == "2")
+        );
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|broadcast| matches!(broadcast.update, Update::ChatNotice { .. }))
+                .count(),
+            2,
+            "notices are append-only"
+        );
+    }
+
+    #[test]
     fn append_only_updates_are_not_coalesced() {
         let bus = Bus::new();
         bus.log(LogLevel::Info, "t", "one");

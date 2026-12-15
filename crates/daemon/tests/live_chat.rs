@@ -9,6 +9,8 @@
 //!
 //! Run: `cargo test -p daemon --test live_chat -- --ignored --nocapture`
 
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
@@ -16,11 +18,13 @@ use std::time::Duration;
 use std::time::Instant;
 
 use futures_util::FutureExt as _;
+use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Update;
+use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 
 const APP_ID: &str = "com.iken.siphon.debug";
@@ -134,13 +138,12 @@ fn live_yugi2x_chat_flows() {
                 .send(Request::ChatSetRooms(vec![YUGI2X]))
                 .expect("send ChatSetRooms");
 
-            let mut messages = 0usize;
+            let mut by_id: HashMap<String, ChatMessageView> = HashMap::new();
             let mut updates_seen = 0usize;
             let mut room_states = 0usize;
-            let mut emotes_seen = false;
             let mut printed = 0usize;
             let deadline = Instant::now() + Duration::from_secs(90);
-            while Instant::now() < deadline && !(messages >= 10 && emotes_seen) {
+            while Instant::now() < deadline && by_id.len() < 20 {
                 let stderr = std::fs::read_to_string(root.join("daemon-stderr.log"))
                     .unwrap_or_default();
                 let tail: String = stderr
@@ -176,13 +179,11 @@ fn live_yugi2x_chat_flows() {
                     && let Update::ChatMessage(message) = *update
                     && message.channel == YUGI2X
                 {
-                    messages += 1;
-                    let has_emote = message
-                        .segments
-                        .iter()
-                        .any(|segment| matches!(segment, ChatSegment::Emote { .. }));
-                    emotes_seen |= has_emote;
                     if printed < 5 {
+                        let has_emote = message
+                            .segments
+                            .iter()
+                            .any(|segment| matches!(segment, ChatSegment::Emote { .. }));
                         println!(
                             "chat[{}] {}: {} [{} segments, emote={has_emote}]",
                             message.sender.display_name,
@@ -192,10 +193,57 @@ fn live_yugi2x_chat_flows() {
                         );
                         printed += 1;
                     }
+                    by_id.insert(message.id.clone(), *message);
                 }
             }
             drop(daemon);
-            println!("live chat: {messages} messages, emote segment seen: {emotes_seen}");
+
+            // The 7TV channel set the daemon cached for yugi2x: the emote
+            // codes in it are what the 7TV provider resolves.
+            let set_path = data_dir
+                .join(APP_ID)
+                .join("emotes")
+                .join("sets")
+                .join(format!("7tv-{YUGI2X}.json"));
+            let set_codes: HashSet<String> = std::fs::read(&set_path)
+                .ok()
+                .and_then(|bytes| sonic_rs::from_slice::<sonic_rs::Value>(&bytes).ok())
+                .and_then(|value| {
+                    value["payload"]["emotes"].as_array().map(|list| {
+                        list.iter()
+                            .filter_map(|emote| emote["name"].as_str().map(str::to_owned))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+
+            let mut seven_tv_hits: HashSet<String> = HashSet::new();
+            let mut any_emote = false;
+            let mut zero_width = false;
+            for message in by_id.values() {
+                for segment in &message.segments {
+                    if let ChatSegment::Emote {
+                        code, zero_width: zw, ..
+                    } = segment
+                    {
+                        any_emote = true;
+                        zero_width |= *zw;
+                        if set_codes.contains(code) {
+                            seven_tv_hits.insert(code.clone());
+                        }
+                    }
+                }
+            }
+            let messages = by_id.len();
+            let mut hit_list: Vec<&String> = seven_tv_hits.iter().collect();
+            hit_list.sort();
+            println!(
+                "live chat: {messages} unique messages, any emote segment: {any_emote}, \
+                 zero-width segment: {zero_width}, 7TV channel set: {} codes (cached at {}), \
+                 7TV emotes rendered: {hit_list:?}",
+                set_codes.len(),
+                set_path.display()
+            );
             println!(
                 "updates: {updates_seen} total, {room_states} room states; daemon logs kept at {}",
                 root.display()
@@ -208,8 +256,18 @@ fn live_yugi2x_chat_flows() {
                 "expected live chat messages, got {messages} ({updates_seen} updates, {room_states} room states)"
             );
             assert!(
-                emotes_seen,
+                any_emote,
                 "no resolved emote segment in {messages} messages (7TV set load or image fetch failed?)"
+            );
+            assert!(
+                !set_codes.is_empty(),
+                "yugi2x's 7TV channel set was not cached at {}",
+                set_path.display()
+            );
+            assert!(
+                !seven_tv_hits.is_empty(),
+                "no 7TV channel emote appeared among {messages} messages (set has {} codes)",
+                set_codes.len()
             );
         });
 }
