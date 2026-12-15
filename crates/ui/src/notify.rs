@@ -324,9 +324,36 @@ fn show_toast(summary: &str, body: &str, sound: bool, image: Option<&str>, login
 
 #[cfg(windows)]
 fn open_url(url: &str) {
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
+    // ShellExecute, not `cmd /C start`: spawning cmd allocates a console
+    // that flashes on screen for a beat (conhost), and cmd would also
+    // split a URL containing `&`. The shell resolves the http(s)
+    // association itself, with no process of ours in between.
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide = |text: &str| {
+        text.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let operation = wide("open");
+    let file = wide(url);
+    // SAFETY: both strings are nul-terminated and outlive the call; the
+    // shell resolves `open` itself and needs no owning window.
+    let result = unsafe {
+        ShellExecuteW(
+            core::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute returns a value <= 32 when it fails.
+    if result as isize <= 32 {
+        tracing::warn!(target: "notify", "the shell could not open the browser");
+    }
 }
 
 /// Opens a page in the default browser: the login verification URI, shown
