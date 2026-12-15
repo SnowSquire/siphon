@@ -706,7 +706,13 @@ struct Demux {
     source: Option<SegmentSource>,
     init: Option<Vec<u8>>,
     /// Per track, the offset from the container's clock to the broadcast's.
+    /// fMP4 tracks carry independent timelines, so each anchors itself;
+    /// TS has one container clock, so both tracks share `shared_anchor`
+    /// (per-track offsets there map each track's first AU to the same
+    /// segment start and erase the true A/V offset — measured as
+    /// seconds of audio/video desync on live TS streams).
     anchor: [Option<i64>; 2],
+    shared_anchor: Option<i64>,
 }
 
 impl Demux {
@@ -714,6 +720,7 @@ impl Demux {
     fn reset(&mut self) {
         self.source = None;
         self.anchor = [None; 2];
+        self.shared_anchor = None;
     }
 
     /// A new init segment: the container's framing changed, so everything
@@ -727,6 +734,7 @@ impl Demux {
     /// the previous one's.
     fn set_source(&mut self, source: SegmentSource) {
         self.anchor = [None; 2];
+        self.shared_anchor = None;
         self.source = Some(source);
     }
 
@@ -770,6 +778,19 @@ pub struct LaneProducer<S: Sink> {
     /// non-monotonic (B-frames), so a pts frontier falsely skips every
     /// B-frame behind a later P-frame's pts.
     sent_through: [Option<(u64, u64)>; 2],
+    /// A supersede drop punched a hole in the video stream: hold
+    /// every video access unit until the next keyframe (and re-send
+    /// the config before it, the client's cue to flush), instead of
+    /// shipping P/B frames whose references were dropped — the
+    /// client decoder fails them with missing references and
+    /// resyncs (measured on a lagging muted 1080p60 lane).
+    video_gap: bool,
+    /// The last anchor offset stamped into a config, kept across
+    /// demux resets: a discontinuity clears the anchor until the
+    /// next access unit re-takes it, and stamping 0 in between made
+    /// the config (and the client's reported position) oscillate
+    /// every segment — measured as supply wedges on TS lanes.
+    stable_origin: Option<i64>,
 
     packer: Packer,
     /// One segment's bytes, reused.
@@ -827,6 +848,8 @@ impl<S: Sink + 'static> LaneProducer<S> {
             live_anchored: false,
             start,
             sent_through: [None, None],
+            video_gap: false,
+            stable_origin: None,
             packer: Packer::for_lane(lane_id, lane.wrapping_mul(LANE_ID_SPAN), budget),
             segment: Vec::new(),
             scratch: Vec::new(),
@@ -961,12 +984,19 @@ impl<S: Sink + 'static> LaneProducer<S> {
             );
             return true;
         };
-        if self.demux.source.as_ref().map(SegmentSource::container) != Some(container) {
+        let previous = self.demux.source.as_ref().map(SegmentSource::container);
+        if previous != Some(container) {
             let init = self.demux.init.as_deref();
             match SegmentSource::new(container, init) {
                 Ok(source) => {
                     self.demux.set_source(source);
                     self.sent_config = None;
+                    // A demux reset (source gone, same container) keeps
+                    // the sticky origin; only a real container switch
+                    // invalidates it.
+                    if previous.is_some() {
+                        self.stable_origin = None;
+                    }
                 }
                 Err(error) => {
                     warn!(%error, "media: cannot demux this segment");
@@ -987,7 +1017,21 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // first TS segment before its parameter sets) sends nothing, and
         // the units it still offers are held by the client until the
         // segment that completes the config.
-        let config = source.stream_config();
+        let mut config = source.stream_config();
+        // Stamp the broadcast-timeline origin (this producer's anchor
+        // offset) so the client can report consumed positions in
+        // broadcast ms. Zero until the first access unit anchors it;
+        // the changed config then re-sends at the next segment.
+        if let Some(video) = &mut config.video {
+            let anchor = match container {
+                Container::Ts => self.demux.shared_anchor,
+                Container::Fmp4 => self.demux.anchor[0],
+            };
+            if let Some(anchor) = anchor {
+                self.stable_origin = Some(anchor);
+            }
+            video.origin_ms = self.stable_origin.unwrap_or(0);
+        }
         if (config.video.is_some() || config.audio.is_some())
             && self.sent_config.as_ref() != Some(&config)
         {
@@ -995,6 +1039,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 sink.send(&config);
             }
             self.sent_config = Some(config);
+            self.video_gap = false;
         }
         // The carrier's budget is per path and moves with PMTU discovery, so it
         // is read here rather than once for the life of the connection. The
@@ -1012,6 +1057,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 meta.sequence,
                 meta.start_ms.get(),
                 align,
+                container,
             )
             .await;
         self.demux.restore(source);
@@ -1032,6 +1078,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         sequence: u64,
         segment_ms: u64,
         align: Option<u64>,
+        container: Container,
     ) -> Outcome {
         let (mut seen_v, mut seen_a) = (0u64, 0u64);
         for unit in units {
@@ -1046,7 +1093,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             // The anchor is taken before the seek filter: it is the mapping for
             // the whole track, and the units before the keyframe are still part
             // of the segment's clock.
-            let media_ms = self.anchor(unit, segment_ms);
+            let media_ms = self.anchor(unit, segment_ms, container);
             if !self.live_anchored {
                 self.live_anchored = true;
                 // Only when the estimate is still unanchored: a lane the
@@ -1122,7 +1169,25 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 // back): advance the frontier so replays skip it by index
                 // instead of re-counting it as superseded every cycle.
                 self.sent_through[slot] = Some((sequence, idx));
+                if unit.track == Track::Video {
+                    self.video_gap = true;
+                }
                 continue;
+            }
+            // A supersede drop punched a hole in the video stream:
+            // hold every video unit until the next keyframe, and
+            // re-send the config at the next segment feed (the
+            // client's cue to flush), instead of shipping frames
+            // whose references were dropped.
+            if unit.track == Track::Video && self.video_gap {
+                if unit.keyframe {
+                    self.video_gap = false;
+                    self.sent_config = None;
+                } else {
+                    self.handle.note_drop(unit.track, now);
+                    self.sent_through[slot] = Some((sequence, idx));
+                    continue;
+                }
             }
 
             let priority = Priority::of(unit.track.class(), self.handle.at_edge(now));
@@ -1160,20 +1225,24 @@ impl<S: Sink + 'static> LaneProducer<S> {
     ///
     /// The playlist says where a segment starts; the container says where its
     /// samples are. The difference is the track's origin, and it is constant, so
-    /// it is taken once per track and reused.
-    fn anchor(&mut self, unit: AccessUnit<'_>, segment_ms: u64) -> u64 {
-        let slot = match unit.track {
-            Track::Video => 0,
-            Track::Audio => 1,
-        };
+    /// it is taken once and reused. TS has one container clock for both tracks,
+    /// so its offset is shared: per-track offsets there map each track's first
+    /// unit to the same segment start and erase the true A/V offset within
+    /// the segment (measured as seconds of desync on live TS). fMP4 tracks
+    /// have independent timelines and keep per-track offsets.
+    fn anchor(&mut self, unit: AccessUnit<'_>, segment_ms: u64, container: Container) -> u64 {
         let container_ms = unit.pts_ms();
-        let offset = if let Some(offset) = self.demux.anchor[slot] {
-            offset
-        } else {
-            let offset =
-                i64::try_from(segment_ms).unwrap_or(0) - i64::try_from(container_ms).unwrap_or(0);
-            self.demux.anchor[slot] = Some(offset);
-            offset
+        let fresh =
+            i64::try_from(segment_ms).unwrap_or(0) - i64::try_from(container_ms).unwrap_or(0);
+        let offset = match container {
+            Container::Ts => *self.demux.shared_anchor.get_or_insert(fresh),
+            Container::Fmp4 => {
+                let slot = match unit.track {
+                    Track::Video => 0,
+                    Track::Audio => 1,
+                };
+                *self.demux.anchor[slot].get_or_insert(fresh)
+            }
         };
         let media = i64::try_from(container_ms).unwrap_or(0) + offset;
         u64::try_from(media).unwrap_or(0)
@@ -1201,9 +1270,20 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // over seconds of media.
         let buffer = u64::from(self.handle.buffer_ms());
         let resume_below = buffer.saturating_sub((buffer / 4).min(2_000));
+        // Anti-deadlock: if the sent frontier has not moved for 10 s
+        // while paused, the client's reported position is stale or
+        // in another timeline and the estimate will never drain —
+        // resume anyway and let the push rule re-fill from the
+        // frontier (measured: a muted lane wedged indefinitely with
+        // the producer paused at 22 s "ahead", client starved).
+        let stuck_sent = self.handle.sent_ms();
+        let stuck_since = Instant::now();
         loop {
             let now = Instant::now();
-            if self.handle.buffered_ahead_ms(now) < resume_below {
+            if self.handle.buffered_ahead_ms(now) < resume_below
+                || (self.handle.sent_ms() == stuck_sent
+                    && stuck_since.elapsed() >= Duration::from_secs(10))
+            {
                 break;
             }
             while let Some(message) = self.stream.try_next() {
@@ -1723,17 +1803,30 @@ mod tests {
             );
             assert!(audio.sample_rate > 0);
 
-            // A second segment proves nothing new, so sends nothing.
+            // The second segment carries the anchor origin the first
+            // could not know yet (taken at its first access unit), so
+            // the configuration re-sends once with origin_ms stamped;
+            // after that it is stable.
             harness.segment_at(&bytes, 2, 2_000);
             compio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(harness.sent_configs().len(), 1);
+            assert_eq!(harness.sent_configs().len(), 2);
+            let corrected = harness.sent_configs()[1]
+                .1
+                .video
+                .as_ref()
+                .expect("video config")
+                .origin_ms;
+            assert_ne!(corrected, 0, "the anchor origin is stamped");
 
             // A discontinuity restarts the timelines: the same configuration
             // is sent again.
             let _ = harness.feed.try_send(SegmentMessage::Discontinuity());
             harness.segment_at(&bytes, 3, 4_000);
-            until(|| harness.sent_configs().len() == 2).await;
-            assert_eq!(harness.sent_configs()[1].1, *config);
+            until(|| harness.sent_configs().len() == 3).await;
+            // The discontinuity cleared the anchor, but the producer
+            // stamps its sticky origin, so the re-send is identical.
+            assert_eq!(harness.sent_configs()[2].1, harness.sent_configs()[1].1);
+            let _ = config;
             harness.stop();
         });
     }

@@ -47,8 +47,8 @@ pub fn renderer(
     surface: &Arc<dyn Surface>,
     target: RenderTarget,
     display: &Rc<crate::settings::Display>,
-    video: Arc<Mutex<Option<Arc<VideoSlot>>>>,
-    video_rect: Arc<Mutex<Option<VideoRect>>>,
+    video: Arc<Mutex<std::collections::HashMap<siphon_shared::riffle::StreamKey, Arc<VideoSlot>>>>,
+    video_rect: Arc<Mutex<std::collections::HashMap<u64, VideoRect>>>,
 ) -> Result<Box<dyn Renderer>, AppError> {
     let gpu_surface = Arc::clone(surface)
         .gpu_shared()

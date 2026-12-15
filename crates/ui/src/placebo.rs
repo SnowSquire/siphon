@@ -259,8 +259,22 @@ impl Placebo {
     }
 
     /// Renders `image` (or just the target's overlays) into `target`.
-    pub fn render(&self, image: Option<&pl::pl_frame>, target: &pl::pl_frame) -> bool {
-        let params = pl::pl_render_params::default();
+    ///
+    /// `skip_target_clearing` matters for compositing several images into
+    /// one target: libplacebo clears a cropped target before drawing (and
+    /// the null-image overlay pass clears unconditionally), so every pass
+    /// after the first must skip clearing or it erases the passes before
+    /// it (measured: only the UI survived, every video tile black).
+    pub fn render(
+        &self,
+        image: Option<&pl::pl_frame>,
+        target: &pl::pl_frame,
+        skip_target_clearing: bool,
+    ) -> bool {
+        let params = pl::pl_render_params {
+            skip_target_clearing,
+            ..Default::default()
+        };
         // SAFETY: both frames describe live textures on this GPU, and the render
         // params are libplacebo's own defaults (null pointers, black background).
         unsafe {
@@ -349,6 +363,19 @@ impl Placebo {
     pub fn finish(&self) {
         // SAFETY: the GPU is live for the borrow.
         unsafe { pl::pl_gpu_finish(self.gpu) };
+    }
+
+    /// Blocks until no pending GPU work still uses `tex` (the
+    /// documented `pl_tex_poll` loop). Unlike `finish` (a full
+    /// device drain), this waits only for this texture's last use,
+    /// so VAAPI decode submissions queued meanwhile are not stalled
+    /// behind every present.
+    pub fn poll_texture(&self, tex: pl::pl_tex) {
+        if tex.is_null() {
+            return;
+        }
+        // SAFETY: `tex` is a live texture on this GPU.
+        while unsafe { pl::pl_tex_poll(self.gpu, tex, u64::MAX) } {}
     }
 }
 

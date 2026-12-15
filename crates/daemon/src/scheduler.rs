@@ -61,6 +61,9 @@ pub struct ConsumerRegistration {
 struct Consumer {
     tx: Sender<SegmentMessage>,
     lossy: bool,
+    /// Registered wanting the retained window (disk output), so the
+    /// first reload's old window items are delivered to it.
+    backlog: bool,
 }
 
 impl Consumer {
@@ -276,6 +279,11 @@ pub struct StreamScheduler {
     /// The stream was parked with nobody reading, so the next reload starts at
     /// the live edge instead of replaying the playlist's window.
     resume_at_edge: bool,
+    /// Set until the first successful reload after creation/reset: on that
+    /// reload the playlist lists the whole retained window, and a live
+    /// viewer (a lane that did not ask for backlog) must get only its
+    /// newest segment, not start ~30 s behind.
+    priming: bool,
     last_segment_dur: Duration,
     metrics: Option<Rc<StreamMetrics>>,
 }
@@ -309,6 +317,7 @@ impl StreamScheduler {
             readers: Vec::new(),
 
             resume_at_edge: false,
+            priming: true,
             last_segment_dur: Duration::from_secs(5),
             metrics: None,
         }
@@ -392,6 +401,7 @@ impl StreamScheduler {
         self.init_window.borrow_mut().take();
         self.prefetches.clear();
         self.live_window.borrow_mut().clear();
+        self.priming = true;
     }
 
     /// Adopt every queued registration. `false` means the channel is closed and
@@ -413,7 +423,7 @@ impl StreamScheduler {
 
         let ConsumerRegistration { tx, backlog, lossy } = registration;
         debug!(backlog, lossy, "new sender");
-        let consumer = Consumer { tx, lossy };
+        let consumer = Consumer { tx, lossy, backlog };
         if let Some(init) = &self.window.init
             && !consumer.send(
                 SegmentMessage::Init {
@@ -455,6 +465,7 @@ impl StreamScheduler {
         self.init_window.borrow_mut().take();
         self.live_window.borrow_mut().clear();
         self.resume_at_edge = true;
+        self.priming = true;
         loop {
             match next_reader(self.receive.clone(), Rc::clone(&self.reader_wake)).await {
                 Some(registration) => {
@@ -539,6 +550,7 @@ impl StreamScheduler {
         &mut self,
         url: &str,
         meta: SegmentMeta,
+        send_to_live: bool,
     ) -> eros::Result<(), (ArenaFull, kanal::SendError)> {
         let expected_sequence = meta.sequence;
         let duration_ms = meta.duration_ms;
@@ -592,8 +604,13 @@ impl StreamScheduler {
                 .union()?;
         }
 
-        self.readers
-            .retain_unordered(|reader| reader.send(segment.clone().into(), "segment"));
+        self.readers.retain_unordered(|reader| {
+            if reader.backlog || send_to_live {
+                reader.send(segment.clone().into(), "segment")
+            } else {
+                true
+            }
+        });
 
         self.last_segment_dur = duration;
 
@@ -733,8 +750,19 @@ impl StreamScheduler {
         // window's old map (the top of a refreshed playlist) and then the newer
         // map again on every reload.
         let mut pending_init = None;
+        let mut events = Vec::new();
         for event in Playlist::new(manifest) {
-            match event.union()? {
+            events.push(event.union()?);
+        }
+        let newest_live = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Media(media) if !media.is_ad => Some(media.meta.sequence),
+                _ => None,
+            })
+            .max();
+        for event in events {
+            match event {
                 Event::MediaSequence(front) => {
                     debug!("new front {front}");
                     if self.resume_at_edge {
@@ -769,7 +797,10 @@ impl StreamScheduler {
                         debug!(sequence = media.meta.sequence, uri, "applying playlist map");
                         self.apply_init(&uri).await.widen()?;
                     }
-                    self.dispatch_main(media.uri, media.meta).await.widen()?;
+                    let send_to_live = !self.priming || newest_live == Some(media.meta.sequence);
+                    self.dispatch_main(media.uri, media.meta, send_to_live)
+                        .await
+                        .widen()?;
                 }
                 Event::Prefetch { uri, sequence } => {
                     if !self.window.wants_prefetch(sequence) {
@@ -793,6 +824,7 @@ impl StreamScheduler {
         }
 
         self.window.publish(&self.live_window, &self.init_window);
+        self.priming = false;
         if let Some(metrics) = &self.metrics {
             metrics.segment_tail.set(self.window.segment_tail);
             metrics.prefetch_tail.set(self.window.prefetch_tail);
@@ -831,7 +863,11 @@ mod tests {
     #[test]
     fn a_full_consumer_queue_is_dropped() {
         let (tx, rx) = kanal::bounded(1);
-        let consumer = Consumer { tx, lossy: false };
+        let consumer = Consumer {
+            tx,
+            lossy: false,
+            backlog: false,
+        };
 
         assert!(consumer.send(SegmentMessage::Discontinuity(), "first"));
         // No receiver poll happened, so the queue is full: the consumer is dropped.
@@ -851,7 +887,11 @@ mod tests {
     #[test]
     fn a_lossy_consumer_keeps_going_when_full() {
         let (tx, rx) = kanal::bounded(1);
-        let consumer = Consumer { tx, lossy: true };
+        let consumer = Consumer {
+            tx,
+            lossy: true,
+            backlog: false,
+        };
 
         assert!(consumer.send(SegmentMessage::Discontinuity(), "first"));
         assert!(consumer.send(SegmentMessage::Discontinuity(), "second"));

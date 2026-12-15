@@ -42,6 +42,8 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -165,6 +167,9 @@ const PENDING_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Default)]
 struct LaneFeed {
     configured: bool,
+    /// The stream this lane belongs to, learned from its config: packets
+    /// carry only the lane number, so this is the fan-out routing key.
+    key: Option<StreamKey>,
     pending: VecDeque<Packet>,
     pending_bytes: usize,
 }
@@ -196,21 +201,30 @@ impl LaneFeed {
     }
 }
 
+/// Per-stream feed senders, registered by the app as players start and
+/// removed as they stop. One shared registry (not a receiver handed from
+/// player to player) is what makes multi-player fan-out structural: a
+/// player can only ever receive its own stream's messages, and a player
+/// stopping cannot strand the next one's feed.
+pub type FeedSinks = Arc<Mutex<HashMap<StreamKey, kanal::AsyncSender<FeedMsg>>>>;
+
 /// The production sink: completed access units, copied into [`Packet`]s and
 /// forwarded to the decoder — but per lane, only behind that lane's
-/// configuration.
+/// configuration, and per stream to whichever player registered for it.
 ///
-/// Completed units queue here first and [`Self::drain`] awaits channel
-/// space: a full feed applies backpressure to the receiver task instead
-/// of dropping the unit (measured at lane open: the daemon's initial
-/// burst overflowed the bounded channel and dropped ~560 packets that
-/// the decoder would have played). The queue is memory-bounded in
-/// practice by the daemon's buffer-ahead cap (~10 s of media), since
-/// the producer stops offering past it. Only a closed feed still drops,
+/// Completed units queue here first (per stream) and [`Self::drain`]
+/// awaits channel space: a full feed applies backpressure to the receiver
+/// task instead of dropping the unit (measured at lane open: the daemon's
+/// initial burst overflowed the bounded channel and dropped ~560 packets
+/// that the decoder would have played). The queues are memory-bounded in
+/// practice by the daemon's buffer-ahead cap (~10 s of media per stream),
+/// since producers stop offering past it. Only a closed feed still drops,
 /// counted by class like before.
 pub struct FeedSink {
-    tx: kanal::AsyncSender<FeedMsg>,
-    queue: VecDeque<FeedMsg>,
+    sinks: FeedSinks,
+    /// Test-only single sender used when no player is registered.
+    fallback: Option<kanal::AsyncSender<FeedMsg>>,
+    queues: HashMap<StreamKey, VecDeque<FeedMsg>>,
     lanes: HashMap<u16, LaneFeed>,
     dropped_video: u64,
     dropped_audio: u64,
@@ -218,14 +232,34 @@ pub struct FeedSink {
 
 impl FeedSink {
     #[must_use]
-    pub fn new(tx: kanal::AsyncSender<FeedMsg>) -> Self {
+    pub fn new(sinks: FeedSinks) -> Self {
         Self {
-            tx,
-            queue: VecDeque::new(),
+            sinks,
+            fallback: None,
+            queues: HashMap::new(),
             lanes: HashMap::new(),
             dropped_video: 0,
             dropped_audio: 0,
         }
+    }
+
+    /// Test sink: every stream routes to the one channel.
+    #[cfg(test)]
+    fn with_fallback(tx: kanal::AsyncSender<FeedMsg>) -> Self {
+        Self {
+            fallback: Some(tx),
+            ..Self::new(Arc::new(Mutex::new(HashMap::new())))
+        }
+    }
+
+    fn sender_for(&self, key: &StreamKey) -> Option<kanal::AsyncSender<FeedMsg>> {
+        let registered = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        registered.or_else(|| self.fallback.clone())
     }
 
     /// Packets dropped because the feed would not take them, by class.
@@ -244,54 +278,115 @@ impl FeedSink {
         }
     }
 
-    /// Queues one packet for the decoder, behind everything queued
-    /// before it, and tries to flush into the channel.
+    /// Queues one packet for its stream's decoder, behind everything
+    /// queued for that stream before it, and tries to flush.
     fn forward(&mut self, packet: Packet) {
-        self.queue.push_back(FeedMsg::Packet(packet));
-        self.try_drain();
+        let Some(key) = self
+            .lanes
+            .get(&packet.lane)
+            .and_then(|feed| feed.key.clone())
+        else {
+            return;
+        };
+        self.queues
+            .entry(key.clone())
+            .or_default()
+            .push_back(FeedMsg::Packet(packet));
+        self.try_drain_key(&key);
     }
 
-    /// Sends queued messages while the channel takes them without
-    /// waiting. Returns when the channel is full (the rest stays queued
-    /// for [`Self::drain`]) or the queue is empty. A closed feed drops
-    /// and counts the remainder by class.
-    fn try_drain(&mut self) {
-        while !self.queue.is_empty() {
-            // `try_send_option` leaves the message in the option on
-            // both full and closed, so it goes back only when full.
-            let mut message = Some(
-                self.queue
-                    .pop_front()
-                    .expect("the queue was just checked non-empty"),
-            );
-            match self.tx.try_send_option(&mut message) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.queue.push_front(message.expect("still queued"));
-                    break;
-                }
-                Err(_) => {
-                    if let Some(FeedMsg::Packet(packet)) = message {
-                        self.note_dropped(packet.class);
+    /// Sends one stream's queued messages while its channel takes them
+    /// without waiting; a full channel (or no registered player yet)
+    /// leaves the rest queued for [`Self::drain`]. A closed feed drops
+    /// and counts by class.
+    fn try_drain_key(&mut self, key: &StreamKey) {
+        let Some(tx) = self.sender_for(key) else {
+            return;
+        };
+        let dropped = {
+            let Some(queue) = self.queues.get_mut(key) else {
+                return;
+            };
+            let mut dropped: Vec<Class> = Vec::new();
+            while !queue.is_empty() {
+                // `try_send_option` leaves the message in the option on
+                // both full and closed, so it goes back only when full.
+                let mut message = Some(
+                    queue
+                        .pop_front()
+                        .expect("the queue was just checked non-empty"),
+                );
+                match tx.try_send_option(&mut message) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        queue.push_front(message.expect("still queued"));
+                        break;
+                    }
+                    Err(_) => {
+                        if let Some(FeedMsg::Packet(packet)) = message {
+                            dropped.push(packet.class);
+                        }
                     }
                 }
             }
+            dropped
+        };
+        for class in dropped {
+            self.note_dropped(class);
         }
     }
 
-    /// Sends everything queued, waiting for channel space. This is the
-    /// receiver task's backpressure point: while it waits, no further
-    /// datagrams are read and the sender's own queues absorb the burst
-    /// instead of the units being dropped here.
+    fn try_drain(&mut self) {
+        let keys: Vec<StreamKey> = self.queues.keys().cloned().collect();
+        for key in keys {
+            self.try_drain_key(&key);
+        }
+    }
+
+    /// Sends everything queued that has a registered player, waiting for
+    /// channel space. This is the receiver task's backpressure point:
+    /// while it waits, no further datagrams are read and the sender's own
+    /// queues absorb the burst instead of the units being dropped here.
+    /// Items for streams with no player yet stay queued (bounded by the
+    /// producer's buffer-ahead cap) and flush when one registers.
     pub async fn drain(&mut self) {
         loop {
             self.try_drain();
-            let Some(message) = self.queue.pop_front() else {
+            // One awaited send per pass, on the first queued stream that
+            // has a player; other streams already try-drained above.
+            let mut candidate: Option<(StreamKey, kanal::AsyncSender<FeedMsg>)> = None;
+            for (key, queue) in &self.queues {
+                if queue.is_empty() {
+                    continue;
+                }
+                if let Some(tx) = self.sender_for(key) {
+                    candidate = Some((key.clone(), tx));
+                    break;
+                }
+            }
+            let Some((key, tx)) = candidate else {
                 return;
             };
-            match self.tx.send(message).await {
-                Ok(()) => {}
-                Err(_) => return,
+            let message = self
+                .queues
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front)
+                .expect("the candidate queue was just found non-empty");
+            let dropped_class = match &message {
+                FeedMsg::Packet(packet) => Some(packet.class),
+                FeedMsg::Config { .. } => None,
+            };
+            if tx.send(message).await.is_err() {
+                // The player is gone (unregistered between try_drain and
+                // the send): unregister it so its remaining queue holds
+                // for a future registration instead of spinning here,
+                // and count the lost message.
+                if let Ok(mut sinks) = self.sinks.lock() {
+                    sinks.remove(&key);
+                }
+                if let Some(class) = dropped_class {
+                    self.note_dropped(class);
+                }
             }
         }
     }
@@ -299,18 +394,26 @@ impl FeedSink {
     /// A lane's configuration arrived: queue it, then everything held
     /// behind it, in order. Called by [`run`] as control updates arrive; a
     /// re-sent config (unchanged) forwards again, which is the flush cue.
-    pub fn set_config(&mut self, lane: u16, key: StreamKey, config: StreamConfig) {
-        self.queue.push_back(FeedMsg::Config { lane, key, config });
+    pub fn set_config(&mut self, lane: u16, key: &StreamKey, config: StreamConfig) {
+        self.queues
+            .entry(key.clone())
+            .or_default()
+            .push_back(FeedMsg::Config {
+                lane,
+                key: key.clone(),
+                config,
+            });
         let pending = {
             let feed = self.lanes.entry(lane).or_default();
             feed.configured = true;
+            feed.key = Some(key.clone());
             feed.pending_bytes = 0;
             std::mem::take(&mut feed.pending)
         };
         for packet in pending {
             self.forward(packet);
         }
-        self.try_drain();
+        self.try_drain_key(key);
     }
 }
 
@@ -765,7 +868,7 @@ async fn arrive(source: &Source) -> Arrival {
 pub async fn run(
     source: Source,
     events: kanal::Sender<UiEvent>,
-    feed: kanal::AsyncSender<FeedMsg>,
+    feed: FeedSinks,
     configs: kanal::Receiver<(u16, StreamKey, StreamConfig)>,
 ) {
     let mut receiver = MediaReceiver::new(FeedSink::new(feed));
@@ -781,7 +884,7 @@ pub async fn run(
         // segment behind its packets is the normal QUIC case, and the tick
         // alone would hold a whole segment for up to 100 ms.
         while let Ok(Some((lane, key, config))) = configs.try_recv() {
-            receiver.sink_mut().set_config(lane, key, config);
+            receiver.sink_mut().set_config(lane, &key, config);
         }
         // Backpressure point: wait for feed space before reading more,
         // so a decoder-side backlog queues here (bounded by the
@@ -1099,6 +1202,7 @@ mod tests {
                 timescale: 90_000,
                 width: 1920,
                 height: 1080,
+                origin_ms: 0,
             }),
             audio: None,
         }
@@ -1107,7 +1211,10 @@ mod tests {
     /// A receiver feeding a real channel, with a capacity a test can fill.
     fn feed_receiver(cap: usize) -> (MediaReceiver<FeedSink>, kanal::Receiver<FeedMsg>) {
         let (tx, rx) = kanal::bounded(cap);
-        (MediaReceiver::new(FeedSink::new(tx.to_async())), rx)
+        (
+            MediaReceiver::new(FeedSink::with_fallback(tx.to_async())),
+            rx,
+        )
     }
 
     fn next_feed(rx: &kanal::Receiver<FeedMsg>) -> Option<FeedMsg> {
@@ -1129,7 +1236,7 @@ mod tests {
 
         receiver
             .sink_mut()
-            .set_config(4, StreamKey::new(4, None), test_config());
+            .set_config(4, &StreamKey::new(4, None), test_config());
         match next_feed(&rx) {
             Some(FeedMsg::Config { lane, config, .. }) => {
                 assert_eq!(lane, 4);
@@ -1155,7 +1262,7 @@ mod tests {
         let (mut receiver, rx) = feed_receiver(8);
         receiver
             .sink_mut()
-            .set_config(1, StreamKey::new(1, None), test_config());
+            .set_config(1, &StreamKey::new(1, None), test_config());
         for datagram in fragments(2, Class::Video, 1, (5, 5), true, &[0x01; 10], 100) {
             receiver.push(&datagram, now);
         }
@@ -1189,7 +1296,7 @@ mod tests {
         let (mut receiver, rx) = feed_receiver(1);
         receiver
             .sink_mut()
-            .set_config(1, StreamKey::new(1, None), test_config());
+            .set_config(1, &StreamKey::new(1, None), test_config());
         for datagram in fragments(1, Class::Video, 1, (7, 7), true, &[0x03; 10], 100) {
             receiver.push(&datagram, now);
         }

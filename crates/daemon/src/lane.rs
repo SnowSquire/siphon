@@ -35,8 +35,10 @@ use siphon_shared::riffle::StreamPlayback;
 use crate::media::wire::Track;
 
 /// The client's buffer is clamped to these, in milliseconds
-/// (`notes/riffle.md`, "Push, not pull").
-pub const MIN_BUFFER_MS: u32 = 1_000;
+/// (`notes/riffle.md`, "Push, not pull"). Zero disables the cap: the
+/// daemon forwards every access unit as it arrives (the mpv
+/// `cache-pause=no` mode, and the right default on the local socket).
+pub const MIN_BUFFER_MS: u32 = 0;
 pub const MAX_BUFFER_MS: u32 = 120_000;
 
 /// A lane this close to the live edge is an edge lane and gets its datagrams
@@ -214,7 +216,9 @@ impl LaneHandle {
     /// cannot pass the edge, because the data does not exist yet.
     #[must_use]
     pub fn may_send(&self, now: Instant) -> bool {
-        if !self.has_sent() {
+        // Zero buffer is forward-on-arrival: the client drains at 1x via
+        // its own clock, so there is nothing to cap.
+        if self.buffer_ms() == 0 || !self.has_sent() {
             return true;
         }
         self.sent_ms()
@@ -250,7 +254,16 @@ impl LaneHandle {
     /// segment's jitter without ever shipping a whole segment of the past.
     #[must_use]
     pub fn superseded(&self, media_ms: u64, now: Instant) -> bool {
-        media_ms.saturating_add(SUPERSEDE_MARGIN_MS) < self.playhead_ms(now)
+        // Clamp the estimate to what could have been sent: a reported
+        // position that jumps ahead of the sent frontier (a pts
+        // anchor jump) must not make the producer drop the very
+        // media the client needs next — measured as a permanent
+        // wedge (producer superseding the whole retained replay
+        // while the client starved with an empty inbox).
+        let playhead = self
+            .playhead_ms(now)
+            .min(self.sent_ms().saturating_add(u64::from(self.buffer_ms())));
+        media_ms.saturating_add(SUPERSEDE_MARGIN_MS) < playhead
     }
 
     /// The newest media timestamp handed to the sender, across both tracks.
@@ -741,7 +754,7 @@ mod tests {
         );
         let view = lanes.view(&key(7), start, 0).unwrap();
         assert_eq!(view.rate, 1.0);
-        assert_eq!(lanes.handle(&key(7)).unwrap().buffer_ms(), MIN_BUFFER_MS);
+        assert_eq!(lanes.handle(&key(7)).unwrap().buffer_ms(), 0);
 
         lanes.open(
             key(7),

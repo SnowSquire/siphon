@@ -649,10 +649,39 @@ function notFound(res: ServerResponse): void {
 
 const spark_time_ms = Date.now() - START_MS / SPEED;
 
-/** The one channel the fixtures belong to. */
+/** The channel(s) the fixtures belong to. `MOCK_CHANNELS="login:id,..."`
+ * serves several channels over the one fixture set (every channel's
+ * pipeline fetches the same segment paths; only the GQL identity
+ * differs) for multi-stream load tests; unset keeps the legacy
+ * single-channel `MOCK_LOGIN`/`MOCK_CHANNEL_ID`. */
 const MOCK_LOGIN = process.env.MOCK_LOGIN ?? "sunnys";
 const MOCK_CHANNEL_ID = process.env.MOCK_CHANNEL_ID ?? "7";
 const MOCK_BROADCAST_ID = "42";
+interface MockChannel {
+  login: string;
+  id: string;
+  broadcastId: string;
+}
+const MOCK_USERS: MockChannel[] = (process.env.MOCK_CHANNELS ?? "")
+  .split(",")
+  .map((entry) => entry.trim())
+  .filter(Boolean)
+  .map((entry, i) => {
+    const [login, id] = entry.split(":");
+    return {
+      login: (login ?? "").toLowerCase(),
+      id: id || String(9101 + i),
+      broadcastId: String(42 + i),
+    };
+  });
+if (MOCK_USERS.length === 0) {
+  MOCK_USERS.push({
+    login: MOCK_LOGIN.toLowerCase(),
+    id: MOCK_CHANNEL_ID,
+    broadcastId: MOCK_BROADCAST_ID,
+  });
+}
+const MOCK_PRIMARY = MOCK_USERS[0];
 /** A 1x1 transparent PNG, so the avatar fetch is not a 404 storm. */
 const AVATAR = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -666,25 +695,32 @@ async function readBody(req: import("node:http").IncomingMessage): Promise<strin
 }
 
 /** The GQL shape `gql.rs` and `variant.rs` parse, for one mock channel. */
-function mockUser(origin: string) {
+function mockUserFor(channel: MockChannel, origin: string) {
   return {
-    id: MOCK_CHANNEL_ID,
-    login: MOCK_LOGIN,
+    id: channel.id,
+    login: channel.login,
     chatColor: "#009146",
-    displayName: "Sunnys 🌈",
+    displayName:
+      channel === MOCK_PRIMARY && MOCK_USERS.length === 1
+        ? "Sunnys 🌈"
+        : channel.login,
     profileImageURL: `${origin}/avatar.png`,
     broadcastSettings: {
       title: "🎉 mock broadcast 🔥 ✨",
       game: { id: "1", name: "Mock", displayName: "Mock" },
     },
     stream: {
-      id: MOCK_BROADCAST_ID,
+      id: channel.broadcastId,
       createdAt: new Date(Date.now() - 60_000).toISOString(),
       viewersCount: 1,
       collaborationViewersCount: 0,
     },
     lastBroadcast: null,
   };
+}
+
+function mockUser(origin: string) {
+  return mockUserFor(MOCK_PRIMARY, origin);
 }
 
 /** TV device-flow login, modeled for the offline dev loop. The mode picks
@@ -816,23 +852,25 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
   switch (operation) {
     case "UserByLogin": {
       const wanted = String(variables?.login ?? "").toLowerCase();
-      if (wanted !== MOCK_LOGIN.toLowerCase()) return { data: { user: null } };
-      return { data: { user: mockUser(origin) } };
+      const channel = MOCK_USERS.find((c) => c.login === wanted);
+      if (!channel) return { data: { user: null } };
+      return { data: { user: mockUserFor(channel, origin) } };
     }
     case "UsersByIds": {
       const ids = (variables?.ids ?? []) as string[];
-      const user = mockUser(origin);
       const account = {
-        ...user,
+        ...mockUser(origin),
         id: "424242",
         login: "mockuser",
         displayName: "Mock User",
       };
       return {
         data: {
-          users: ids.map((id) =>
-            String(id) === "424242" ? account : String(id) === user.id ? user : null,
-          ),
+          users: ids.map((id) => {
+            if (String(id) === "424242") return account;
+            const channel = MOCK_USERS.find((c) => c.id === String(id));
+            return channel ? mockUserFor(channel, origin) : null;
+          }),
         },
       };
     }

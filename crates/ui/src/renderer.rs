@@ -7,13 +7,16 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+#[cfg(all(feature = "video", target_os = "linux"))]
 use std::time::Instant;
 
 use libplacebo_sys as pl;
+use siphon_shared::riffle::StreamKey;
 use zgui::atlas::TextureSink;
 use zgui::bits::DamageSet;
 use zgui::render::ExternalTexture;
@@ -68,21 +71,30 @@ pub struct UiRenderer {
     height: u32,
     /// A white texel mask for the diagnostics square.
     nits_mask: Option<pl::pl_tex>,
-    /// The watched lane's frame slot (set by the app when a lane opens,
-    /// cleared when it closes), when this platform has video at all.
-    video: Arc<Mutex<Option<Arc<VideoSlot>>>>,
-    /// Where the Watch surface sits, re-read every present.
-    video_rect: Arc<Mutex<Option<VideoRect>>>,
-    /// The frame currently mapped for presenting.
+    /// Every watched lane's frame slot, by stream (set by the app when
+    /// a lane's player starts, removed when it stops), when this
+    /// platform has video at all.
+    #[cfg_attr(not(all(feature = "video", target_os = "linux")), allow(dead_code))]
+    video: Arc<Mutex<HashMap<StreamKey, Arc<VideoSlot>>>>,
+    /// Where each wall tile sits, by channel id, re-read every present.
+    #[cfg_attr(not(all(feature = "video", target_os = "linux")), allow(dead_code))]
+    video_rect: Arc<Mutex<HashMap<u64, VideoRect>>>,
+    /// The frame currently mapped for presenting, per stream.
     #[cfg(all(feature = "video", target_os = "linux"))]
-    mapped: Option<MappedVideo>,
-    /// The slot `mapped` came from: a swap replaces the slot, and the
-    /// new stream's pts must not be filtered against the old stream's
-    /// last mapped pts (measured: switching channels left the old
-    /// frame frozen while the new player's every frame discarded as
-    /// stale, presented stuck at 0).
+    mapped: HashMap<StreamKey, MappedVideo>,
+    /// The slot each mapped frame came from: a swap replaces the slot,
+    /// and the new stream's pts must not be filtered against the old
+    /// stream's last mapped pts (measured: switching channels left
+    /// the old frame frozen while the new player's every frame
+    /// discarded as stale, presented stuck at 0).
     #[cfg(all(feature = "video", target_os = "linux"))]
-    mapped_slot: Option<Arc<VideoSlot>>,
+    mapped_slots: HashMap<StreamKey, Arc<VideoSlot>>,
+    /// Replaced mapped frames awaiting unmap: retired during
+    /// `update_mapped_all`, unmapped after one batched GPU finish
+    /// instead of a `pl_gpu_finish` (full pipeline drain) per tile
+    /// per frame.
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    retired: Vec<MappedVideo>,
     /// When the last frame-import refusal was logged. Refusals are
     /// transient at a low rate (measured: a few per minute, the next
     /// frame maps fine), so they retry every frame and warn at most
@@ -101,8 +113,8 @@ impl UiRenderer {
         ui_texture: wgpu::Texture,
         graphics: SharedGraphics,
         gpu: Arc<Gpu>,
-        video: Arc<Mutex<Option<Arc<VideoSlot>>>>,
-        video_rect: Arc<Mutex<Option<VideoRect>>>,
+        video: Arc<Mutex<HashMap<StreamKey, Arc<VideoSlot>>>>,
+        video_rect: Arc<Mutex<HashMap<u64, VideoRect>>>,
         target: RenderTarget,
     ) -> eros::Result<Self> {
         let ui = placebo.wrap_wgpu(&ui_texture)?;
@@ -137,9 +149,12 @@ impl UiRenderer {
             video,
             video_rect,
             #[cfg(all(feature = "video", target_os = "linux"))]
-            mapped: None,
+            mapped: HashMap::new(),
             #[cfg(all(feature = "video", target_os = "linux"))]
-            mapped_slot: None,
+            mapped_slots: HashMap::new(),
+            #[cfg(all(feature = "video", target_os = "linux"))]
+            retired: Vec::new(),
+            #[cfg(all(feature = "video", target_os = "linux"))]
             #[cfg(all(feature = "video", target_os = "linux"))]
             last_import_warn: None,
         })
@@ -456,71 +471,115 @@ impl UiRenderer {
         self.rebuild(target, width, height);
     }
 
-    /// Prepares the mapped video frame for this present: maps the slot's
-    /// newest frame when it changed, unmapping the previous one only
-    /// after the GPU has finished with it (the map's textures alias the
-    /// frame's surfaces). A failed import retries on the next frame
-    /// (refusals are transient at a low rate; the warning is
-    /// rate-limited instead of latching the picture off).
+    /// Prepares every visible tile's mapped video frame for this present:
+    /// maps each slot's newest frame when it changed, unmapping the
+    /// previous one only after the GPU has finished with it (the map's
+    /// textures alias the frame's surfaces). A failed import retries on
+    /// the next frame (refusals are transient at a low rate; the warning
+    /// is rate-limited instead of latching the picture off).
     #[cfg(all(feature = "video", target_os = "linux"))]
-    fn update_mapped(&mut self) {
-        let Some(area) = *self
-            .video_rect
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        else {
-            return;
-        };
-        let _ = area;
-        let Some(slot) = self
-            .video
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        else {
-            return;
-        };
-        if !self
-            .mapped_slot
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+    fn update_mapped_all(&mut self) {
+        // Snapshot the slot map and visible channels first: the guards
+        // borrow `self` immutably, and the per-key work below needs
+        // `&mut self`.
+        let mut snapshot: [(StreamKey, Arc<VideoSlot>); 12] =
+            std::array::from_fn(|_| (StreamKey::new(0, None), Arc::new(VideoSlot::new())));
+        let mut visible: [u64; 12] = [0; 12];
+        let stale: Vec<StreamKey>;
+        let mut taken = 0;
         {
-            if self.mapped.is_some() {
-                self.placebo.finish();
-                self.unmap_mapped();
-            }
-            self.mapped_slot = Some(Arc::clone(&slot));
-        }
-        // One queued frame per draw, oldest first: the queue absorbs
-        // put bursts instead of the slot overwriting them unseen.
-        let after = self.mapped.as_ref().map(|mapped| mapped.pts_ms);
-        let Some(current) = slot.pop_newer_than(after) else {
-            return;
-        };
-        if self.mapped.is_some() {
-            self.placebo.finish();
-            self.unmap_mapped();
-        }
-        match self.map_frame(&current.frame) {
-            Ok(pl_frame) => {
-                self.mapped = Some(MappedVideo {
-                    frame: current.frame,
-                    pl_frame,
-                    pts_ms: current.pts_ms,
-                });
-                slot.note_presented();
-            }
-            Err(failure) => {
-                slot.put_front(current);
-                let now = Instant::now();
-                let stale = self
-                    .last_import_warn
-                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
-                if stale {
-                    self.last_import_warn = Some(now);
-                    tracing::warn!(target: "ui", "video frame import failed: {failure}");
+            let slots = self
+                .video
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rects = self
+                .video_rect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, slot) in slots.iter() {
+                if taken < snapshot.len() {
+                    snapshot[taken] = (key.clone(), Arc::clone(slot));
+                    taken += 1;
                 }
             }
+            for (i, id) in rects.keys().take(visible.len()).enumerate() {
+                visible[i] = *id;
+            }
+            drop(rects);
+            // Prune mapped frames whose player has gone.
+            stale = self
+                .mapped
+                .keys()
+                .filter(|key| !slots.contains_key(key))
+                .cloned()
+                .collect();
+            drop(slots);
+        }
+        for key in stale {
+            self.retire_key(&key);
+            self.mapped_slots.remove(&key);
+        }
+        for (key, slot) in &snapshot[..taken] {
+            // Tiles without a rect are not on screen: leave their frames
+            // queued (the slot bound recycles surfaces by eviction).
+            if !visible.contains(&key.channel) {
+                continue;
+            }
+            let identity_changed = !self
+                .mapped_slots
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, slot));
+            if identity_changed {
+                self.retire_key(key);
+                self.mapped_slots.insert(key.clone(), Arc::clone(slot));
+            }
+            // One queued frame per draw, oldest first: the queue absorbs
+            // put bursts instead of the slot overwriting them unseen.
+            let after = self.mapped.get(key).map(|mapped| mapped.pts_ms);
+            let Some(current) = slot.pop_newer_than(after) else {
+                continue;
+            };
+            self.retire_key(key);
+            let current_pts = current.pts_ms;
+            match self.map_frame(&current.frame) {
+                Ok(pl_frame) => {
+                    self.mapped.insert(
+                        key.clone(),
+                        MappedVideo {
+                            frame: current.frame,
+                            pl_frame,
+                            pts_ms: current_pts,
+                        },
+                    );
+                    slot.note_presented();
+                }
+                Err(failure) => {
+                    slot.put_front(current);
+                    let now = Instant::now();
+                    let stale = self
+                        .last_import_warn
+                        .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+                    if stale {
+                        self.last_import_warn = Some(now);
+                        tracing::warn!(target: "ui", "video frame import failed: {failure}");
+                    }
+                }
+            }
+        }
+        // Wait only for each retired frame's own last GPU use (its
+        // mapped textures alias surfaces the GPU may still be reading
+        // from the last present), then unmap them all. A full
+        // `pl_gpu_finish` here stalled VAAPI decode submissions
+        // queued behind the renders (measured: decode threads
+        // blocking in bursts at every present).
+        for mut mapped in self.retired.drain(..) {
+            for plane in &mapped.pl_frame.planes[..mapped.pl_frame.num_planes.max(0) as usize] {
+                self.placebo.poll_texture(plane.texture);
+            }
+            // SAFETY: `mapped.pl_frame` came from `pl_map_avframe_ex`
+            // on this GPU, the polls above drained its last use, and
+            // it is unmapped exactly once, here.
+            unsafe { pl::libav::pl_unmap_avframe(self.placebo.gpu(), &mut mapped.pl_frame) };
         }
     }
 
@@ -548,49 +607,39 @@ impl UiRenderer {
         Ok(out)
     }
 
-    /// Unmaps the current frame. The caller finishes the GPU first: the
-    /// mapped textures alias the frame's surfaces until then.
+    /// Retires the key's mapped frame for the batched unmap at the end
+    /// of `update_mapped_all` (see the `retired` field).
     #[cfg(all(feature = "video", target_os = "linux"))]
-    fn unmap_mapped(&mut self) {
-        if let Some(mut mapped) = self.mapped.take() {
+    fn retire_key(&mut self, key: &StreamKey) {
+        if let Some(old) = self.mapped.remove(key) {
+            self.retired.push(old);
+        }
+    }
+
+    /// Unmaps one mapped frame now. The caller finishes the GPU first:
+    /// the mapped textures alias the frame's surfaces until then.
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    fn unmap_key(&mut self, key: &StreamKey) {
+        if let Some(mut mapped) = self.mapped.remove(key) {
             // SAFETY: `mapped.pl_frame` came from `pl_map_avframe_ex` on
             // this GPU and is unmapped exactly once, here.
             unsafe { pl::libav::pl_unmap_avframe(self.placebo.gpu(), &mut mapped.pl_frame) };
         }
     }
 
-    /// The crop the video image takes in the swapchain target: the whole
-    /// target normally, or the letterboxed Watch surface when a frame is
-    /// mapped (`pl_render_image` maps the input crop to the output crop).
-    #[cfg(all(feature = "video", target_os = "linux"))]
     #[allow(
         clippy::cast_precision_loss,
         reason = "window and video sizes are well inside f32's exact integer range"
     )]
-    fn mapped_crop(&self, width: u32, height: u32) -> pl::pl_rect2df {
-        let full = pl::pl_rect2df {
-            x0: 0.0,
-            y0: 0.0,
-            x1: width as f32,
-            y1: height as f32,
-        };
-        let (Some(mapped), Some(area)) = (
-            &self.mapped,
-            *self
-                .video_rect
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ) else {
-            return full;
-        };
-        fit_rect(area, mapped.frame.width(), mapped.frame.height())
-    }
-
+    #[cfg_attr(
+        not(all(feature = "video", target_os = "linux")),
+        allow(clippy::needless_pass_by_ref_mut)
+    )]
     fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
         // Before the chain borrow below: replacing the mapped frame
         // finishes the GPU and unmaps, which needs `&mut self`.
         #[cfg(all(feature = "video", target_os = "linux"))]
-        self.update_mapped();
+        self.update_mapped_all();
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
         };
@@ -611,6 +660,40 @@ impl UiRenderer {
         )]
         let (ui_width_f, ui_height_f) = (self.width as f32, self.height as f32);
         let mut target = acquired.frame;
+
+        // Per-tile video passes: each mapped frame letterboxed into its
+        // tile's rect. Collected here because both the hole-punch below
+        // and the render passes need the crops.
+        #[cfg(all(feature = "video", target_os = "linux"))]
+        let (passes, pass_count) = {
+            let rects = self
+                .video_rect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let zero = pl::pl_rect2df {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 0.0,
+                y1: 0.0,
+            };
+            let mut passes = [(zero, pl::pl_frame::default()); 9];
+            let mut n = 0;
+            for (key, mapped) in &self.mapped {
+                if n >= passes.len() {
+                    break;
+                }
+                if let Some(rect) = rects.get(&key.channel) {
+                    passes[n] = (
+                        fit_rect(*rect, mapped.frame.width(), mapped.frame.height()),
+                        mapped.pl_frame,
+                    );
+                    n += 1;
+                }
+            }
+            (passes, n)
+        };
+        #[cfg(not(all(feature = "video", target_os = "linux")))]
+        let (passes, pass_count): ([(pl::pl_rect2df, pl::pl_frame); 0], usize) = ([], 0);
 
         // The canvas is larger than the UI whenever a drag is growing the
         // window. Extending the UI's own edge texels over the rest means the
@@ -716,7 +799,8 @@ impl UiRenderer {
         // Function-scoped like `parts`/`flat` above: the overlay struct
         // only borrows these, and `placebo.render` reads them later in
         // this same call — a block-scoped strips array would dangle.
-        let mut hole_parts = [full; 4];
+        #[cfg(all(feature = "video", target_os = "linux"))]
+        let mut hole_parts = [full; 40];
         let overlay = if std::env::var_os("SIPHON_UI_CONST").is_some()
             && let Some(mask) = self.nits_mask
         {
@@ -743,40 +827,81 @@ impl UiRenderer {
             // keep the plain overlay — no hole while resizing).
             #[cfg(all(feature = "video", target_os = "linux"))]
             {
-                let hole =
-                    (count == 1 && self.mapped.is_some()).then(|| self.mapped_crop(width, height));
-                match hole {
-                    Some(crop)
-                        if crop.x0 > 0.0
-                            || crop.y0 > 0.0
-                            || crop.x1 < ui_width_f
-                            || crop.y1 < ui_height_f =>
-                    {
-                        let strip = |x0: f32, y0: f32, x1: f32, y1: f32| pl::pl_overlay_part {
-                            src: pl::pl_rect2df { x0, y0, x1, y1 },
-                            dst: pl::pl_rect2df { x0, y0, x1, y1 },
-                            color: [1.0, 1.0, 1.0, 1.0],
-                        };
-                        let mut n = 0;
-                        if crop.y0 > 0.0 {
-                            hole_parts[n] = strip(0.0, 0.0, ui_width_f, crop.y0);
-                            n += 1;
+                if count == 1 && pass_count > 0 {
+                    // Subtract every tile's crop from the full-window
+                    // part (rectangle subtraction, bands per part).
+                    let strip = |r: &pl::pl_rect2df| pl::pl_overlay_part {
+                        src: *r,
+                        dst: *r,
+                        color: [1.0, 1.0, 1.0, 1.0],
+                    };
+                    let full_rect = pl::pl_rect2df {
+                        x0: 0.0,
+                        y0: 0.0,
+                        x1: ui_width_f,
+                        y1: ui_height_f,
+                    };
+                    let mut acc = [strip(&full_rect); 40];
+                    let mut n_acc = 1;
+                    let mut tmp = [strip(&full_rect); 40];
+                    for (crop, _) in &passes[..pass_count] {
+                        let mut m = 0;
+                        for part in &acc[..n_acc] {
+                            let p = part.dst;
+                            let ix0 = p.x0.max(crop.x0);
+                            let iy0 = p.y0.max(crop.y0);
+                            let ix1 = p.x1.min(crop.x1);
+                            let iy1 = p.y1.min(crop.y1);
+                            if ix0 >= ix1 || iy0 >= iy1 {
+                                if m < tmp.len() {
+                                    tmp[m] = *part;
+                                    m += 1;
+                                }
+                                continue;
+                            }
+                            let bands = [
+                                pl::pl_rect2df {
+                                    x0: p.x0,
+                                    y0: p.y0,
+                                    x1: p.x1,
+                                    y1: iy0,
+                                },
+                                pl::pl_rect2df {
+                                    x0: p.x0,
+                                    y0: iy1,
+                                    x1: p.x1,
+                                    y1: p.y1,
+                                },
+                                pl::pl_rect2df {
+                                    x0: p.x0,
+                                    y0: iy0,
+                                    x1: ix0,
+                                    y1: iy1,
+                                },
+                                pl::pl_rect2df {
+                                    x0: ix1,
+                                    y0: iy0,
+                                    x1: p.x1,
+                                    y1: iy1,
+                                },
+                            ];
+                            for band in &bands {
+                                if band.x1 > band.x0 && band.y1 > band.y0 && m < tmp.len() {
+                                    tmp[m] = strip(band);
+                                    m += 1;
+                                }
+                            }
                         }
-                        if crop.y1 < ui_height_f {
-                            hole_parts[n] = strip(0.0, crop.y1, ui_width_f, ui_height_f);
-                            n += 1;
+                        acc = tmp;
+                        n_acc = m;
+                        if n_acc == 0 {
+                            break;
                         }
-                        if crop.x0 > 0.0 {
-                            hole_parts[n] = strip(0.0, crop.y0, crop.x0, crop.y1);
-                            n += 1;
-                        }
-                        if crop.x1 < ui_width_f {
-                            hole_parts[n] = strip(crop.x1, crop.y0, ui_width_f, crop.y1);
-                            n += 1;
-                        }
-                        self.ui_overlay(&hole_parts[..n])
                     }
-                    _ => self.ui_overlay(&parts[..count]),
+                    hole_parts[..n_acc].copy_from_slice(&acc[..n_acc]);
+                    self.ui_overlay(&hole_parts[..n_acc])
+                } else {
+                    self.ui_overlay(&parts[..count])
                 }
             }
             #[cfg(not(all(feature = "video", target_os = "linux")))]
@@ -895,14 +1020,8 @@ impl UiRenderer {
         // the Watch surface's rect letterboxes the target crop; the UI
         // overlay above is window-sized either way, transparent over
         // the surface.
-        #[cfg(all(feature = "video", target_os = "linux"))]
-        {
-            target.crop = self.mapped_crop(width, height);
-        }
-        #[cfg(all(feature = "video", target_os = "linux"))]
-        let image = self.mapped.as_ref().map(|mapped| mapped.pl_frame);
-        #[cfg(not(all(feature = "video", target_os = "linux")))]
-        let image: Option<pl::pl_frame> = None;
+        // Per-tile video passes below set `target.crop` per pass; the
+        // final overlay pass restores the swapchain frame's own crop.
 
         // ZGUI just finished a pass into the interface texture, so it is in
         // `COLOR_ATTACHMENT_OPTIMAL`; hand it to libplacebo and take it back.
@@ -915,9 +1034,36 @@ impl UiRenderer {
         if std::env::var_os("SIPHON_BLIT").is_some() {
             self.placebo.blit(self.ui, target.planes[0].texture);
             self.placebo.finish();
-        } else if !self.placebo.render(image.as_ref(), &target) {
-            tracing::warn!(target: "ui", "libplacebo: render failed for {width}x{height}");
-            eprintln!("libplacebo: render failed for {width}x{height}");
+        } else {
+            // Video passes first (no overlays), then the interface
+            // overlay pass over the hole-punched parts. Libplacebo clears
+            // a cropped target on every call and the null-image overlay
+            // pass clears unconditionally, so exactly one pass may clear:
+            // the first video pass when there is one, else the overlay
+            // pass (every later pass skips clearing — measured black
+            // tiles when they did not).
+            let saved_crop = target.crop;
+            let saved_overlays = target.overlays;
+            let saved_num = target.num_overlays;
+            target.overlays = std::ptr::null();
+            target.num_overlays = 0;
+            let mut rendered = true;
+            for (index, (crop, frame)) in passes[..pass_count].iter().enumerate() {
+                target.crop = *crop;
+                if !self.placebo.render(Some(frame), &target, index > 0) {
+                    rendered = false;
+                }
+            }
+            target.crop = saved_crop;
+            target.overlays = saved_overlays;
+            target.num_overlays = saved_num;
+            if !self.placebo.render(None, &target, pass_count > 0) {
+                rendered = false;
+            }
+            if !rendered {
+                tracing::warn!(target: "ui", "libplacebo: render failed for {width}x{height}");
+                eprintln!("libplacebo: render failed for {width}x{height}");
+            }
         }
 
         let value = self.handover_value.get() + 1;
@@ -1030,7 +1176,14 @@ impl Drop for UiRenderer {
         #[cfg(all(feature = "video", target_os = "linux"))]
         {
             self.placebo.finish();
-            self.unmap_mapped();
+            let keys: Vec<StreamKey> = self.mapped.keys().cloned().collect();
+            for key in keys {
+                self.unmap_key(&key);
+            }
+            for mut mapped in self.retired.drain(..) {
+                // SAFETY: as in `update_mapped_all`'s batched unmap.
+                unsafe { pl::libav::pl_unmap_avframe(self.placebo.gpu(), &mut mapped.pl_frame) };
+            }
         }
         if let Some(mask) = self.nits_mask.take() {
             let mut mask = mask;

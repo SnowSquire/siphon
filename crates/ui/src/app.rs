@@ -86,26 +86,155 @@ enum RailTab {
     Settings,
 }
 
-/// A lane being watched: its player and the seek/heartbeat bookkeeping
-/// the watch tick needs. Owned by the window (`run`), not `UiState` — a
-/// player is a thread and an audio stream, not protocol state. The wall
-/// holds many tiles but the player is single-stream for now: it follows
-/// the anchor tile (Manage's Watch button, a tile promotion, or the
-/// first candidate added), and the other tiles stay placeholders.
+/// Lanes being decoded: one player per wall tile (capped at
+/// [`MAX_DECODERS`]), owned by the window (`run`), not `UiState` — a
+/// player is a thread and an audio stream, not protocol state. The
+/// anchor player (the focused tile) is audible and rendered; the
+/// rest decode muted. The bookkeeping fields describe the anchor.
 struct WatchState {
-    player: crate::decode::Player,
-    key: StreamKey,
-    /// When watching started: the grace window before the daemon's lane
-    /// row exists (attach resolves variants and spawns the pipeline).
+    players: HashMap<StreamKey, crate::decode::Player>,
+    anchor: Option<StreamKey>,
+    /// When watching the anchor started: the grace window before the
+    /// daemon's lane row exists (attach resolves variants and spawns
+    /// the pipeline).
     started_at: std::time::Instant,
-    /// Whether the lane row has been seen: only its later disappearance
-    /// means the stream ended (before that, absence is just slow attach).
+    /// Whether the anchor's lane row has been seen: only its later
+    /// disappearance means the stream ended (before that, absence is
+    /// just slow attach).
     saw_lane: bool,
     /// A seek sent, awaiting its `StreamStarted`.
     pending_seek: Option<PendingSeek>,
     last_heartbeat: std::time::Instant,
     last_sent_ms: Option<i64>,
+    /// Catch-up servo state (see [`CatchUp`]).
+    catch_up: CatchUp,
+    /// Smooth live-edge estimate: newest observed daemon `live_edge_ms`
+    /// and when it was observed, so the controller sees a continuously
+    /// advancing edge between the daemon's 1 s pipeline updates.
+    live_edge_raw: Option<u64>,
+    live_edge: Option<(u64, std::time::Instant)>,
 }
+
+/// The MPV prototype's catch-up controller: keep the moving average of
+/// remaining time-to-live-edge near a small target by steering playback
+/// tempo (exponential response, hysteresis deadzone, sample window and
+/// decision interval).
+struct CatchUp {
+    enabled: bool,
+    correction_active: bool,
+    current_speed: f32,
+    last_decision: Option<std::time::Instant>,
+    samples: std::collections::VecDeque<(std::time::Instant, f64)>,
+}
+
+// The prototype's 0.5 s target assumes a continuously available edge.
+// HLS here lists segments in ~1.5-2 s steps, so a playback position inside
+// the newest segment would run past its end and wait for the next listing;
+// 1.5 s keeps at least ~0.5 s of available media at the bottom of the step.
+const CATCH_UP_TARGET_REMAINING: f64 = 1.5;
+const CATCH_UP_MIN_SPEED: f32 = 0.9;
+const CATCH_UP_MAX_SPEED: f32 = 2.0;
+const CATCH_UP_DEADZONE_OUTER: f64 = 0.03;
+const CATCH_UP_DEADZONE_INNER: f64 = 0.015;
+const CATCH_UP_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
+const CATCH_UP_DECISION_INTERVAL: Duration = Duration::from_millis(200);
+const CATCH_UP_RESPONSE_K: f64 = 0.17;
+
+impl Default for CatchUp {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            correction_active: true,
+            current_speed: 1.0,
+            last_decision: None,
+            samples: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl CatchUp {
+    /// Enables the servo: starts looking for an outer-deadzone error.
+    fn enable(&mut self) {
+        if !self.enabled {
+            self.enabled = true;
+            self.correction_active = true;
+            self.last_decision = None;
+            self.samples.clear();
+        }
+    }
+
+    /// Disables the servo; returns `true` when the caller must send 1.0x.
+    fn disable(&mut self) -> bool {
+        let reset = self.enabled || (self.current_speed - 1.0).abs() > 1e-3;
+        self.enabled = false;
+        self.correction_active = false;
+        self.current_speed = 1.0;
+        self.last_decision = None;
+        self.samples.clear();
+        reset
+    }
+
+    /// One observation of remaining seconds to the live edge. Returns the
+    /// new speed when it changed by more than the prototype's 0.01 step.
+    fn update(&mut self, now: std::time::Instant, remaining: f64) -> Option<f32> {
+        if !self.enabled {
+            return None;
+        }
+        self.samples.push_back((now, remaining));
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > CATCH_UP_SAMPLE_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        if let Some(last) = self.last_decision
+            && now.saturating_duration_since(last) < CATCH_UP_DECISION_INTERVAL
+        {
+            return None;
+        }
+        self.last_decision = Some(now);
+        let average = if self.samples.is_empty() {
+            remaining
+        } else {
+            self.samples.iter().map(|(_, value)| *value).sum::<f64>() / self.samples.len() as f64
+        };
+        let error = average - CATCH_UP_TARGET_REMAINING;
+        let abs_error = error.abs();
+        let speed = if self.correction_active {
+            if abs_error <= CATCH_UP_DEADZONE_INNER {
+                self.correction_active = false;
+                if (self.current_speed - 1.0).abs() > 1e-3 {
+                    self.current_speed = 1.0;
+                    return Some(1.0);
+                }
+                return None;
+            }
+            (CATCH_UP_RESPONSE_K * error)
+                .exp()
+                .clamp(f64::from(CATCH_UP_MIN_SPEED), f64::from(CATCH_UP_MAX_SPEED))
+        } else if abs_error >= CATCH_UP_DEADZONE_OUTER {
+            self.correction_active = true;
+            (CATCH_UP_RESPONSE_K * error)
+                .exp()
+                .clamp(f64::from(CATCH_UP_MIN_SPEED), f64::from(CATCH_UP_MAX_SPEED))
+        } else {
+            1.0
+        };
+        let speed = speed as f32;
+        if (self.current_speed - speed).abs() <= 0.01 {
+            return None;
+        }
+        self.current_speed = speed;
+        Some(speed)
+    }
+}
+
+/// Concurrent decoders the wall keeps alive: the anchor plus the next
+/// tiles in display order. Bounded by surface memory (a 64-surface
+/// pool per decoder) and by the iGPU's aggregate decode rate
+/// (measured ~350 fps: four 1080p60 streams fit, six are borderline).
+const MAX_DECODERS: usize = 4;
 
 /// A seek in flight, awaiting the daemon's `StreamStarted` reply.
 #[derive(Clone, Copy)]
@@ -122,28 +251,25 @@ enum PendingSeek {
 fn stop_watch(
     watch: &Rc<RefCell<Option<WatchState>>>,
     intents: &IntentSender,
-    video_slot: &Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
+    video_slot: &Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
     watching: RwSignal<Option<StreamKey>, LocalStorage>,
     state: &UiState,
 ) {
-    // The take drops the player after `close` joins its thread: the
-    // borrow ends before the intent goes out, so nothing here can
+    // The take drops the players after `close` joins their threads:
+    // the borrow ends before the intents go out, so nothing here can
     // deadlock on the cell.
     let closing = watch.borrow_mut().take();
     if let Some(mut old) = closing {
-        old.player.close();
-        // Back to state for the next watch on this connection: the
-        // feed receiver is a single per-connection resource, and a
-        // swap without it never attaches the new lane (measured:
-        // frozen last frame after switching channels).
-        if let Some(rx) = old.player.take_feed_back() {
-            state.restore_feed(rx);
+        for (key, mut player) in std::mem::take(&mut old.players) {
+            player.close();
+            state.unregister_feed(&key);
+            video_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            intents.send(Request::StreamClose { key });
         }
-        intents.send(Request::StreamClose { key: old.key });
     }
-    *video_slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     watching.set(None);
 }
 
@@ -161,94 +287,279 @@ fn watch_tick(
     state: &UiState,
     intents: &IntentSender,
     watch: &Rc<RefCell<Option<WatchState>>>,
-    video_slot: &Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
-    video_rect: &Arc<Mutex<Option<crate::renderer::VideoRect>>>,
-    surface: &NodeRef,
+    video_slot: &Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
+    video_rect: &Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
     mode: RwSignal<Mode, LocalStorage>,
     watching: RwSignal<Option<StreamKey>, LocalStorage>,
     status: RwSignal<String, LocalStorage>,
+    wall: &Wall,
+    device: &Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
 ) {
-    // The surface's rect, for the renderer's underlay crop. Outside the
-    // Watch workspace there is no tile on screen, so the rect clears and
-    // the underlay rests (the player keeps decoding and sounding).
+    // Every wall tile's rect, for the renderer's per-tile video passes.
+    // Outside the Watch workspace no tile is on screen, so the rects
+    // clear and the underlays rest (players keep decoding and sounding).
+    let channels = state.channels.get_untracked();
+    let members = wall.members(&channels);
     if mode.get_untracked() == Mode::Watch {
-        if let Some(bounds) = surface.window_bounds() {
-            *video_rect
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
-                bounds.origin.x.0,
-                bounds.origin.y.0,
-                bounds.size.width.0,
-                bounds.size.height.0,
-            ));
+        let mut rects = HashMap::new();
+        for (id, node) in wall.tile_surfaces() {
+            if members.contains(&id)
+                && let Some(bounds) = node.window_bounds()
+            {
+                rects.insert(
+                    id,
+                    (
+                        bounds.origin.x.0,
+                        bounds.origin.y.0,
+                        bounds.size.width.0,
+                        bounds.size.height.0,
+                    ),
+                );
+            }
         }
-    } else {
         *video_rect
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rects;
+    } else {
+        video_rect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     // Take the state out for the tick: ending the watch is then just not
-    // putting it back (its `Player` drop stops the thread), and no borrow
+    // putting it back (its `Player` drops stop the threads), and no borrow
     // of the cell is held across the work below.
     let Some(mut current) = watch.borrow_mut().take() else {
         return;
     };
-    if current.player.is_finished() {
-        current.player.close();
-        if let Some(rx) = current.player.take_feed_back() {
-            state.restore_feed(rx);
+
+    // Reconcile decoders with the wall: every live member (anchor first,
+    // capped at `MAX_DECODERS`) gets a player, players for channels no
+    // longer on the wall close. The anchor is audible + rendered; the
+    // rest decode muted.
+    let desired: Vec<StreamKey> = members
+        .iter()
+        .take(MAX_DECODERS)
+        .map(|id| StreamKey::new(*id, None))
+        .collect();
+    if current
+        .anchor
+        .as_ref()
+        .is_none_or(|anchor| !desired.contains(anchor))
+    {
+        if let Some(prev) = current.anchor.take()
+            && let Some(player) = current.players.get(&prev)
+        {
+            player.set_audible(false);
         }
-        *video_slot
+        current.anchor = desired.first().cloned();
+        current.started_at = std::time::Instant::now();
+        current.saw_lane = false;
+        current.pending_seek = None;
+        current.last_heartbeat = std::time::Instant::now();
+        current.last_sent_ms = None;
+        current.catch_up = CatchUp::default();
+        current.live_edge_raw = None;
+        current.live_edge = None;
+        wall.catch_up_speed.set(1.0);
+        if let Some(anchor) = &current.anchor
+            && let Some(player) = current.players.get(anchor)
+        {
+            player.set_audible(true);
+            video_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(anchor.clone(), Arc::clone(player.slot()));
+            watching.set(Some(anchor.clone()));
+        }
+    }
+    let closing: Vec<StreamKey> = current
+        .players
+        .keys()
+        .filter(|key| !desired.contains(key))
+        .cloned()
+        .collect();
+    for key in closing {
+        if let Some(mut player) = current.players.remove(&key) {
+            player.close();
+        }
+        state.unregister_feed(&key);
+        video_slot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+        intents.send(Request::StreamClose { key });
+    }
+    if desired.iter().any(|key| !current.players.contains_key(key)) {
+        let opened = {
+            let mut cell = device.borrow_mut();
+            if cell.is_none()
+                && let Ok(opened) = crate::decode::HwDevice::open_vaapi()
+            {
+                *cell = Some(Arc::new(opened));
+            }
+            cell.clone()
+        };
+        if let Some(device) = opened {
+            for key in &desired {
+                if current.players.contains_key(key) {
+                    continue;
+                }
+                let audible = current.anchor.as_ref() == Some(key);
+                let Some(feed) = state.register_feed(key) else {
+                    continue;
+                };
+                match crate::decode::Player::start(feed, key.clone(), Arc::clone(&device), audible)
+                {
+                    Ok(player) => {
+                        video_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(key.clone(), Arc::clone(player.slot()));
+                        current.players.insert(key.clone(), player);
+                        intents.send(Request::StreamOpen {
+                            key: key.clone(),
+                            playback: StreamPlayback {
+                                position: PlaybackPosition::Live,
+                                rate: 1.0,
+                                buffer_ms: 0,
+                            },
+                        });
+                    }
+                    Err(_) => state.unregister_feed(key),
+                }
+            }
+        }
+    }
+
+    let Some(anchor_key) = current.anchor.clone() else {
+        *watch.borrow_mut() = Some(current);
+        return;
+    };
+    if current
+        .players
+        .get(&anchor_key)
+        .is_none_or(crate::decode::Player::is_finished)
+    {
+        if let Some(mut player) = current.players.remove(&anchor_key) {
+            player.close();
+        }
+        state.unregister_feed(&anchor_key);
+        intents.send(Request::StreamClose {
+            key: anchor_key.clone(),
+        });
+        current.anchor = None;
+        video_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&anchor_key);
         watching.set(None);
         status.set("the player stopped (the connection or the stream ended)".to_owned());
+        *watch.borrow_mut() = Some(current);
         return;
     }
     let lane_alive = state
         .lanes
         .get_untracked()
         .iter()
-        .any(|lane| lane.with_untracked(|lane| lane.key == current.key));
+        .any(|lane| lane.with_untracked(|lane| lane.key == anchor_key));
     if lane_alive {
         current.saw_lane = true;
     } else if current.saw_lane || current.started_at.elapsed() >= Duration::from_secs(15) {
-        // The lane row existed and left (the stream ended), or never
-        // arrived within the attach grace (the open failed somewhere).
+        // The anchor's lane row existed and left (the stream ended), or
+        // never arrived within the attach grace (the open failed).
         let ended = current.saw_lane;
-        current.player.close();
-        if let Some(rx) = current.player.take_feed_back() {
-            state.restore_feed(rx);
+        if let Some(mut player) = current.players.remove(&anchor_key) {
+            player.close();
         }
-        *video_slot
+        state.unregister_feed(&anchor_key);
+        intents.send(Request::StreamClose {
+            key: anchor_key.clone(),
+        });
+        current.anchor = None;
+        video_slot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&anchor_key);
         watching.set(None);
         status.set(if ended {
             "the stream ended".to_owned()
         } else {
             "the lane never opened (see the Logs tab)".to_owned()
         });
+        *watch.borrow_mut() = Some(current);
         return;
     }
 
-    // A seek's answer applies to the player (the discard target is the
-    // user's, the anchor is the daemon's start).
+    // A seek's answer applies to the anchor player (the discard target
+    // is the user's, the anchor is the daemon's start).
     if current.pending_seek.is_some()
         && let Some((key, started)) = state.started.get_untracked()
-        && key == current.key
+        && key == anchor_key
     {
         let target = match current.pending_seek.take() {
             Some(PendingSeek::Precise(target)) => target,
             _ => started.start_pts_ms,
         };
-        current.player.seek(target, started.start_pts_ms);
+        if let Some(player) = current.players.get(&anchor_key) {
+            player.seek(target, started.start_pts_ms);
+        }
+    }
+
+    // Catch-up: track the daemon's live edge and the anchor's playhead,
+    // then steer playback tempo with the MPV prototype's controller.
+    let catch_now = std::time::Instant::now();
+    let raw_edge = state.pipelines.get_untracked().iter().find_map(|pipeline| {
+        pipeline.with_untracked(|pipeline| {
+            (pipeline.key.channel == anchor_key.channel)
+                .then_some(pipeline.live_edge_ms)
+                .flatten()
+        })
+    });
+    if let Some(edge) = raw_edge {
+        if current.live_edge_raw != Some(edge) {
+            current.live_edge_raw = Some(edge);
+            current.live_edge = Some((edge, catch_now));
+        }
+    } else {
+        current.live_edge_raw = None;
+        current.live_edge = None;
+    }
+    let catch_wanted = wall.catch_up.get_untracked();
+    if let Some(player) = current.players.get(&anchor_key) {
+        if catch_wanted {
+            current.catch_up.enable();
+            // Use the pipeline's reported edge as-is: extrapolating it
+            // at 1x between playlist updates overstates the available
+            // media and runs the ring dry.
+            let edge_now = current.live_edge.map(|(edge, _)| edge);
+            if let (Some(edge_ms), Some(position_ms)) = (edge_now, player.last_put_pts()) {
+                let remaining = (edge_ms as f64 - position_ms as f64) / 1000.0;
+                if let Some(speed) = current.catch_up.update(catch_now, remaining) {
+                    player.set_speed(speed);
+                    wall.catch_up_speed.set(speed);
+                    tracing::debug!(
+                        target: "media",
+                        channel = anchor_key.channel,
+                        speed,
+                        remaining,
+                        "catch-up speed"
+                    );
+                }
+            }
+        } else if current.catch_up.disable() {
+            player.set_speed(1.0);
+            wall.catch_up_speed.set(1.0);
+        }
     }
 
     // The heartbeat: the daemon's flow control reads it. Five seconds,
     // or a jump (a seek landed, a stall recovered).
-    let position = current.player.position();
+    let position = current
+        .players
+        .get(&anchor_key)
+        .and_then(crate::decode::Player::position);
     let now = std::time::Instant::now();
     let due = now.duration_since(current.last_heartbeat) >= Duration::from_secs(5);
     let jumped =
@@ -258,54 +569,99 @@ fn watch_tick(
             Some(ms) if ms >= 0 => PlaybackPosition::Absolute {
                 pts_ms: u64::try_from(ms).unwrap_or(0),
             },
-            _ => PlaybackPosition::Live,
+            // Live anchor: report consumed position (origin-corrected
+            // to broadcast ms in `Player::last_put_pts`) instead of
+            // the daemon's edge-minus-buffer estimate, which races
+            // ahead of actual consumption and cycles the producer
+            // through pause/supersede bursts.
+            _ => current
+                .players
+                .get(&anchor_key)
+                .and_then(crate::decode::Player::last_put_pts)
+                .map_or(PlaybackPosition::Live, |pts_ms| {
+                    PlaybackPosition::Absolute { pts_ms }
+                }),
         };
         intents.send(Request::StreamUpdate {
-            key: current.key.clone(),
+            key: anchor_key.clone(),
             playback: StreamPlayback {
                 position: reported,
                 rate: 1.0,
-                buffer_ms: 10_000,
+                buffer_ms: 0,
             },
         });
-        // The player's counters at the heartbeat cadence, beside the
-        // daemon's own stream-update line: puts vs presented (slot
+        // Non-anchor players report their consumed position too: a
+        // muted lane that never reports leaves the daemon pacing its
+        // producer (and supersede-dropping) against a wall-clock
+        // estimate that races ahead of actual consumption — measured
+        // as ~1-2 s put/frame gaps at segment cadence on muted
+        // tiles while the anchor stayed smooth.
+        for (key, player) in &current.players {
+            if *key != anchor_key
+                && let Some(pts_ms) = player.last_put_pts()
+            {
+                intents.send(Request::StreamUpdate {
+                    key: key.clone(),
+                    playback: StreamPlayback {
+                        position: PlaybackPosition::Absolute { pts_ms },
+                        rate: 1.0,
+                        buffer_ms: 0,
+                    },
+                });
+            }
+        }
+        // Every player's counters at the heartbeat cadence, beside the
+        // daemon's own stream-update lines: puts vs presented (slot
         // overwrites), ring-overflow samples, underruns, and what the
-        // feed into the decoder dropped on the way.
-        let player_stats = current.player.stats();
+        // feed into the decoders dropped on the way.
         let media = state.media.get_untracked();
-        tracing::debug!(
-            target: "media",
-            channel = current.key.channel,
-            frames = player_stats.video_frames,
-            presented = player_stats.video_presented,
-            late = player_stats.video_dropped_late,
-            seek_dropped = player_stats.video_dropped_seek,
-            audio_pkts = player_stats.audio_packets,
-            samples_dropped = player_stats.audio_samples_dropped,
-            underruns = player_stats.underruns,
-            resyncs = player_stats.resyncs,
-            feed_dropped_video = media.map_or(0, |view| view.dropped_feed_video),
-            feed_dropped_audio = media.map_or(0, |view| view.dropped_feed_audio),
-            "player stats"
-        );
+        let mut keys: Vec<StreamKey> = current.players.keys().cloned().collect();
+        keys.sort_by_key(|key| key.channel);
+        for key in keys {
+            let Some(player_stats) = current.players.get(&key).map(crate::decode::Player::stats)
+            else {
+                continue;
+            };
+            tracing::debug!(
+                target: "media",
+                channel = key.channel,
+                frames = player_stats.video_frames,
+                presented = player_stats.video_presented,
+                late = player_stats.video_dropped_late,
+                seek_dropped = player_stats.video_dropped_seek,
+                audio_pkts = player_stats.audio_packets,
+                samples_dropped = player_stats.audio_samples_dropped,
+                underruns = player_stats.underruns,
+                resyncs = player_stats.resyncs,
+                feed_dropped_video = media.map_or(0, |view| view.dropped_feed_video),
+                feed_dropped_audio = media.map_or(0, |view| view.dropped_feed_audio),
+                "player stats"
+            );
+        }
         current.last_heartbeat = now;
         current.last_sent_ms = position;
     }
 
-    let counters = current.player.stats();
-    if let Some(failure) = current.player.error() {
-        status.set(failure);
-    } else {
-        status.set(format!(
-            "playing — {} frames, {} late, {} seek-dropped, {} audio pkts, {} samples dropped, {} underruns",
-            counters.video_frames,
-            counters.video_dropped_late,
-            counters.video_dropped_seek,
-            counters.audio_packets,
-            counters.audio_samples_dropped,
-            counters.underruns,
-        ));
+    if let Some(player) = current.players.get(&anchor_key) {
+        let counters = player.stats();
+        if let Some(failure) = player.error() {
+            status.set(failure);
+        } else {
+            let catch_note = if wall.catch_up.get_untracked() {
+                format!(" · catch-up {:.2}×", wall.catch_up_speed.get_untracked())
+            } else {
+                String::new()
+            };
+            status.set(format!(
+                "playing — {} frames, {} late, {} seek-dropped, {} audio pkts, {} samples dropped, {} underruns{catch_note}",
+                counters.video_frames,
+                counters.video_dropped_late,
+                counters.video_dropped_seek,
+                counters.audio_packets,
+                counters.audio_samples_dropped,
+                counters.underruns,
+            ));
+        }
     }
     *watch.borrow_mut() = Some(current);
 }
@@ -404,6 +760,12 @@ struct Wall {
     controls_idle: RwSignal<bool, LocalStorage>,
     last_action: RwSignal<String, LocalStorage>,
     group_seq: RwSignal<u64, LocalStorage>,
+    /// Per-tile surface nodes, by channel id (created at tile mount).
+    tile_surfaces: Rc<RefCell<HashMap<u64, NodeRef>>>,
+    /// Catch-up mode toggle (the Watch controls button) and the speed
+    /// the servo has requested, for its label/status.
+    catch_up: RwSignal<bool, LocalStorage>,
+    catch_up_speed: RwSignal<f32, LocalStorage>,
 }
 
 impl Wall {
@@ -431,7 +793,32 @@ impl Wall {
                 "Select streams, then press Sync as group.".to_owned(),
             ),
             group_seq: RwSignal::new_local(0),
+            tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
+            catch_up: RwSignal::new_local(false),
+            catch_up_speed: RwSignal::new_local(1.0),
         }
+    }
+
+    /// A fresh surface node for one tile mount: the tick publishes each
+    /// tile's bounds from these for the renderer's per-tile video
+    /// passes. Fresh per mount, never shared with the previous mount:
+    /// sharing one handle let the old tile's disposal unbind the new
+    /// tile's element (measured: the anchor tile's surface unbound
+    /// when a second tile was added, rect gone, tile black while its
+    /// decoder kept putting frames).
+    fn surface_for(&self, id: u64) -> NodeRef {
+        let node = NodeRef::new();
+        self.tile_surfaces.borrow_mut().insert(id, node);
+        node
+    }
+
+    /// Every created tile surface, for the tick's rect publishing.
+    fn tile_surfaces(&self) -> Vec<(u64, NodeRef)> {
+        self.tile_surfaces
+            .borrow()
+            .iter()
+            .map(|(id, node)| (*id, *node))
+            .collect()
     }
 
     /// The wall's stream ids in display order, read without subscribing.
@@ -704,14 +1091,11 @@ struct ViewState {
     record_dir_draft: RwSignal<String, LocalStorage>,
     start_watch: UnsyncCallback<u64>,
     wall: Wall,
-    /// The lane the single player is playing, if any (by channel id;
-    /// quality is the daemon-resolved one the player opened with).
+    /// The anchor lane (audible + focused; others decode muted), if
+    /// any (by channel id; quality is the daemon-resolved one the
+    /// player opened with).
     watching: RwSignal<Option<StreamKey>, LocalStorage>,
     watch_status: RwSignal<String, LocalStorage>,
-    /// The anchor tile's video box; the watch tick publishes its rect
-    /// for the renderer's underlay. Bound by the tile that is the
-    /// anchor when it mounts.
-    watch_surface: NodeRef,
     stop_player: UnsyncCallback<()>,
     seek_live: UnsyncCallback<()>,
     seek_rel: UnsyncCallback<i64>,
@@ -786,12 +1170,15 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
 
     let window = window.with_fonts(fonts);
 
-    // The video slot and surface rect the renderer reads and the Watch
-    // wall writes, created here because the renderer factory below
-    // captures them. The watched lane and its hardware device live here
-    // too: one player at a time, one device for the window's life.
-    let video_slot: Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>> = Arc::new(Mutex::new(None));
-    let video_rect: Arc<Mutex<Option<crate::renderer::VideoRect>>> = Arc::new(Mutex::new(None));
+    // Per-stream video slots and per-tile rects the renderer reads and
+    // the Watch wall writes, created here because the renderer factory
+    // below captures them. The watched lanes and their hardware device
+    // live here too: one device for the window's life, one player per
+    // wall tile.
+    let video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let watch: Rc<RefCell<Option<WatchState>>> = Rc::new(RefCell::new(None));
     let watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>> =
         Rc::new(RefCell::new(None));
@@ -944,8 +1331,8 @@ fn App(
     events: kanal::Receiver<UiEvent>,
     display: Rc<Display>,
     logo_url: String,
-    video_slot: Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
-    video_rect: Arc<Mutex<Option<crate::renderer::VideoRect>>>,
+    video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
+    video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
     watch: Rc<RefCell<Option<WatchState>>>,
     watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
 ) -> impl IntoView {
@@ -1051,8 +1438,6 @@ fn App(
     // and seek replies.
     let watching = RwSignal::new_local(None::<StreamKey>);
     let watch_status = RwSignal::new_local(String::new());
-    let watch_surface = NodeRef::new();
-
     let narrow = Signal::derive_local({
         let window = window.clone();
         move || window.size().get().width.0 < 1020.0
@@ -1095,13 +1480,13 @@ fn App(
             let channels = state.channels.get_untracked();
             wall.promote(&channels, id);
             mode.set(Mode::Watch);
-            // Start (or switch) the single player on this channel. The
-            // wall promotion above is the visual half; this is the lane
-            // attach and the decode thread. Watching attaches with no
-            // quality named: the daemon resolves its best variant.
+            // Make this channel the anchor. The wall promotion above is
+            // the visual half; this is the audibility switch and the
+            // decode thread: the previous anchor keeps decoding muted,
+            // this one sounds. Watching attaches with no quality named:
+            // the daemon resolves its best variant.
             let key = StreamKey::new(id, None);
             tracing::info!(target: "media", channel = key.channel, "watch start requested");
-            stop_watch(&watch, &intents, &video_slot, watching, &state);
             let device = {
                 let mut cell = watch_device.borrow_mut();
                 if cell.is_none() {
@@ -1115,37 +1500,77 @@ fn App(
                 }
                 Arc::clone(cell.as_ref().expect("just opened"))
             };
-            let Some(feed) = state.take_feed() else {
-                watch_status.set("not connected to a backend".to_owned());
-                return;
-            };
-            match crate::decode::Player::start(feed, key.clone(), device) {
-                Ok(player) => {
-                    *video_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(Arc::clone(player.slot()));
-                    intents.send(Request::StreamOpen {
-                        key: key.clone(),
-                        playback: StreamPlayback {
-                            position: PlaybackPosition::Live,
-                            rate: 1.0,
-                            buffer_ms: 10_000,
-                        },
-                    });
-                    *watch.borrow_mut() = Some(WatchState {
-                        player,
-                        key: key.clone(),
-                        started_at: std::time::Instant::now(),
-                        saw_lane: false,
-                        pending_seek: None,
-                        last_heartbeat: std::time::Instant::now(),
-                        last_sent_ms: None,
-                    });
-                    watching.set(Some(key));
+            let mut opened: Option<StreamKey> = None;
+            {
+                let mut guard = watch.borrow_mut();
+                let ws = guard.get_or_insert_with(|| WatchState {
+                    players: HashMap::new(),
+                    anchor: None,
+                    started_at: std::time::Instant::now(),
+                    saw_lane: false,
+                    pending_seek: None,
+                    last_heartbeat: std::time::Instant::now(),
+                    last_sent_ms: None,
+                    catch_up: CatchUp::default(),
+                    live_edge_raw: None,
+                    live_edge: None,
+                });
+                if ws.anchor.as_ref() != Some(&key) {
+                    if let Some(prev) = ws.anchor.clone()
+                        && let Some(player) = ws.players.get(&prev)
+                    {
+                        player.set_audible(false);
+                    }
+                    ws.anchor = Some(key.clone());
+                    ws.started_at = std::time::Instant::now();
+                    ws.saw_lane = false;
+                    ws.pending_seek = None;
+                    ws.last_heartbeat = std::time::Instant::now();
+                    ws.last_sent_ms = None;
+                }
+                match ws.players.get(&key) {
+                    Some(player) => {
+                        player.set_audible(true);
+                        video_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(key.clone(), Arc::clone(player.slot()));
+                        opened = Some(key.clone());
+                    }
+                    None => match state.register_feed(&key) {
+                        Some(feed) => {
+                            match crate::decode::Player::start(feed, key.clone(), device, true) {
+                                Ok(player) => {
+                                    video_slot
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .insert(key.clone(), Arc::clone(player.slot()));
+                                    ws.players.insert(key.clone(), player);
+                                    opened = Some(key.clone());
+                                }
+                                Err(failure) => {
+                                    state.unregister_feed(&key);
+                                    watch_status.set(format!("{failure}"));
+                                }
+                            }
+                        }
+                        None => watch_status.set("not connected to a backend".to_owned()),
+                    },
+                }
+                if opened.is_some() {
+                    watching.set(Some(key.clone()));
                     watch_status.set("starting…".to_owned());
                 }
-                Err(failure) => watch_status.set(format!("{failure}")),
+            }
+            if let Some(key) = opened {
+                intents.send(Request::StreamOpen {
+                    key,
+                    playback: StreamPlayback {
+                        position: PlaybackPosition::Live,
+                        rate: 1.0,
+                        buffer_ms: 0,
+                    },
+                });
             }
         }
     });
@@ -1165,8 +1590,9 @@ fn App(
         let watch = Rc::clone(&watch);
         UnsyncCallback::new(move |()| {
             let mut guard = watch.borrow_mut();
-            if let Some(current) = guard.as_mut() {
-                let key = current.key.clone();
+            if let Some(current) = guard.as_mut()
+                && let Some(key) = current.anchor.clone()
+            {
                 current.pending_seek = Some(PendingSeek::LiveEdge);
                 intents.send(Request::StreamSeek {
                     key,
@@ -1184,18 +1610,24 @@ fn App(
             let Some(current) = guard.as_mut() else {
                 return;
             };
-            let basis = current.player.position().or_else(|| {
-                state
-                    .lanes
-                    .get_untracked()
-                    .iter()
-                    .find(|lane| lane.with_untracked(|lane| lane.key == current.key))
-                    .map(|lane| {
-                        lane.with_untracked(|lane| i64::try_from(lane.position_ms).unwrap_or(0))
-                    })
-            });
+            let Some(key) = current.anchor.clone() else {
+                return;
+            };
+            let basis = current
+                .players
+                .get(&key)
+                .and_then(crate::decode::Player::position)
+                .or_else(|| {
+                    state
+                        .lanes
+                        .get_untracked()
+                        .iter()
+                        .find(|lane| lane.with_untracked(|lane| lane.key == key))
+                        .map(|lane| {
+                            lane.with_untracked(|lane| i64::try_from(lane.position_ms).unwrap_or(0))
+                        })
+                });
             let target = u64::try_from((basis.unwrap_or(0) + delta).max(0)).unwrap_or(0);
-            let key = current.key.clone();
             current.pending_seek = Some(PendingSeek::Precise(target));
             intents.send(Request::StreamSeek {
                 key,
@@ -1222,10 +1654,9 @@ fn App(
         record_dir_edit,
         record_dir_draft,
         start_watch,
-        wall,
+        wall: wall.clone(),
         watching,
         watch_status,
-        watch_surface,
         stop_player,
         seek_live,
         seek_rel,
@@ -1240,14 +1671,15 @@ fn App(
             state: UiState,
             intents: Rc<IntentSender>,
             watch: Rc<RefCell<Option<WatchState>>>,
-            video_slot: Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
-            video_rect: Arc<Mutex<Option<crate::renderer::VideoRect>>>,
-            surface: NodeRef,
+            video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
+            video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
             mode: RwSignal<Mode, LocalStorage>,
             watching: RwSignal<Option<StreamKey>, LocalStorage>,
             status: RwSignal<String, LocalStorage>,
             slot: Rc<RefCell<Option<zgui::view::TimeoutHandle>>>,
             delay: Duration,
+            wall: Wall,
+            device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
         ) {
             let next = Rc::clone(&slot);
             let state_next = state.clone();
@@ -1255,7 +1687,8 @@ fn App(
             let watch_next = Rc::clone(&watch);
             let slot_next = Arc::clone(&video_slot);
             let rect_next = Arc::clone(&video_rect);
-            let surface_next = surface;
+            let wall_next = wall.clone();
+            let device_next = Rc::clone(&device);
             let handle = set_timeout(delay, move || {
                 watch_tick(
                     &state,
@@ -1263,10 +1696,11 @@ fn App(
                     &watch,
                     &video_slot,
                     &video_rect,
-                    &surface,
                     mode,
                     watching,
                     status,
+                    &wall,
+                    &device,
                 );
                 // While a lane is watched the tick is the frame pacer:
                 // it sets the status counters every pass, which is the
@@ -1285,12 +1719,13 @@ fn App(
                     watch_next,
                     slot_next,
                     rect_next,
-                    surface_next,
                     mode,
                     watching,
                     status,
                     next,
                     delay,
+                    wall_next,
+                    device_next,
                 );
             });
             *slot.borrow_mut() = Some(handle);
@@ -1301,12 +1736,13 @@ fn App(
             Rc::clone(&watch),
             Arc::clone(&video_slot),
             Arc::clone(&video_rect),
-            watch_surface,
             view_state.mode,
             watching,
             watch_status,
             Rc::new(RefCell::new(None)),
             Duration::from_millis(250),
+            wall.clone(),
+            Rc::clone(&watch_device),
         );
     }
 
@@ -3281,14 +3717,32 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
 
     let wall_ref = NodeRef::new();
     let wall_size = wall_ref.observe_border_size();
+    let window_size = {
+        let window = window.clone();
+        Signal::derive_local(move || window.size().get())
+    };
     let layout = Signal::derive_local(move || {
         let count = members.get().len().clamp(1, WALL_CAP);
         let (cols, rows) = grid_dims(count);
-        let (wrap_w, wrap_h) = wall_size.get().map_or((0.0, 0.0), |size| {
+        let measured = wall_size.get().map(|size| {
             let scale = wall_ref.scale();
             let scale = if scale > 0.0 { scale } else { 1.0 };
             (size.width.0 / scale, size.height.0 / scale)
         });
+        // A freshly remounted Watch view has not received its border size
+        // yet (and may not until the next resize); fall back to the window
+        // size minus the fixed top bar, controls, strip and chat dock
+        // instead of collapsing every tile to the 80 px minimum.
+        let (wrap_w, wrap_h) = match measured {
+            Some((width, height)) if width > 1.0 && height > 1.0 => (width, height),
+            _ => {
+                let size = window_size.get();
+                (
+                    (size.width.0 - 346.0).max(0.0),
+                    (size.height.0 - 300.0).max(0.0),
+                )
+            }
+        };
         let area_w = (wrap_w - 16.0).max(0.0);
         let area_h = (wrap_h - 11.0).max(0.0);
         let tile_w_by_w = (cols as f32 - 1.0).mul_add(-TILE_GAP, area_w) / cols as f32;
@@ -3413,6 +3867,18 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let seek_live = view.seek_live;
     let seek_rel = view.seek_rel;
     let watch_status = view.watch_status;
+    let catch_up_state = wall.catch_up;
+    let catch_up_speed_state = wall.catch_up_speed;
+    let toggle_catch_up = {
+        let wall = wall.clone();
+        move |_: &mut EventCx<'_, events::Click>| {
+            let next = !wall.catch_up.get_untracked();
+            wall.catch_up.set(next);
+            if !next {
+                wall.catch_up_speed.set(1.0);
+            }
+        }
+    };
 
     // The daemon joins the union of every connection's desired rooms, so
     // this connection announces its wall members whenever they change.
@@ -3525,6 +3991,19 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                             tabindex = Focus::Sequential,
                             on:click = move |_| seek_live.run(())
                         ) {"Go live"}
+                        control(
+                            class = "btn",
+                            class:on = move || catch_up_state.get(),
+                            tabindex = Focus::Sequential,
+                            a11y:label = "Catch up to live edge",
+                            on:click = toggle_catch_up
+                        ) {
+                            text {{move || if catch_up_state.get() {
+                                format!("Catch-up {:.2}×", catch_up_speed_state.get())
+                            } else {
+                                "Catch up".to_owned()
+                            }}}
+                        }
                         control(
                             class = "btn-ghost-dark",
                             tabindex = Focus::Sequential,
@@ -3677,9 +4156,20 @@ fn WallRow(
     view: ViewState,
     layout: Signal<WallLayout, LocalStorage>,
 ) -> impl IntoView {
+    // The key carries a hash of the whole membership/order: a list
+    // rebuild recreates existing tiles' DOM nodes without rebinding
+    // their surface `NodeRef`s (measured: the anchor tile's surface
+    // unbound when a second tile was added, its rect vanished and the
+    // tile stayed black while its decoder kept putting frames). A new
+    // key remounts every tile on any membership/order change, and the
+    // remount rebinds; a resize changes no ids and does not remount.
+    let generation = ids
+        .iter()
+        .fold(0_u64, |acc, id| acc.wrapping_mul(31).wrapping_add(*id))
+        ^ (ids.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     view! {
         row(class = "wall-row") {
-            for id in move || ids.clone(), key = |id: &u64| *id {
+            for id in move || ids.clone(), key = move |id: &u64| (generation, *id) {
                 WallTile(
                     id = id,
                     state = state.clone(),
@@ -3726,16 +4216,10 @@ fn WallTile(
     let watching_sig = view.watching;
     let playing =
         Signal::derive_local(move || watching_sig.get().is_some_and(|key| key.channel == id));
-    // The anchor tile at mount binds the shared surface handle the
-    // watch tick measures; other tiles get a throwaway handle. A tile
-    // promoted later may not rebind (its box is already mounted), so
-    // its picture can lag the reorder until it remounts — the
-    // single-stream case (the anchor is first) is exact.
-    let surface_ref = if wall.members(&channels.get_untracked()).first() == Some(&id) {
-        view.watch_surface
-    } else {
-        NodeRef::new()
-    };
+    // Every tile binds its own surface handle from the wall registry;
+    // the tick publishes each tile's bounds for the renderer's
+    // per-tile video passes.
+    let surface_ref = wall.surface_for(id);
     let background = Signal::derive_local(move || {
         if playing.get() {
             // The decoded frame composites underneath this box; paint
@@ -3770,7 +4254,8 @@ fn WallTile(
     let start_watch = view.start_watch;
     let promote = {
         move |_: &mut EventCx<'_, events::Click>| {
-            // Promotes this tile to anchor and plays it (single player).
+            // Promotes this tile to anchor (audible + focused; the
+            // others keep decoding muted).
             start_watch.run(id);
         }
     };
@@ -4093,8 +4578,8 @@ fn CandidateCard(id: u64, state: UiState, view: ViewState) -> impl IntoView {
             let list = channels.get_untracked();
             if wall.members(&list).is_empty() {
                 // The first stream on an empty wall becomes the anchor
-                // and starts playing; later additions are placeholder
-                // tiles until promoted (single player for now).
+                // and starts playing; later additions join the wall
+                // and decode muted until promoted to anchor.
                 start_watch.run(id);
             } else {
                 wall.add(&list, id);

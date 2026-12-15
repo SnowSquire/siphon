@@ -98,12 +98,12 @@ pub enum UiEvent {
     /// The receive side's counters and the last access unit it reassembled.
     /// Client-side numbers: the daemon's `ConnStats` is the send side.
     Media(MediaView),
-    /// The receiving end of this connection's packet feed: lane
-    /// configurations and the access units behind them, for the decoder.
-    /// Sent once per connection, right after its snapshot; a reconnect
-    /// sends a new one, and the old one's sender closes with the old
-    /// connection, which is how a decoder on it learns to stop.
-    Feed(kanal::Receiver<FeedMsg>),
+    /// The per-stream feed senders registry, shared with the media task:
+    /// the app registers a sender per player as it starts and removes it
+    /// as the player stops, so fan-out is structural (no single receiver
+    /// to consume or strand). Sent once at worker startup; the same
+    /// registry serves every reconnect.
+    FeedSinks(crate::media::FeedSinks),
 }
 
 /// A single-waiter wake, shared between the UI thread (intent sender) and the
@@ -335,6 +335,18 @@ pub async fn run(
     notify: Option<kanal::Sender<crate::notify::NotifyEvent>>,
 ) {
     let settings = siphon_shared::settings::load(crate::service::APP_ID);
+    // The per-stream feed registry the media task routes through: created
+    // once for the window's life (players register/unregister against it),
+    // announced before the first connect so a watch start can use it.
+    let feed_sinks: crate::media::FeedSinks = Arc::new(Mutex::new(HashMap::new()));
+    if events
+        .as_async()
+        .send(UiEvent::FeedSinks(Arc::clone(&feed_sinks)))
+        .await
+        .is_err()
+    {
+        return;
+    }
     let mut target = Target::of(settings.active(), crate::service::APP_ID);
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -355,7 +367,16 @@ pub async fn run(
                 {
                     return;
                 }
-                match serve_connection(client, &intents, &wake, &events, notify.as_ref()).await {
+                match serve_connection(
+                    client,
+                    &intents,
+                    &wake,
+                    &events,
+                    notify.as_ref(),
+                    &feed_sinks,
+                )
+                .await
+                {
                     End::UiGone => return,
                     // The window has already been told, and the file it writes
                     // is what a later start reads; this connection is finished.
@@ -434,6 +455,7 @@ async fn serve_connection(
     wake: &Arc<Wake>,
     events: &kanal::Sender<UiEvent>,
     notify: Option<&kanal::Sender<crate::notify::NotifyEvent>>,
+    feed_sinks: &crate::media::FeedSinks,
 ) -> End {
     let client = Rc::new(client);
     // Media rides the same connection as the control plane on both carriers: a
@@ -444,31 +466,21 @@ async fn serve_connection(
         || client.frames().cloned().map(crate::media::Source::Frames),
         |datagrams| Some(crate::media::Source::Datagrams(datagrams)),
     );
-    // The feed from the media task to the decoder, and the config tap that
-    // feeds it: the receiver belongs to the UI thread (which hands it to a
-    // decode thread when a lane is watched), so it travels as an event,
-    // sent the way the snapshot is — awaited, because a full queue must not
-    // silently lose the only copy. Without a media source there is nothing
-    // to feed, and the dropped sender closes the channel at once.
-    let (feed_tx, feed_rx) = kanal::bounded(FEED_CAP);
+    // The feed from the media task to the decoders, and the config tap that
+    // feeds it: per-stream channels are registered by the app in the shared
+    // `feed_sinks` registry as players start (see `UiState::register_feed`),
+    // so this connection routes into whichever players exist. Without a
+    // media source there is nothing to feed and the queued media holds.
     let (config_tx, config_rx) = kanal::bounded(CONFIG_CAP);
     if let Some(source) = source {
         let events = events.clone();
         compio::runtime::spawn(crate::media::run(
             source,
             events,
-            feed_tx.to_async(),
+            Arc::clone(feed_sinks),
             config_rx,
         ))
         .detach();
-    }
-    if events
-        .as_async()
-        .send(UiEvent::Feed(feed_rx))
-        .await
-        .is_err()
-    {
-        return End::UiGone;
     }
     let stream = client.events().clone();
     let queue: Rc<RefCell<VecDeque<ClientEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
@@ -809,10 +821,10 @@ pub struct UiState {
     /// number its objects carry. The daemon sends one per (re)configuration;
     /// removing a lane drops its entry.
     pub configs: RwSignal<Configs, LocalStorage>,
-    /// The current connection's packet feed, taken by the player when it
-    /// starts a decode thread. Not a signal: a receiver is a handle, not
-    /// state the view renders.
-    feed: Rc<RefCell<Option<kanal::Receiver<FeedMsg>>>>,
+    /// The per-stream feed senders registry (see `UiEvent::FeedSinks`),
+    /// shared with the media task. Not a signal: handles, not state the
+    /// view renders.
+    feed_sinks: Rc<RefCell<Option<crate::media::FeedSinks>>>,
     pub arena: RwSignal<ArenaSummary, LocalStorage>,
     pub downloader: RwSignal<DownloaderSummary, LocalStorage>,
     /// The notification center. Client state: it does not survive a window
@@ -1042,7 +1054,7 @@ impl UiState {
             started: RwSignal::new_local(None),
             media: RwSignal::new_local(None),
             configs: RwSignal::new_local(Rc::new(HashMap::new())),
-            feed: Rc::new(RefCell::new(None)),
+            feed_sinks: Rc::new(RefCell::new(None)),
             arena: RwSignal::new_local(state.arena),
             downloader: RwSignal::new_local(state.downloader),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1086,10 +1098,16 @@ impl UiState {
         // A snapshot is a new connection, and its receiver starts its counters
         // from zero. The old numbers described a connection that is gone.
         self.media.set(None);
-        // Likewise its lanes' configs and packet feed: the new connection's
-        // producers re-send both, and the old feed's sender is gone.
+        // Likewise its lanes' configs: the new connection's producers
+        // re-send them. Feed senders clear with the old connection;
+        // players re-register on their next start.
         self.configs.set(Rc::new(HashMap::new()));
-        self.feed.borrow_mut().take();
+        if let Some(sinks) = self.feed_sinks.borrow().as_ref() {
+            sinks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
         // A reconnect is the one moment to re-ask: whatever a dropped connection
         // never answered is still unanswered.
         self.avatar_requests.borrow_mut().clear();
@@ -1544,8 +1562,8 @@ impl UiState {
                     self.media.set(Some(view));
                 }
             }
-            UiEvent::Feed(feed) => {
-                *self.feed.borrow_mut() = Some(feed);
+            UiEvent::FeedSinks(sinks) => {
+                *self.feed_sinks.borrow_mut() = Some(sinks);
             }
             UiEvent::PairCode { sas } => self.pair.set(PairPhase::Code(sas)),
             UiEvent::Paired {
@@ -1557,24 +1575,32 @@ impl UiState {
         }
     }
 
-    /// Takes the current connection's packet feed, if it has not been taken.
-    ///
-    /// The player calls this when a decode thread starts. A reconnect
-    /// replaces the stored receiver (dropping the taken one's channel
-    /// closes it, which is how that thread learns the connection ended).
-    // Unused until the player lands; the receiver has to be stored somewhere
-    // it can survive from the connection to the Watch tab.
-    #[allow(dead_code)]
-    pub fn take_feed(&self) -> Option<kanal::Receiver<FeedMsg>> {
-        self.feed.borrow_mut().take()
+    /// Registers a new per-stream feed channel and returns its receiver
+    /// for the player starting on `key`. Each player owns its channel
+    /// end-to-end (no shared receiver to consume or strand); the media
+    /// task's sink routes by key from the shared registry. `None` until
+    /// the worker has announced the registry (before the first connect).
+    #[must_use]
+    pub fn register_feed(&self, key: &StreamKey) -> Option<kanal::Receiver<FeedMsg>> {
+        let sinks = self.feed_sinks.borrow().clone()?;
+        let (tx, rx) = kanal::bounded(FEED_CAP);
+        sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), tx.to_async());
+        Some(rx)
     }
 
-    /// Returns a stopped player's feed receiver (see
-    /// `decode::Player::take_feed_back`) so the next watch on this
-    /// connection can take it again. A reconnect overwrites it with
-    /// the new connection's receiver.
-    pub fn restore_feed(&self, rx: kanal::Receiver<FeedMsg>) {
-        *self.feed.borrow_mut() = Some(rx);
+    /// Unregisters a stopped player's stream (`register_feed`'s pair):
+    /// the media task stops routing to it and its queued items hold for
+    /// a future registration under the same key.
+    pub fn unregister_feed(&self, key: &StreamKey) {
+        if let Some(sinks) = self.feed_sinks.borrow().as_ref() {
+            sinks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(key);
+        }
     }
 
     /// Records a daemon this window just paired with.
@@ -1799,6 +1825,7 @@ mod tests {
                     timescale: 90_000,
                     width,
                     height: 1080,
+                    origin_ms: 0,
                 }),
                 audio: None,
             };

@@ -439,6 +439,11 @@ pub const SHEET: &str = css!(
 .btn.disabled {
     opacity: 0.5;
 }
+.btn.on {
+    background-color: var(--blue);
+    border-color: var(--blue);
+    color: var(--paper);
+}
 .icon {
     display: block;
     flex: none;
@@ -1506,6 +1511,7 @@ pub const SHEET: &str = css!(
     align-items: center;
     justify-content: center;
     width: 100%;
+    height: 100%;
     flex: 1;
     border-radius: 0;
     overflow: hidden;

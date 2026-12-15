@@ -279,6 +279,20 @@ above:
   3×~96, 4×~80, 6×~57 (borderline), 9×~38. Four 1080p60 streams are
   comfortable; nine (540 fps) are not possible on this hardware.
 
+- Audio clock counts interleaved samples, not mono frames: the ring counters are
+  in f32 values, so stereo playback needs `consumed / channels`. Treating them as
+  frames made the audio clock run at 2× wall time — video raced through pending
+  frames at ~90 fps then starved for 0.5 s at segment cadence (measured on
+  denny/1jdab1; fixed with a stereo-clock unit test). The clock now also queues
+  speed-tagged anchors per stretched chunk.
+- Zero-buffer live join: the UI sends `buffer_ms: 0` (forward on arrival, no
+  producer pause), the scheduler's first reload sends only the newest playlist
+  segment to a non-backlog live lane, and the fresh lane anchors there. Measured
+  on real denny and 1jdab1: live latency dropped from ~29–30 s (whole 15-segment
+  window replay) to 2.6–3.7 s (then ~1.5–2 s under Catch-up), 60 puts/s =
+  60 presented/s, 0 put/frame gaps, 0 late/resyncs/drops; 4×mock 1080p30 wall
+  locked 30 puts/s = 30 presented/s with 0 put gaps and one startup frame gap.
+
 ## Open
 
 - Whether ANV accepts iHD's NV12 modifier on ADL-N. One frame answers it; if not,

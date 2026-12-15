@@ -65,6 +65,7 @@ impl H264Params {
             timescale,
             width,
             height,
+            origin_ms: 0,
         })
     }
 }

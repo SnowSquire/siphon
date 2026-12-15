@@ -20,6 +20,8 @@ mod linux;
 mod player;
 #[cfg(all(feature = "video", target_os = "linux"))]
 mod sys;
+#[cfg(all(feature = "video", target_os = "linux"))]
+mod tempo;
 
 #[cfg(all(feature = "video", target_os = "linux"))]
 pub use linux::Frame as DecodedFrame;
@@ -40,6 +42,7 @@ pub use stub::VideoSlot;
 
 /// Commands from the UI thread to a lane's decode thread.
 #[derive(Debug)]
+#[allow(variant_size_differences)]
 pub enum PlayerCmd {
     /// Restart from a daemon `StreamStarted` position: flush both
     /// decoders, discard buffered audio, and discard decoded frames
@@ -49,6 +52,14 @@ pub enum PlayerCmd {
     /// keyframe, from its `StreamStarted` reply); the first frame after
     /// the seek anchors the broadcast offset against it.
     Seek { target_ms: u64, start_pts_ms: u64 },
+    /// Audibility follows the anchor tile: only the anchor player sounds.
+    /// Muting pauses output and stops audio decoding (video paces off
+    /// the wall-clock anchor); unmuting resumes both.
+    Audible(bool),
+    /// Sets the playback tempo (catch-up). 1.0 is normal speed; WSOLA
+    /// stretches audio without shifting pitch while video is paced off
+    /// the same accelerated clock.
+    SetSpeed(f32),
     /// Stop the decode thread (the lane closed, or the window went away).
     Close,
 }
@@ -128,20 +139,30 @@ mod stub {
         slot: std::sync::Arc<VideoSlot>,
     }
 
+    #[allow(
+        clippy::unused_self,
+        clippy::missing_const_for_fn,
+        clippy::unnecessary_wraps,
+        clippy::needless_pass_by_ref_mut
+    )]
     impl Player {
         pub fn start(
             _feed: kanal::Receiver<crate::media::FeedMsg>,
             _key: siphon_shared::riffle::StreamKey,
             _device: std::sync::Arc<HwDevice>,
+            _audible: bool,
         ) -> eros::Result<Self> {
             eros::bail!("video decoding is not available in this build")
         }
 
         pub const fn seek(&self, _target_ms: u64, _start_pts_ms: u64) {}
 
-        /// The stub never takes a feed, so there is nothing to return.
+        pub const fn set_audible(&self, _audible: bool) {}
+
+        pub const fn set_speed(&self, _speed: f32) {}
+
         #[must_use]
-        pub fn take_feed_back(&self) -> Option<kanal::Receiver<crate::media::FeedMsg>> {
+        pub const fn last_put_pts(&self) -> Option<u64> {
             None
         }
 

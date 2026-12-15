@@ -197,10 +197,14 @@ behaviors:
   buffer is full, and the daemon stops reading until it catches up.
 - **a DVR seek** — it fills `buffer_ms` forward from the seek point.
 
-`buffer_ms` defaults to 30 s, clamps to 1–120 s, and is **the client's RAM**: the
-daemon retains nothing per lane. The 5 s heartbeat exists for clock drift between
-the two estimates, not for liveness — a stall at the edge is already known to the
-daemon, because it has nothing more to send.
+`buffer_ms` clamps to 0–120 s, and is **the client's RAM**: the daemon retains
+nothing per lane. The UI sends 0 — forward on arrival, the local-socket
+`cache-pause=no` path. With 0 the push rule is disabled (`may_send` always true)
+and the producer never pauses; the client's audio clock paces playback at 1× and
+the daemon simply turns fetched segments into access units as they arrive. The
+5 s heartbeat still reports the consumed position for lane state and supersede,
+and exists for clock drift between the two estimates, not for liveness — a stall
+at the edge is already known to the daemon, because it has nothing more to send.
 
 There is no credit protocol and no window on the wire. This rule *is* the flow
 control, which is also why "unlimited lanes" is cheap on the daemon side.
@@ -304,6 +308,37 @@ presented to match it.
 Both halves are built: the producer offers every audio fragment twice into the
 high queue, and the sender drains high before low.
 
+### Tempo catch-up (WSOLA)
+
+The Watch controls carry a **Catch up** toggle for the anchor player. Audio runs
+through a real-time WSOLA stretcher (adapted from `syncprobe/src/analyze.rs`,
+the scirc/mpv `scaletempo2` family: 8 ms synthesis hop, 16 ms Hann window with
+50% overlap, similarity search of the new frame's overlap against the previous
+frame's continuation, overlap-add normalised by window weight). The search radius
+is bounded by the tempo deviation itself so it cannot snap to the previous
+frame's exact continuation and silently play at 1×. At unity speed the
+overlap-add reproduces the input; above 1× it consumes source faster without
+shifting pitch.
+
+The ring can hold chunks stretched at different speeds during a catch-up, so
+the clock queues one anchor per pushed chunk (`out_pos`, media `pts`, timescale,
+sample rate, channels, speed) and picks the anchor covering the consumed sample
+position. The video clock schema uses the same speed for video-only/muted
+playback. While speeding up, video frames are kept near the audio clock (stale
+pending frames dropped and slot frames trimmed) so the display does not build a
+backlog it would have to play through at 1× afterwards.
+
+The speed controller adapts the MPV prototype (`mpv.ts`): a 1 s moving average
+of remaining time-to-live-edge steered by `exp(0.17 * error)` with 0.9–2.0×
+clamp, 200 ms decision interval, 0.03 s outer / 0.015 s inner hysteresis
+deadzones, and 0.01 step deadband. Two adaptations for this daemon: the edge is
+the daemon's reported segment edge with no wall-clock extrapolation between
+updates (extrapolating overstates available media and drains the ring), and the
+target is 1.5 s rather than 0.5 s because HLS lists ~1.5–2 s segments in steps
+and a 0.5 s target runs past the newest segment and waits for the next listing
+(measured: 22 put/frame gaps and underruns climbing to 173 at 0.5 s; 0 gaps,
+underruns unchanged, 60 fps at 1.5 s).
+
 ## Seek, join and the window
 
 - **Seek** is GOP-aligned by the daemon and precise by the client. `StreamSeek {
@@ -342,10 +377,14 @@ As built:
   drops access units before the keyframe: the first unit the client receives is
   the one the reply named. A start whose segment rotated out of the window
   degrades to the first replayed segment after it.
-- Opening a lane at `PlaybackPosition::Live` does **not** align: it starts at the
-  next published segment (the 1× catch-up the bullet above describes is not
-  built). Opening at an absolute position is treated as a seek with no reply and
-  is GOP-aligned the same way.
+- Opening a lane at `PlaybackPosition::Live` starts at the newest segment of the
+  playlist window, not at its oldest: a fresh scheduler's first reload marks the
+  newest media item and skips the older window for non-backlog (live) consumers,
+  while backlog (recording) consumers still receive the retained tail. The
+  producer anchors at the first access unit of that newest segment, and the
+  fresh pipeline therefore joins at the live edge with no 30 s window replay.
+  Opening at an absolute position is treated as a seek with no reply and is
+  GOP-aligned the same way.
 
 ## Codecs
 

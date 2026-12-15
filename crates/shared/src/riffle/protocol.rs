@@ -185,6 +185,14 @@ pub struct VideoConfig {
     pub timescale: u32,
     pub width: u32,
     pub height: u32,
+    /// Broadcast-ms origin of the container video clock: container
+    /// pts ticks convert to broadcast ms as
+    /// `ticks * 1000 / timescale + origin_ms`. The client adds it
+    /// when reporting consumed position for flow control (its own
+    /// frame pts are container-based; the daemon's playhead is
+    /// broadcast-based). Zero until the producer's anchor is known.
+    #[serde(default)]
+    pub origin_ms: i64,
 }
 
 /// Audio configuration: raw AAC, no ADTS, with the `AudioSpecificConfig` in
