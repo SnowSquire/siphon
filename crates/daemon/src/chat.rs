@@ -73,6 +73,57 @@ pub struct ChatState {
     pub account_login: Option<String>,
     /// The signed-in account's user id, for `own` flags.
     pub account_id: u64,
+    /// Outbound spacing + queue for `PRIVMSG` sends.
+    pub send_gate: SendGate,
+}
+
+/// One queued outbound `PRIVMSG` line.
+pub struct PendingSend {
+    pub channel: u64,
+    pub line: String,
+}
+
+/// The send gate: Twitch's rate limits (20 messages per 30 s globally,
+/// plus per-channel spacing) enforced as plain spacing, with a bounded
+/// queue. It never blocks the loop waiting: sends that are not due yet
+/// sit in the queue and the maintain pass flushes them when they are.
+#[derive(Default)]
+pub struct SendGate {
+    last_global: Option<Instant>,
+    last_channel: HashMap<u64, Instant>,
+    pub queue: VecDeque<PendingSend>,
+}
+
+impl SendGate {
+    /// Whether a send to `channel` may go out now.
+    fn due(&self, channel: u64, now: Instant) -> bool {
+        let global_ok = self
+            .last_global
+            .is_none_or(|at| now.duration_since(at) >= crate::constants::CHAT_SEND_GLOBAL_SPACING);
+        let channel_ok = self.last_channel.get(&channel).is_none_or(|at| {
+            now.duration_since(*at) >= crate::constants::CHAT_SEND_CHANNEL_SPACING
+        });
+        global_ok && channel_ok
+    }
+
+    /// Records a send that just went out.
+    fn note_sent(&mut self, channel: u64, now: Instant) {
+        self.last_global = Some(now);
+        self.last_channel.insert(channel, now);
+    }
+
+    /// When the queued head send comes due, for the loop deadline.
+    pub(crate) fn next_due(&self) -> Option<Instant> {
+        let front = self.queue.front()?;
+        let mut due = Instant::now();
+        if let Some(at) = self.last_global {
+            due = due.max(at + crate::constants::CHAT_SEND_GLOBAL_SPACING);
+        }
+        if let Some(at) = self.last_channel.get(&front.channel) {
+            due = due.max(*at + crate::constants::CHAT_SEND_CHANNEL_SPACING);
+        }
+        Some(due)
+    }
 }
 
 impl ChatState {
@@ -92,6 +143,7 @@ impl ChatState {
             globals_loading: false,
             account_login,
             account_id,
+            send_gate: SendGate::default(),
         }
     }
 
@@ -435,6 +487,7 @@ impl App {
             ChatSocket::Open(_) => self.chat_sync_joins().await,
             _ => {}
         }
+        self.chat_flush_sends().await;
     }
 
     /// Sends the `PART`s and `JOIN`s that bring the live socket to the
@@ -884,6 +937,209 @@ impl App {
         }
     }
 
+    /// Inserts one message into a room ring (evicting past the cap).
+    fn insert_chat_msg(&mut self, channel: u64, msg: ChatMsg) {
+        let id = msg.id.clone();
+        if let Some(room) = self.chat.rooms.get_mut(&channel) {
+            if !room.messages.contains_key(&id) {
+                room.ring.push_back(id.clone());
+                while room.ring.len() > CHAT_RING_CAP {
+                    if let Some(evicted) = room.ring.pop_front() {
+                        room.messages.remove(&evicted);
+                    }
+                }
+            }
+            room.messages.insert(id, msg);
+        }
+    }
+
+    /// Whether the current token was granted `chat:edit` (sending needs it;
+    /// a token minted before it existed must be told to log in again).
+    pub(crate) fn chat_can_send(&self) -> bool {
+        self.login_state
+            .scopes
+            .iter()
+            .any(|scope| scope == "chat:edit")
+    }
+
+    /// Sends one chat message (or queues it behind the gate). Synchronous
+    /// validation failures are `BadRequest`; rate-limit queueing is
+    /// internal. The own message is published under a synthetic
+    /// `local:<nonce>` id — Twitch never echoes our own `PRIVMSG`, so
+    /// there is no server id to reply to.
+    pub(crate) async fn handle_chat_send(
+        &mut self,
+        channel: u64,
+        text: &str,
+        reply_to: Option<&str>,
+    ) -> Result<siphon_shared::riffle::Response, siphon_shared::riffle::RpcError> {
+        use siphon_shared::riffle::Response;
+        use siphon_shared::riffle::RpcError;
+
+        if !self.chat_ready() {
+            return Err(RpcError::BadRequest(
+                "chat needs a sign-in first".to_owned(),
+            ));
+        }
+        if !self.chat_can_send() {
+            return Err(RpcError::BadRequest(
+                "chat sending needs a fresh sign-in (the chat:edit scope)".to_owned(),
+            ));
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(RpcError::BadRequest("empty message".to_owned()));
+        }
+        if text.chars().count() > 500 {
+            return Err(RpcError::BadRequest(
+                "message is over 500 characters".to_owned(),
+            ));
+        }
+        if text.contains('\r') || text.contains('\n') {
+            return Err(RpcError::BadRequest(
+                "message contains a line break".to_owned(),
+            ));
+        }
+        let Some(room) = self.chat.rooms.get(&channel) else {
+            return Err(RpcError::BadRequest("not in that chat room".to_owned()));
+        };
+        if room.status != ChatRoomStatus::Joined {
+            return Err(RpcError::BadRequest(
+                "chat room is not joined yet".to_owned(),
+            ));
+        }
+        // The reply target is the direct parent's room-local id — never a
+        // thread root, never a synthetic `local:` id, never a
+        // shared-chat `source-id`.
+        let reply = match reply_to {
+            Some(parent_id) => {
+                if parent_id.starts_with("local:") {
+                    return Err(RpcError::BadRequest(
+                        "cannot reply to a message sent from here".to_owned(),
+                    ));
+                }
+                let Some(parent) = room.messages.get(parent_id) else {
+                    return Err(RpcError::BadRequest(
+                        "that message is no longer in the room".to_owned(),
+                    ));
+                };
+                if parent.deleted {
+                    return Err(RpcError::BadRequest("that message was deleted".to_owned()));
+                }
+                let thread_root_id = parent
+                    .reply
+                    .as_ref()
+                    .and_then(|parent_reply| parent_reply.thread_root_id.clone())
+                    .or_else(|| Some(parent.id.clone()));
+                Some(ReplyRef {
+                    parent_id: parent_id.to_owned(),
+                    thread_root_id,
+                    sender_login: parent.sender.login.clone(),
+                    sender_display_name: parent.sender.display_name.clone(),
+                    body: parent.text.clone(),
+                })
+            }
+            None => None,
+        };
+        let Some(login) = self.room_login(channel) else {
+            return Err(RpcError::BadRequest("not in that chat room".to_owned()));
+        };
+        let (body, kind, msg_text) = match text.strip_prefix("/me ") {
+            Some(rest) if !rest.trim().is_empty() => (
+                format!("\u{1}ACTION {rest}\u{1}"),
+                ChatKind::Action,
+                rest.to_owned(),
+            ),
+            _ => (text.to_owned(), ChatKind::Normal, text.to_owned()),
+        };
+        let nonce = self.rng.nano_id().to_string();
+        let line = build_send_line(&nonce, &login, &body, reply_to);
+        let own = ChatMsg {
+            id: format!("local:{nonce}"),
+            sender: ChatUserView {
+                id: self.chat.account_id,
+                login: self.chat.account_login.clone().unwrap_or_default(),
+                display_name: self.chat.account_login.clone().unwrap_or_default(),
+                color: None,
+                badges: Vec::new(),
+            },
+            sent_at_ms: crate::time::now_ms(),
+            kind,
+            text: msg_text.clone(),
+            twitch: Vec::new(),
+            reply: reply.clone(),
+            bits: None,
+            first_msg: false,
+            deleted: false,
+            own: true,
+            source: None,
+        };
+        // Kick third-party image downloads for the codes in this message so
+        // the local echo can segment like any other.
+        if self.config.chat_third_party_emotes {
+            let urls: Vec<String> = self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
+                msg_text
+                    .split_whitespace()
+                    .filter_map(|token| {
+                        emote::resolve_third_party(token, &room.emotes, &self.chat.globals)
+                            .map(|def| def.url.clone())
+                    })
+                    .collect()
+            });
+            for url in urls {
+                self.kick_emote_image(&url);
+            }
+        }
+        let now = Instant::now();
+        if self.chat.socket.welcomed() && self.chat.send_gate.due(channel, now) {
+            if let Some(socket) = self.chat.socket.socket_mut()
+                && let Err(error) = socket.send_text(&line).await
+            {
+                tracing::info!(target: "chat", "send failed: {error}");
+                self.chat_disconnect("chat-send-failed").await;
+                return Err(RpcError::Failed("chat socket send failed".to_owned()));
+            }
+            self.chat.send_gate.note_sent(channel, now);
+        } else {
+            if self.chat.send_gate.queue.len() >= crate::constants::CHAT_SEND_QUEUE_CAP {
+                return Err(RpcError::BadRequest(
+                    "too many messages queued; wait a moment".to_owned(),
+                ));
+            }
+            self.chat
+                .send_gate
+                .queue
+                .push_back(PendingSend { channel, line });
+        }
+        let own_id = own.id.clone();
+        self.insert_chat_msg(channel, own);
+        self.publish_chat_message(channel, &own_id);
+        Ok(Response::Ack)
+    }
+
+    /// Flushes gated sends that have come due.
+    async fn chat_flush_sends(&mut self) {
+        loop {
+            let Some(front) = self.chat.send_gate.queue.front() else {
+                return;
+            };
+            let (channel, line) = (front.channel, front.line.clone());
+            if !self.chat.send_gate.due(channel, Instant::now()) || !self.chat.socket.welcomed() {
+                return;
+            }
+            if let Some(socket) = self.chat.socket.socket_mut()
+                && let Err(error) = socket.send_text(&line).await
+            {
+                tracing::info!(target: "chat", "queued send failed: {error}");
+                self.chat.send_gate.queue.pop_front();
+                self.chat_disconnect("chat-send-failed").await;
+                return;
+            }
+            self.chat.send_gate.queue.pop_front();
+            self.chat.send_gate.note_sent(channel, Instant::now());
+        }
+    }
+
     /// Handles one text frame: many CRLF lines, in order.
     pub(crate) async fn handle_chat_text(&mut self, text: &str) {
         if let ChatSocket::Open(open) = &mut self.chat.socket {
@@ -1115,17 +1371,7 @@ impl App {
                 self.kick_emote_image(&image_url);
             }
         }
-        if let Some(room) = self.chat.rooms.get_mut(&channel) {
-            if !room.messages.contains_key(&id) {
-                room.ring.push_back(id.clone());
-                while room.ring.len() > CHAT_RING_CAP {
-                    if let Some(evicted) = room.ring.pop_front() {
-                        room.messages.remove(&evicted);
-                    }
-                }
-            }
-            room.messages.insert(id.clone(), msg);
-        }
+        self.insert_chat_msg(channel, msg);
         self.publish_chat_message(channel, &id);
     }
 
@@ -1233,6 +1479,21 @@ impl App {
     }
 }
 
+/// Builds one outbound `PRIVMSG` line. A reply names the direct parent's
+/// room-local id in `reply-parent-msg-id` and nothing else — the body goes
+/// as typed (no `@Name` prefix; the tag alone makes it a reply, and a
+/// prepended mention would double-notify).
+fn build_send_line(nonce: &str, login: &str, body: &str, reply_to: Option<&str>) -> String {
+    reply_to.map_or_else(
+        || format!("@client-nonce={nonce} PRIVMSG #{login} :{body}"),
+        |parent_id| {
+            format!(
+                "@client-nonce={nonce} reply-parent-msg-id={parent_id} PRIVMSG #{login} :{body}"
+            )
+        },
+    )
+}
+
 /// A friendly line for a send-refusal `NOTICE` whose trailing text Twitch
 /// did not supply: keyed by `msg-id` only, never by message string.
 fn notice_text(msg_id: &str) -> String {
@@ -1288,6 +1549,44 @@ mod tests {
         assert!(notice_text("msg_slowmode").contains("Slow mode"));
         assert!(notice_text("msg_banned").contains("banned"));
         assert_eq!(notice_text("something_new"), "Chat notice (something_new).");
+    }
+
+    #[test]
+    fn the_send_gate_spaces_globally_and_per_channel() {
+        let mut gate = SendGate::default();
+        let now = Instant::now();
+        assert!(gate.due(1, now));
+        gate.note_sent(1, now);
+        // Same instant: both spacings block.
+        assert!(!gate.due(1, now));
+        assert!(!gate.due(2, now), "the global spacing blocks every room");
+        // Past the channel spacing but inside the global one: still blocked.
+        let later = now + crate::constants::CHAT_SEND_CHANNEL_SPACING;
+        assert!(!gate.due(1, later));
+        // Past both: due again, and an unqueued gate has no deadline.
+        let due = now + crate::constants::CHAT_SEND_GLOBAL_SPACING;
+        assert!(gate.due(1, due) && gate.due(2, due));
+        assert_eq!(gate.next_due(), None);
+        gate.queue.push_back(PendingSend {
+            channel: 1,
+            line: "PRIVMSG #x :hi".to_owned(),
+        });
+        assert_eq!(
+            gate.next_due(),
+            Some(now + crate::constants::CHAT_SEND_GLOBAL_SPACING)
+        );
+    }
+
+    #[test]
+    fn send_lines_carry_the_nonce_and_direct_parent_only() {
+        assert_eq!(
+            build_send_line("n1", "sunnys", "hello", None),
+            "@client-nonce=n1 PRIVMSG #sunnys :hello"
+        );
+        assert_eq!(
+            build_send_line("n1", "sunnys", "hello", Some("parent-9")),
+            "@client-nonce=n1 reply-parent-msg-id=parent-9 PRIVMSG #sunnys :hello"
+        );
     }
 
     #[test]

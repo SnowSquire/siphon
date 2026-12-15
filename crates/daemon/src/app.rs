@@ -677,6 +677,9 @@ impl App {
             }
             crate::chat::ChatSocket::Down { .. } | crate::chat::ChatSocket::Connecting { .. } => {}
         }
+        if let Some(due) = self.chat.send_gate.next_due() {
+            at = at.min(due);
+        }
         // A connected replacement waiting on its welcome gets the same
         // deadline the tick enforces for it.
         if let Some(crate::hermes::PendingConnection::Connected(pending)) =
@@ -1263,8 +1266,15 @@ impl App {
                 self.handle_chat_set_rooms(conn_id, &channels);
                 Ok(Response::Ack)
             }
-            Request::ChatSend { .. }
-            | Request::ChatPin { .. }
+            Request::ChatSend {
+                channel,
+                text,
+                reply_to,
+            } => {
+                self.handle_chat_send(channel, &text, reply_to.as_deref())
+                    .await
+            }
+            Request::ChatPin { .. }
             | Request::ChatPinSetDuration { .. }
             | Request::ChatUnpin { .. }
             | Request::PredictionPlaceBet { .. } => Err(RpcError::Unsupported),
