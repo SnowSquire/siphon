@@ -265,15 +265,21 @@ pub fn resolve(flag: Option<String>) -> Option<String> {
     Some(token)
 }
 
+/// What `/oauth2/validate` answered: who the token belongs to, and the
+/// scopes Twitch actually granted it (an older enrollment predates
+/// `chat:edit`, and only this answer says so).
+pub struct Validation {
+    pub account: siphon_shared::riffle::Account,
+    pub scopes: Vec<String>,
+}
+
 /// Asks Twitch who the token belongs to, for the `account` cache in the config.
 ///
 /// `GET /oauth2/validate` with `Authorization: OAuth <token>`; it answers with
 /// the login and the user id. Failure is not fatal: the id is a convenience,
 /// and the token itself is untouched.
-pub async fn validate(
-    client: &crate::http::Client,
-    token: &str,
-) -> Result<siphon_shared::riffle::Account, String> {
+pub async fn validate(client: &crate::http::Client, token: &str) -> Result<Validation, String> {
+    use sonic_rs::JsonContainerTrait as _;
     use sonic_rs::JsonValueTrait as _;
 
     const MAX_BODY: usize = 8 * 1024;
@@ -306,10 +312,18 @@ pub async fn validate(
         .as_u64()
         .or_else(|| value["user_id"].as_str().and_then(|text| text.parse().ok()))
         .ok_or("validate has no user id")?;
-    Ok(siphon_shared::riffle::Account {
-        login,
-        user_id,
-        avatar: None,
+    let scopes = value["scopes"].as_array().map_or_else(Vec::new, |list| {
+        list.iter()
+            .filter_map(|scope| scope.as_str().map(str::to_owned))
+            .collect()
+    });
+    Ok(Validation {
+        account: siphon_shared::riffle::Account {
+            login,
+            user_id,
+            avatar: None,
+        },
+        scopes,
     })
 }
 

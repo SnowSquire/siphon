@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
+import { startChat } from "./chat.ts";
 import { notifyPointsEarned, startHermes } from "./hermes.ts";
 
 // The legacy TS fixtures are one flat segment set shared by both advertised
@@ -1053,3 +1054,5 @@ server.listen(8000, () => {
 });
 
 startHermes(() => currentContentMs(spark_time_ms) >= streamDuration);
+// The IRC mock on :8002 — the daemon reaches it with SIPHON_CHAT_URL.
+startChat();

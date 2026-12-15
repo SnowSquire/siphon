@@ -115,6 +115,11 @@ pub struct LoginState {
     pub avatar_due: bool,
     /// The login state as published, cached for snapshots.
     pub view: AuthView,
+    /// Scopes Twitch granted the current token, recorded at validation
+    /// (runtime-only, never persisted): the chat send gate reads
+    /// `chat:edit` here, so a pre-`chat:edit` token is told apart from a
+    /// live one.
+    pub scopes: Vec<String>,
 }
 
 /// A finished enrollment: the credential pair plus the resolved account
@@ -123,6 +128,7 @@ pub struct Enrollment {
     pub(crate) access: String,
     pub(crate) refresh: String,
     pub(crate) account: Account,
+    pub(crate) scopes: Vec<String>,
 }
 
 /// Exchanges an approved device code's grant for the account: validate
@@ -153,7 +159,8 @@ async fn enroll(
     client: &crate::http::Client,
     grant: auth::TokenGrant,
 ) -> Result<Enrollment, String> {
-    let mut account = auth::validate(client, &grant.access_token).await?;
+    let validated = auth::validate(client, &grant.access_token).await?;
+    let mut account = validated.account;
     resolve_account_avatar(client, &mut account).await;
     let refresh = grant
         .refresh_token
@@ -162,6 +169,7 @@ async fn enroll(
         access: grant.access_token,
         refresh,
         account,
+        scopes: validated.scopes,
     })
 }
 
@@ -221,7 +229,9 @@ impl App {
         self.login_state.refreshing = false;
         self.login_state.view.login_again = false;
         self.login_state.view.account = None;
+        self.login_state.scopes.clear();
         self.config.account = None;
+        self.chat_on_logout().await;
         self.drop_oauth_subs();
         if let Err(error) = auth::clear_async().await {
             tracing::error!(target: "auth", "could not clear stored credentials: {error}");
@@ -376,6 +386,7 @@ impl App {
                 }
                 self.login_state.access = Some(enrollment.access.clone());
                 self.login_state.refresh = Some(enrollment.refresh);
+                self.login_state.scopes = enrollment.scopes;
                 self.registry.set_playback_auth(Some(enrollment.access));
                 let login = enrollment.account.login.clone();
                 self.config.account = Some(enrollment.account.clone());
@@ -387,6 +398,7 @@ impl App {
                 self.queue_save();
                 self.bus
                     .log(LogLevel::Info, "auth", format!("signed in as {login}"));
+                self.chat_on_login();
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
             }
@@ -510,11 +522,13 @@ impl App {
     pub(crate) async fn on_tv_access_validated(
         &mut self,
         access: String,
-        result: Result<Account, String>,
+        result: Result<auth::Validation, String>,
     ) {
         self.login_state.refreshing = false;
         match result {
-            Ok(mut account) => {
+            Ok(validated) => {
+                self.login_state.scopes = validated.scopes;
+                let mut account = validated.account;
                 if self
                     .config
                     .account
@@ -538,6 +552,7 @@ impl App {
                     self.publish_config();
                     self.queue_save();
                 }
+                self.chat_on_login();
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
                 self.request_account_avatar_backfill();
@@ -626,6 +641,8 @@ impl App {
                     .account
                     .clone_from(&self.config.account);
                 self.publish_auth();
+                // The rotated token is the one chat's `PASS` must carry.
+                self.chat_on_login();
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
             }
@@ -653,6 +670,8 @@ impl App {
         }
         self.login_state.view.login_again = true;
         self.login_state.view.account = None;
+        self.login_state.scopes.clear();
+        self.chat_on_logout().await;
         self.drop_oauth_subs();
         if clear_tokens {
             self.login_state.refresh = None;

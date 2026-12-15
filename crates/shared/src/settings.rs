@@ -333,6 +333,24 @@ impl Default for Connection {
     }
 }
 
+/// This client's chat display preferences: presentational only, so they
+/// live here rather than in the daemon's config (which owns what the daemon
+/// resolves, like third-party emotes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatClientPrefs {
+    /// Show a timestamp on each chat message.
+    pub show_timestamps: bool,
+}
+
+impl Default for ChatClientPrefs {
+    fn default() -> Self {
+        Self {
+            show_timestamps: true,
+        }
+    }
+}
+
 /// What a client persists for itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -350,6 +368,7 @@ pub struct ClientSettings {
     /// The default quality for ad-hoc recordings and watch lanes.
     pub preferred_quality: PreferredQuality,
     pub notifications: Notifications,
+    pub chat: ChatClientPrefs,
     /// Per-channel preferences, keyed by the channel id as text so the JSON
     /// object keys are what a person would write. Sparse: an entry exists only
     /// where this client deviates from [`ChannelPrefs::default`].
@@ -467,6 +486,7 @@ impl Default for ClientSettings {
             tearing: false,
             preferred_quality: PreferredQuality::default(),
             notifications: Notifications::default(),
+            chat: ChatClientPrefs::default(),
             channels: BTreeMap::new(),
             active_connection: *local.id(),
             connections: vec![local],

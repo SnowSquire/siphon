@@ -1219,6 +1219,13 @@ impl UiState {
             Update::PointsBalance(balance) => self.points_balance.set(balance),
             // The segment ring is queried on demand by the detail view.
             Update::Segment { .. } => {}
+            // Chat state lands with the dock in a later phase.
+            Update::ChatMessage(_)
+            | Update::ChatPin { .. }
+            | Update::ChatPrediction { .. }
+            | Update::ChatPoll { .. }
+            | Update::ChatRoomState { .. }
+            | Update::ChatNotice { .. } => {}
         }
     }
 

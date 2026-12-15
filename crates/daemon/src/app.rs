@@ -83,6 +83,8 @@ enum Event {
     Conn(riffle::ConnEvent),
     /// Hermes produced a text frame, closed cleanly, or failed the read.
     Socket(SocketRead),
+    /// The chat (IRC) socket produced a frame, closed, or failed the read.
+    Chat(Result<Option<String>, crate::http::Error>),
     /// A background job finished.
     Job(Option<Box<JobDone>>),
     /// Something published on the bus.
@@ -172,7 +174,7 @@ pub enum JobDone {
     TvRefreshed(Result<crate::auth::TokenGrant, String>),
     /// The startup validation of the stored TV access token finished:
     /// the token it validated and the account it reports, or the failure.
-    TvAccessValidated(String, Result<siphon_shared::riffle::Account, String>),
+    TvAccessValidated(String, Result<crate::auth::Validation, String>),
     /// The startup account-avatar backfill finished: the user id it was
     /// for and the picture's content id, if one resolved.
     AccountAvatarResolved(u64, Option<u128>),
@@ -206,6 +208,10 @@ pub enum JobDone {
     /// Work the registry queued for the loop: it owns no reactor handle, so an
     /// activation or a recorder that ended comes back here to be performed.
     Registry(Job),
+    /// A chat socket connect attempt finished (or failed, `socket: None`).
+    ChatConnectFinished(Generation, Box<crate::chat::ChatConnectOutcome>),
+    /// One emote image download finished: its URL and content id, if any.
+    EmoteImageCached(String, Option<u128>),
 }
 
 /// One in-flight config save, or the want of one.
@@ -273,6 +279,9 @@ pub struct App {
     /// The login subsystem's state (flow, credentials, published view);
     /// its handlers live in `login.rs`.
     pub(crate) login_state: crate::login::LoginState,
+    /// The chat subsystem's state (IRC socket, rooms, emote images); its
+    /// handlers live in `chat.rs`.
+    pub(crate) chat: crate::chat::ChatState,
     /// Runtime watchpoints state (slots, rows, balance); the persisted
     /// attempts/claims live in `config.watchpoints`.
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
@@ -347,6 +356,9 @@ impl App {
             phase: LoginPhase::Idle,
             login_again: false,
         };
+        // Chat seeds its identity from the config cache before the move.
+        let chat_account_login = config.account.as_ref().map(|account| account.login.clone());
+        let chat_account_id = config.account.as_ref().map_or(0, |account| account.user_id);
         let app = Self {
             config,
             config_path,
@@ -397,7 +409,9 @@ impl App {
                 refresh_due: has_tv_credential,
                 avatar_due: account_avatar_due,
                 view: auth,
+                scopes: Vec::new(),
             },
+            chat: crate::chat::ChatState::new(chat_account_login, chat_account_id),
             watchpoints: crate::watchpoints::Watchpoints::default(),
             rng: CheapRng::new(
                 std::time::SystemTime::now()
@@ -459,6 +473,7 @@ impl App {
                 // waits for the swap. Its epoch rides along so a superseded
                 // candidate's late completion is recognizable in the handler.
                 let hermes = &mut self.hermes_state.socket;
+                let chat_socket = &mut self.chat.socket;
                 let pending_hermes = &mut self.hermes_state.pending;
                 let pending_epoch = match &*pending_hermes {
                     Some(pending @ crate::hermes::PendingConnection::Connected(_)) => {
@@ -491,16 +506,32 @@ impl App {
                     }
                 }
                 .fuse();
+                let chat_fut = async {
+                    match chat_socket.socket_mut() {
+                        Some(socket) => socket.next_text().await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse();
                 let ops_fut = ops.next().fuse();
                 let jobs = self.jobs.clone();
                 let job_fut = jobs.recv().fuse();
                 let media_fut = media_wake.wait().fuse();
                 let timer = compio::time::sleep(deadline).fuse();
 
-                futures_util::pin_mut!(socket_fut, pending_fut, ops_fut, job_fut, media_fut, timer);
+                futures_util::pin_mut!(
+                    socket_fut,
+                    pending_fut,
+                    chat_fut,
+                    ops_fut,
+                    job_fut,
+                    media_fut,
+                    timer
+                );
                 futures_util::select_biased! {
                     message = socket_fut => Event::Socket(message),
                     message = pending_fut => Event::Socket(message),
+                    message = chat_fut => Event::Chat(message),
                     some = ops_fut => match some {
                         Some(event) => event,
                         None => break,
@@ -543,6 +574,17 @@ impl App {
                     );
                     self.drop_pending(epoch);
                 }
+                Event::Chat(Ok(Some(text))) => {
+                    self.handle_chat_text(&text).await;
+                }
+                Event::Chat(Ok(None)) => {
+                    tracing::info!(target: "chat", "connection closed by peer");
+                    self.chat_disconnect("chat-peer-closed").await;
+                }
+                Event::Chat(Err(error)) => {
+                    tracing::info!(target: "chat", "socket read failed: {error}");
+                    self.chat_disconnect("chat-read-error").await;
+                }
                 Event::Job(None) => break,
                 Event::Job(Some(done)) => self.handle_job(*done).await,
                 Event::Bus => ops.push(bus_op(Rc::clone(&self.bus))),
@@ -558,6 +600,7 @@ impl App {
                 }
             }
 
+            self.chat_maintain().await;
             self.flush_bus(&mut conns, &ops);
             self.flush_unsubscribes().await;
         }
@@ -611,6 +654,24 @@ impl App {
         }
         if self.login_state.access.is_some() {
             at = at.min(self.watchpoints.next_cycle());
+        }
+        // The chat socket's reconnect, welcome and idle deadlines ride the
+        // same tick the maintain pass above enforces.
+        match &self.chat.socket {
+            crate::chat::ChatSocket::Down { retry_at, .. }
+                if self.chat_ready() && !self.chat.rooms.is_empty() =>
+            {
+                at = at.min(*retry_at);
+            }
+            crate::chat::ChatSocket::Open(open) => {
+                let limit = if open.welcomed {
+                    crate::constants::CHAT_IDLE_TIMEOUT
+                } else {
+                    crate::constants::CHAT_WELCOME_TIMEOUT
+                };
+                at = at.min(open.last_message + limit);
+            }
+            crate::chat::ChatSocket::Down { .. } | crate::chat::ChatSocket::Connecting { .. } => {}
         }
         // A connected replacement waiting on its welcome gets the same
         // deadline the tick enforces for it.
@@ -712,10 +773,12 @@ impl App {
     ///
     /// Lanes are per connection, so a UI that goes away must not leave a
     /// watch-only runtime running: the claim is the only thing keeping it up.
-    fn close_conn(&self, conns: &mut [Option<riffle::Conn>], id: usize) {
+    fn close_conn(&mut self, conns: &mut [Option<riffle::Conn>], id: usize) {
         let Some(mut conn) = conns[id].take() else {
             return;
         };
+        // The connection's desired chat rooms go with it.
+        self.chat_conn_closed(id);
         // The pair of `rpc: client connected`: without it a log cannot say
         // whether a UI that stopped updating went away or was dropped here.
         info!("rpc: client disconnected");
@@ -805,7 +868,7 @@ impl App {
                     // The request handler owns the connection it arrived on:
                     // lanes are per connection, and a lane update must be
                     // written to that connection's queue rather than broadcast.
-                    let result = self.handle_request(request, conn).await;
+                    let result = self.handle_request(request, conn, id).await;
                     if !conn.push(&ServerMessage::Response {
                         id: request_id,
                         result,
@@ -900,7 +963,7 @@ impl App {
     }
 
     /// Drops provisional connections whose window has ended.
-    fn expire_provisional(&self, conns: &mut [Option<riffle::Conn>]) {
+    fn expire_provisional(&mut self, conns: &mut [Option<riffle::Conn>]) {
         let now_ms = quic::now_ms();
         let expired: Vec<usize> = conns
             .iter()
@@ -1084,6 +1147,12 @@ impl App {
                 }
             }
             JobDone::Registry(job) => self.registry.apply(job).await,
+            JobDone::ChatConnectFinished(generation, outcome) => {
+                self.complete_chat_connect(generation, *outcome);
+            }
+            JobDone::EmoteImageCached(image_url, cached) => {
+                self.on_emote_image_cached(&image_url, cached);
+            }
         }
     }
 
@@ -1091,6 +1160,7 @@ impl App {
         &mut self,
         request: Request,
         conn: &mut riffle::Conn,
+        conn_id: usize,
     ) -> Result<Response, RpcError> {
         match request {
             Request::AddLogin { login } => {
@@ -1178,6 +1248,22 @@ impl App {
                 .disk_view(&key)
                 .map_or(Err(RpcError::NotFound), |view| Ok(Response::Disk(view))),
             Request::GetAvatar { id } => get_avatar(id).await,
+            Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
+            Request::ChatSetRooms(channels) => {
+                self.handle_chat_set_rooms(conn_id, &channels);
+                Ok(Response::Ack)
+            }
+            Request::ChatSend { .. }
+            | Request::ChatPin { .. }
+            | Request::ChatPinSetDuration { .. }
+            | Request::ChatUnpin { .. }
+            | Request::PredictionPlaceBet { .. } => Err(RpcError::Unsupported),
+            Request::SetThirdPartyEmotes(on) => {
+                self.config.chat_third_party_emotes = on;
+                self.publish_config();
+                self.queue_save();
+                Ok(Response::Ack)
+            }
         }
     }
 
@@ -1463,6 +1549,7 @@ impl App {
             update: self.updates.offer.as_ref().map(update::update_view),
             auth: self.login_state.view.clone(),
             points_balance: self.watchpoints.balance(),
+            chat_rooms: self.chat_snapshot_rooms(),
         }
     }
 

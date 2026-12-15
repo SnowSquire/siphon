@@ -65,6 +65,7 @@ struct RawConfig {
     channels: Option<Vec<Channel>>,
     record_dir: RecordDirField,
     record_dual_format: Option<bool>,
+    chat_third_party_emotes: Option<bool>,
     account: Option<Account>,
     network: Option<Network>,
     device_id: Option<String>,
@@ -147,7 +148,8 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
     // filter and the per-channel notify switches move to the client's settings
     // file, and `account` and `network` are new. v6 -> v7: `deviceId` and
     // `watchpoints` are new; the device id is generated once here and
-    // stored explicitly on the next save. Nothing here reads the old
+    // stored explicitly on the next save. v7 -> v8: `chatThirdPartyEmotes`
+    // is new, defaulting on. Nothing here reads the old
     // fields: serde ignores what it is not told to keep, and a client's first
     // run after the move starts with the defaults.
     // The recording directory: a stored path wins, an explicit null (or an
@@ -163,6 +165,7 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
         channels: raw.channels.unwrap_or_default(),
         record_dir,
         record_dual_format: raw.record_dual_format.unwrap_or(false),
+        chat_third_party_emotes: raw.chat_third_party_emotes.unwrap_or(true),
         account: raw.account,
         network: raw.network.unwrap_or_default(),
         // The persisted form is the legacy hex string (see RawConfig);

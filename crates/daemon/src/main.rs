@@ -10,6 +10,8 @@ mod avatar;
 #[allow(dead_code, clippy::future_not_send)]
 mod bus;
 #[allow(clippy::future_not_send)]
+mod chat;
+#[allow(clippy::future_not_send)]
 mod config;
 #[allow(clippy::future_not_send)]
 mod constants;
@@ -35,6 +37,7 @@ mod metrics;
 #[allow(clippy::future_not_send)]
 mod notify;
 #[allow(clippy::future_not_send)]
+mod picture;
 mod pid;
 #[allow(clippy::future_not_send)]
 mod registry;

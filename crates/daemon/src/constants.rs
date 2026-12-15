@@ -17,6 +17,23 @@ pub const TWITCH_HLS_BASE: &str = "https://usher.ttvnw.net/api/v2/channel/hls";
 /// Hermes pubsub. `SIPHON_HERMES_URL` overrides it; `--debug` does not, because
 /// the mock's socket is on its own port.
 pub const HERMES_URL: &str = "wss://hermes.twitch.tv/v1?clientId=kimne78kx3ncx6brgo4mv6wki5h1ko";
+/// Twitch IRC over WebSocket. `SIPHON_CHAT_URL` overrides it in dev, exactly
+/// like `SIPHON_HERMES_URL`, so servermock can stand in.
+pub const CHAT_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
+
+/// How long a chat socket may take to say `001` after connecting.
+pub const CHAT_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a chat socket may stay silent (no frame of any kind) before it
+/// is considered dead. Twitch pings regularly, so this only fires on a
+/// genuinely wedged connection.
+pub const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Messages kept per chat room ring.
+pub const CHAT_RING_CAP: usize = 200;
+/// Ring messages a snapshot carries per room.
+pub const CHAT_SNAPSHOT_RECENT: usize = 100;
+/// Concurrent rooms Twitch allows one account; past this the extras stay
+/// `Failed` and the daemon logs (the wall caps far below it).
+pub const CHAT_ROOM_LIMIT: usize = 100;
 
 pub const DEFAULT_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 
@@ -34,8 +51,7 @@ pub const TV_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
 /// secret` for that one code; it does not reproduce.
 /// Scopes the TV enrollment requests: the set a working TV token was
 /// issued with (measured), space-delimited for the device endpoint.
-pub const TV_SCOPES: &str =
-    "channel_read chat:read user_blocks_edit user_blocks_read user_follows_edit user_read";
+pub const TV_SCOPES: &str = "channel_read chat:edit chat:read user_blocks_edit user_blocks_read user_follows_edit user_read";
 pub const TWITCH_DEVICE_ENDPOINT: &str = "https://id.twitch.tv/oauth2/device";
 pub const TWITCH_TOKEN_ENDPOINT: &str = "https://id.twitch.tv/oauth2/token";
 

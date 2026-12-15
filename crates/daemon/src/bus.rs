@@ -164,6 +164,11 @@ enum Key {
     Error,
     Update,
     PointsBalance,
+    ChatMessage(u64, String),
+    ChatPin(u64),
+    ChatPrediction(u64),
+    ChatPoll(u64),
+    ChatRoom(u64),
 }
 
 impl Key {
@@ -185,6 +190,13 @@ impl Key {
             Update::Error(_) => Some(Self::Error),
             Update::Update(_) => Some(Self::Update),
             Update::PointsBalance(_) => Some(Self::PointsBalance),
+            Update::ChatMessage(message) => {
+                Some(Self::ChatMessage(message.channel, message.id.clone()))
+            }
+            Update::ChatPin { channel, .. } => Some(Self::ChatPin(*channel)),
+            Update::ChatPrediction { channel, .. } => Some(Self::ChatPrediction(*channel)),
+            Update::ChatPoll { channel, .. } => Some(Self::ChatPoll(*channel)),
+            Update::ChatRoomState { channel, .. } => Some(Self::ChatRoom(*channel)),
             // The segment ring, the event log and stream events are
             // append-only; coalescing would lose entries, and for a stream
             // event the transition *is* the value. Lanes are per connection and
@@ -195,6 +207,7 @@ impl Key {
             | Update::Log(_)
             | Update::StreamEvent(_)
             | Update::Lane(_)
+            | Update::ChatNotice { .. }
             | Update::LaneRemove(_) => None,
         }
     }

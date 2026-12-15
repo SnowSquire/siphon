@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 11; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 12; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -28,6 +28,11 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 /// picture has to fail as *that picture* rather than as a frame that takes the
 /// whole connection down. Twitch's profile pictures are tens of kilobytes.
 pub const MAX_AVATAR: usize = 512 * 1024;
+
+/// Largest emote image [`Request::GetEmoteImage`] will return: an emote is a
+/// few kilobytes by design, so this cap only refuses a picture that was never
+/// an emote.
+pub const MAX_EMOTE_IMAGE: usize = 256 * 1024;
 
 /// What quality a request asks for: an exact variant id, or a height cap.
 ///
@@ -564,6 +569,11 @@ pub struct Config {
     /// only ever adds a second recording. It is a global preference, not a
     /// per-channel one: it never changes *what* is recorded as the primary.
     pub record_dual_format: bool,
+    /// Resolve third-party (7TV/BTTV/FFZ) emote codes into images in chat.
+    /// The daemon resolves segments for every client, so this is daemon
+    /// config rather than a client preference. Off still renders Twitch
+    /// emote ranges; it only drops the third-party segments.
+    pub chat_third_party_emotes: bool,
     /// Who this daemon is acting as, cached from the token.
     pub account: Option<Account>,
     /// How the admin surface may be reached beyond the local pipe/socket.
@@ -583,7 +593,7 @@ pub struct Config {
 
 impl Config {
     /// Current on-disk schema.
-    pub const VERSION: u64 = 7;
+    pub const VERSION: u64 = 8;
 }
 
 impl Default for Config {
@@ -593,6 +603,7 @@ impl Default for Config {
             channels: Vec::new(),
             record_dir: None,
             record_dual_format: false,
+            chat_third_party_emotes: true,
             account: None,
             network: Network::default(),
             device_id: None,
@@ -906,6 +917,297 @@ pub struct UpdateView {
     pub installer: bool,
 }
 
+/// One badge on a chat sender, as `{set}-{version}` from the IRC `badges`
+/// tag (for example `subscriber/12`, `moderator/1`). Rendered as a text chip
+/// in v1; badge images are polish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBadge {
+    pub set: String,
+    pub version: String,
+}
+
+/// A chat sender as the UI renders them: identity, chosen color, badges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatUserView {
+    pub id: u64,
+    pub login: String,
+    pub display_name: String,
+    /// Twitch's `color` tag, packed as `0xRRGGBB`; `None` when the sender
+    /// never picked one (the UI falls back to a dim grey).
+    pub color: Option<ChatColor>,
+    pub badges: Vec<ChatBadge>,
+}
+
+impl ChatUserView {
+    /// Whether this sender carries the badge with `set`.
+    #[must_use]
+    pub fn has_badge(&self, set: &str) -> bool {
+        self.badges.iter().any(|badge| badge.set == set)
+    }
+
+    /// Whether this sender is a channel moderator (the `moderator` badge).
+    #[must_use]
+    pub fn is_mod(&self) -> bool {
+        self.has_badge("moderator")
+    }
+
+    /// Whether this sender is a VIP (the `vip` badge).
+    #[must_use]
+    pub fn is_vip(&self) -> bool {
+        self.has_badge("vip")
+    }
+
+    /// Whether this sender is a subscriber (the `subscriber` badge).
+    #[must_use]
+    pub fn is_subscriber(&self) -> bool {
+        self.has_badge("subscriber")
+    }
+}
+
+/// What kind of row a chat message is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatKind {
+    /// An ordinary `PRIVMSG`.
+    Normal,
+    /// An `/me` action (`PRIVMSG` with the `ACTION` wrapper).
+    Action,
+    /// An announcement `USERNOTICE`.
+    Announcement,
+    /// Another `USERNOTICE`, named by its `msg-id` (`sub`, `raid`, ...).
+    Notice(String),
+}
+
+/// One inline piece of a chat message, in display order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(
+    variant_size_differences,
+    reason = "segments are the message body; a boxed text run would allocate per run"
+)]
+pub enum ChatSegment {
+    /// Plain text (also the fallback while an emote image is in flight).
+    Text(String),
+    /// An emote image: the content id the UI fetches like an avatar.
+    Emote {
+        image: u128,
+        /// The code as typed (`Kappa`, a 7TV name), for fallback text and tips.
+        code: String,
+        /// The emote animates; v1 renders its first frame.
+        animated: bool,
+        /// A zero-width modifier stacked onto the previous emote.
+        zero_width: bool,
+    },
+    /// An `@name` mention in the text.
+    Mention { login: String, display_name: String },
+    /// A link, by its host (the text itself stays in the raw message).
+    Link { host: String },
+}
+
+/// The message a reply answers, resolved by the daemon (ring copy when the
+/// parent is still there, the IRC tag snapshot otherwise).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyRef {
+    /// The **direct parent's** room-local id: replying names this message,
+    /// never the thread root.
+    pub parent_id: String,
+    /// The thread root's id, when Twitch named one.
+    pub thread_root_id: Option<String>,
+    pub sender_login: String,
+    pub sender_display_name: String,
+    pub body: String,
+}
+
+/// Where a shared-chat message came from: the other room it was sent in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedSource {
+    pub channel_login: String,
+}
+
+/// One chat message as the UI renders it. `text` is the raw body (search and
+/// copy read it); `segments` is the display form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageView {
+    pub channel: u64,
+    /// The room-local message id, or `local:<nonce>` for a message this
+    /// daemon sent over IRC (Twitch never echoes our own `PRIVMSG`).
+    pub id: String,
+    pub sender: ChatUserView,
+    /// Milliseconds since the unix epoch (`tmi-sent-ts`).
+    pub sent_at_ms: i64,
+    pub kind: ChatKind,
+    /// The raw text as received, wrapper stripped for actions.
+    pub text: String,
+    pub segments: Vec<ChatSegment>,
+    pub reply: Option<ReplyRef>,
+    pub bits: Option<u32>,
+    pub first_msg: bool,
+    /// Deleted by a moderator (`CLEARMSG`/`CLEARCHAT`): rendered as a dimmed
+    /// placeholder, never silently vanished.
+    pub deleted: bool,
+    /// Sent by this daemon on the signed-in account's behalf.
+    pub own: bool,
+    pub source: Option<SharedSource>,
+}
+
+/// The channel's pinned message, from the Hermes pin topic (seeded by the
+/// `GetPinnedChat` GQL snapshot on join).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedChatView {
+    /// The pin's own id (distinct from the pinned message's id).
+    pub pin_id: String,
+    pub message: ChatMessageView,
+    pub pinned_by_login: String,
+    pub pinned_by_display_name: String,
+    pub starts_at_ms: i64,
+    /// When the pin expires; `None` for an until-stream-end pin.
+    pub ends_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+/// A prediction's lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PredictionStatus {
+    Active,
+    Locked,
+    ResolvePending,
+    Resolved,
+    CancelPending,
+    Canceled,
+}
+
+/// An outcome's color (`BLUE`/`PINK`/other on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutcomeColor {
+    Blue,
+    Pink,
+    Other,
+}
+
+/// One of an outcome's leading bettors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopPredictor {
+    pub display_name: String,
+    pub points: u64,
+    /// Points won, once the prediction resolved.
+    pub points_won: Option<u64>,
+}
+
+/// The signed-in account's own bet on a prediction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YourBet {
+    pub outcome_id: String,
+    pub points: u64,
+    /// Points won; `None` while pending (lost bets report `Some(0)`).
+    pub points_won: Option<u64>,
+    /// The result type once settled (`WIN`, `LOSE`, `REFUND`, ...).
+    pub result: Option<String>,
+}
+
+/// One prediction outcome with its totals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PredictionOutcomeView {
+    pub id: String,
+    pub title: String,
+    pub color: OutcomeColor,
+    pub points: u64,
+    pub users: u64,
+    pub top_predictors: Vec<TopPredictor>,
+}
+
+/// The channel's live (or last) prediction, whole-object upserted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PredictionView {
+    pub id: String,
+    pub title: String,
+    pub status: PredictionStatus,
+    pub outcomes: Vec<PredictionOutcomeView>,
+    pub winning_outcome_id: Option<String>,
+    pub started_at_ms: i64,
+    pub locks_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+    pub window_seconds: u32,
+    pub your_bet: Option<YourBet>,
+}
+
+/// One poll choice with its vote tallies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollChoiceView {
+    pub id: String,
+    pub title: String,
+    pub votes_total: u64,
+    pub votes_bits: u64,
+    pub votes_channel_points: u64,
+    pub voters: u64,
+}
+
+/// The channel's live (or last) poll, display-only in v1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollView {
+    pub id: String,
+    pub title: String,
+    /// Twitch's status string (`ACTIVE`, `TERMINATED`, ...), kept verbatim:
+    /// the poll vocabulary is not yet fully enumerated by probes.
+    pub status: String,
+    pub choices: Vec<PollChoiceView>,
+    pub total_votes: u64,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+    pub duration_seconds: u32,
+    pub multi_choice: bool,
+}
+
+/// A room's `ROOMSTATE` modes, as the composer hints read them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoomModes {
+    pub slow_seconds: Option<u32>,
+    pub emote_only: bool,
+    pub followers_only: Option<u32>,
+    pub subs_only: bool,
+    pub r9k: bool,
+}
+
+/// One joined (or joining, or unavailable) chat room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatRoomStatus {
+    Joining,
+    Joined,
+    /// The room could not be joined; the string is the reason.
+    Failed(String),
+    /// Chat is signed out, so no room is joined.
+    SignedOut,
+}
+
+/// One chat room as a snapshot carries it: status, modes, the pin/prediction/
+/// poll cards, and the recent ring (last 100) for a reconnecting UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRoomView {
+    pub channel: u64,
+    pub status: ChatRoomStatus,
+    pub room_state: RoomModes,
+    pub pinned: Option<PinnedChatView>,
+    pub prediction: Option<PredictionView>,
+    pub poll: Option<PollView>,
+    pub recent: Vec<ChatMessageView>,
+}
+
 /// Everything the UI needs for one frame. Built on demand from app state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -934,12 +1236,21 @@ pub struct Snapshot {
     /// signed out or before the first read lands.
     #[serde(default)]
     pub points_balance: Option<u64>,
+    /// The chat rooms the daemon has joined (or is joining), with each
+    /// one's recent ring, so a reconnected UI resyncs without replays.
+    #[serde(default)]
+    pub chat_rooms: Vec<ChatRoomView>,
 }
 
 /// One entity-level change after a snapshot. Values are complete entities,
 /// so applying an update twice is harmless and coalescing by entity is safe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    variant_size_differences,
+    clippy::large_enum_variant,
+    reason = "entity payloads are the wire format; boxing the pin/prediction cards would leak Box<Option<..>> into every consumer"
+)]
 pub enum Update {
     Config(Config),
     Conn(ConnHealth),
@@ -970,6 +1281,36 @@ pub enum Update {
     Auth(AuthView),
     /// The account points balance moved.
     PointsBalance(Option<u64>),
+    /// One chat message in one room, upserted by `(channel, id)`: an enrich
+    /// republish or a deletion replaces the row in place.
+    ChatMessage(Box<ChatMessageView>),
+    /// A room's pinned message moved (`None` = unpinned).
+    ChatPin {
+        channel: u64,
+        pinned: Option<PinnedChatView>,
+    },
+    /// A room's prediction moved (`None` = no prediction).
+    ChatPrediction {
+        channel: u64,
+        prediction: Option<PredictionView>,
+    },
+    /// A room's poll moved (`None` = no poll).
+    ChatPoll {
+        channel: u64,
+        poll: Option<PollView>,
+    },
+    /// A room's join status or `ROOMSTATE` modes moved.
+    ChatRoomState {
+        channel: u64,
+        status: ChatRoomStatus,
+        room_state: RoomModes,
+    },
+    /// A refused chat send (`NOTICE` `msg-id`): the composer's status line.
+    /// Append-only, like a log line.
+    ChatNotice {
+        channel: u64,
+        message: String,
+    },
 }
 
 /// Detail for one pipeline, including its recent segment ring.
@@ -1070,6 +1411,47 @@ pub enum Request {
     GetAvatar {
         id: u128,
     },
+    /// Set this connection's desired chat rooms (its wall members). The
+    /// daemon unions every connection's set and joins the union; idempotent
+    /// and self-healing on reconnect.
+    ChatSetRooms(Vec<u64>),
+    /// Send one chat message. `reply_to` is the direct parent's room-local
+    /// message id when replying; a reply to a reply still names that reply.
+    ChatSend {
+        channel: u64,
+        text: String,
+        reply_to: Option<String>,
+    },
+    /// Pin one message in a room (moderator/broadcaster, server-enforced).
+    ChatPin {
+        channel: u64,
+        message_id: String,
+        duration_secs: Option<u32>,
+    },
+    /// Re-time the room's current pin.
+    ChatPinSetDuration {
+        channel: u64,
+        duration_secs: Option<u32>,
+    },
+    /// Unpin the room's current pinned message.
+    ChatUnpin {
+        channel: u64,
+    },
+    /// Place a channel-points bet on a prediction outcome.
+    PredictionPlaceBet {
+        channel: u64,
+        prediction_id: String,
+        outcome_id: String,
+        points: u64,
+    },
+    /// Resolve third-party emotes in chat (see
+    /// [`Config::chat_third_party_emotes`]).
+    SetThirdPartyEmotes(bool),
+    /// Fetch one emote's bytes by content id (see
+    /// [`ChatSegment::Emote`]); at most [`MAX_EMOTE_IMAGE`].
+    GetEmoteImage {
+        id: u128,
+    },
 }
 
 /// A successful query result. Intents answer `Ack`.
@@ -1088,6 +1470,9 @@ pub enum Response {
     Disk(DiskView),
     /// The image bytes for a [`Request::GetAvatar`], at most [`MAX_AVATAR`].
     Avatar(Vec<u8>),
+    /// The image bytes for a [`Request::GetEmoteImage`], at most
+    /// [`MAX_EMOTE_IMAGE`].
+    EmoteImage(Vec<u8>),
 }
 
 /// Typed failure. The UI renders the message; the daemon never sends a raw
@@ -1165,6 +1550,11 @@ pub enum ClientMessage {
 /// Everything the backend sends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    variant_size_differences,
+    clippy::large_enum_variant,
+    reason = "the Update arm carries whole entities by design; boxing it would churn every construction site for one enum"
+)]
 pub enum ServerMessage {
     Welcome {
         protocol: u16,
@@ -1189,7 +1579,7 @@ mod tests {
     #[test]
     fn config_defaults_to_the_current_version() {
         assert_eq!(Config::default().version, Config::VERSION);
-        assert_eq!(Config::VERSION, 7);
+        assert_eq!(Config::VERSION, 8);
     }
 
     #[test]
