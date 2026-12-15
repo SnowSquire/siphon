@@ -40,6 +40,9 @@ through `recordDir`; nothing records until a directory is configured.
 - `points-and-drops.md` — channel points, watch streaks, and the Drops
   collector: what Twitch actually credits (measured), the slot gate, the
   streak lane, and the HLS HEAD watcher. Design only, not implemented.
+- `chat.md` — Twitch chat: IRC-over-WebSocket messages/replies, Hermes-backed
+  pinned messages and predictions/polls, Helix pin actions, and Twitch/7TV/
+  BTTV/FFZ emotes. Design only, not implemented.
 
 ## Commands
 
