@@ -96,9 +96,26 @@ impl UiRenderer {
         })
     }
 
+    /// The peak an sRGB overlay's white (1.0) sits at, in nits, as
+    /// declared in its color space metadata.
+    ///
+    /// Only on an HDR target is that the display's SDR white level: the
+    /// absolute scaling Windows applies when it encodes SDR content
+    /// into PQ (`pq(lin * sdrWhite)` in the dx12-swapchain demo). On an
+    /// SDR target the peak must stay unspecified so libplacebo infers
+    /// nominal SDR white (1.0) — declaring 480 nits there makes the
+    /// overlay a 2.36x-over-range HDR signal and the default spline
+    /// tone mapping compresses it into the SDR range, shifting the
+    /// gamma of the whole interface vs. the same content presented
+    /// through an SDR container (measured on Windows: HDR-on matched
+    /// Chrome, HDR-off did not).
+    fn overlay_white(chain: &Chain) -> f32 {
+        if chain.hdr() { chain.sdr_white() } else { 0.0 }
+    }
+
     /// The SDR color space, for parts that are plain interface colors.
     fn srgb_space(chain: &Chain) -> pl::pl_color_space {
-        let white = chain.sdr_white();
+        let white = Self::overlay_white(chain);
         pl::pl_color_space {
             primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
             transfer: pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
@@ -134,11 +151,7 @@ impl UiRenderer {
             pl::pl_color_space {
                 primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
                 transfer: pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
-                hdr: pl::pl_hdr_metadata {
-                    max_luma: white,
-                    max_cll: white,
-                    ..Default::default()
-                },
+                ..Default::default()
             },
         )
     }
@@ -165,8 +178,8 @@ impl UiRenderer {
                 primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
                 transfer: pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
                 hdr: pl::pl_hdr_metadata {
-                    max_luma: self.chain.as_ref().map_or(200.0, Chain::sdr_white),
-                    max_cll: self.chain.as_ref().map_or(200.0, Chain::sdr_white),
+                    max_luma: self.chain.as_ref().map_or(0.0, Self::overlay_white),
+                    max_cll: self.chain.as_ref().map_or(0.0, Self::overlay_white),
                     ..Default::default()
                 },
             },
