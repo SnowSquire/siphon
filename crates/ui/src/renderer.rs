@@ -9,6 +9,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use libplacebo_sys as pl;
@@ -31,7 +32,21 @@ use zgui_render_wgpu::SharedGraphics;
 use zgui_render_wgpu::WgpuRenderer;
 
 use crate::chain::Chain;
+use crate::decode::VideoSlot;
 use crate::placebo::Placebo;
+
+/// Where the video surface sits in the window, in physical pixels
+/// (`x`, `y`, `width`, `height`), published by the Watch tab.
+pub type VideoRect = (f32, f32, f32, f32);
+
+/// A decoded frame mapped into libplacebo textures for presenting.
+/// The frame reference is kept so the surfaces outlive the map.
+#[cfg(all(feature = "video", target_os = "linux"))]
+struct MappedVideo {
+    frame: crate::decode::DecodedFrame,
+    pl_frame: pl::pl_frame,
+    pts_ms: i64,
+}
 
 pub struct UiRenderer {
     inner: WgpuRenderer,
@@ -51,6 +66,17 @@ pub struct UiRenderer {
     height: u32,
     /// A white texel mask for the diagnostics square.
     nits_mask: Option<pl::pl_tex>,
+    /// The watched lane's frame slot (set by the app when a lane opens,
+    /// cleared when it closes), when this platform has video at all.
+    video: Arc<Mutex<Option<Arc<VideoSlot>>>>,
+    /// Where the Watch surface sits, re-read every present.
+    video_rect: Arc<Mutex<Option<VideoRect>>>,
+    /// The frame currently mapped for presenting.
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    mapped: Option<MappedVideo>,
+    /// A frame import failed once: don't retry (and re-log) every frame.
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    video_failed: bool,
 }
 
 impl UiRenderer {
@@ -62,6 +88,8 @@ impl UiRenderer {
         ui_texture: wgpu::Texture,
         graphics: SharedGraphics,
         gpu: Arc<Gpu>,
+        video: Arc<Mutex<Option<Arc<VideoSlot>>>>,
+        video_rect: Arc<Mutex<Option<VideoRect>>>,
         target: RenderTarget,
     ) -> eros::Result<Self> {
         let ui = placebo.wrap_wgpu(&ui_texture)?;
@@ -93,6 +121,12 @@ impl UiRenderer {
             width,
             height,
             nits_mask,
+            video,
+            video_rect,
+            #[cfg(all(feature = "video", target_os = "linux"))]
+            mapped: None,
+            #[cfg(all(feature = "video", target_os = "linux"))]
+            video_failed: false,
         })
     }
 
@@ -407,7 +441,134 @@ impl UiRenderer {
         self.rebuild(target, width, height);
     }
 
-    fn present(&self, outcome: FrameOutcome) -> FrameOutcome {
+    /// Prepares the mapped video frame for this present: maps the slot's
+    /// newest frame when it changed, unmapping the previous one only
+    /// after the GPU has finished with it (the map's textures alias the
+    /// frame's surfaces). A failed import latches — retrying every frame
+    /// would churn surfaces and spam the log for a permanent condition
+    /// (a tiling this GPU's libplacebo rejects).
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    fn update_mapped(&mut self) {
+        if self.video_failed {
+            return;
+        }
+        let Some(area) = *self
+            .video_rect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
+            return;
+        };
+        let _ = area;
+        let Some(slot) = self
+            .video
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        if self
+            .mapped
+            .as_ref()
+            .is_some_and(|mapped| slot.pts_ms() == Some(mapped.pts_ms))
+        {
+            return;
+        }
+        let current = match slot.peek() {
+            Ok(Some(current)) => current,
+            Ok(None) => return,
+            Err(failure) => {
+                tracing::warn!(target: "ui", "video slot read failed: {failure}");
+                return;
+            }
+        };
+        if self.mapped.is_some() {
+            self.placebo.finish();
+            self.unmap_mapped();
+        }
+        match self.map_frame(&current.frame) {
+            Ok(pl_frame) => {
+                self.mapped = Some(MappedVideo {
+                    frame: current.frame,
+                    pl_frame,
+                    pts_ms: current.pts_ms,
+                });
+            }
+            Err(failure) => {
+                tracing::warn!(target: "ui", "video frame import failed: {failure}");
+                self.video_failed = true;
+            }
+        }
+    }
+
+    /// Maps one decoded (VA-API) frame into a libplacebo frame:
+    /// libplacebo derives a dmabuf texture per plane from the frame's
+    /// DRM-format-modifier surface itself (see `notes/video-decode.md`).
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    fn map_frame(&self, frame: &crate::decode::DecodedFrame) -> eros::Result<pl::pl_frame> {
+        let mut out = pl::pl_frame::default();
+        let params = pl::libav::pl_avframe_params {
+            frame: frame.ptr().cast::<std::ffi::c_void>(),
+            // Hardware frames create their textures from the surface; the
+            // reusable slots are for software frames.
+            tex: std::ptr::null_mut(),
+            map_dovi: false,
+            map_dovi_force: false,
+        };
+        // SAFETY: `frame` is alive for the call (the slot clone is held by
+        // the caller); `out` is a valid target frame.
+        let ok = unsafe { pl::libav::pl_map_avframe_ex(self.placebo.gpu(), &mut out, &params) };
+        eros::ensure!(
+            ok,
+            "libplacebo refused the decoded frame (its surface tiling may be unsupported)"
+        );
+        Ok(out)
+    }
+
+    /// Unmaps the current frame. The caller finishes the GPU first: the
+    /// mapped textures alias the frame's surfaces until then.
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    fn unmap_mapped(&mut self) {
+        if let Some(mut mapped) = self.mapped.take() {
+            // SAFETY: `mapped.pl_frame` came from `pl_map_avframe_ex` on
+            // this GPU and is unmapped exactly once, here.
+            unsafe { pl::libav::pl_unmap_avframe(self.placebo.gpu(), &mut mapped.pl_frame) };
+        }
+    }
+
+    /// The crop the video image takes in the swapchain target: the whole
+    /// target normally, or the letterboxed Watch surface when a frame is
+    /// mapped (`pl_render_image` maps the input crop to the output crop).
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "window and video sizes are well inside f32's exact integer range"
+    )]
+    fn mapped_crop(&self, width: u32, height: u32) -> pl::pl_rect2df {
+        let full = pl::pl_rect2df {
+            x0: 0.0,
+            y0: 0.0,
+            x1: width as f32,
+            y1: height as f32,
+        };
+        let (Some(mapped), Some(area)) = (
+            &self.mapped,
+            *self
+                .video_rect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ) else {
+            return full;
+        };
+        fit_rect(area, mapped.frame.width(), mapped.frame.height())
+    }
+
+    fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
+        // Before the chain borrow below: replacing the mapped frame
+        // finishes the GPU and unmaps, which needs `&mut self`.
+        #[cfg(all(feature = "video", target_os = "linux"))]
+        self.update_mapped();
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
         };
@@ -530,6 +691,10 @@ impl UiRenderer {
             let level = (step as f32).mul_add(0.6 / 16.0, 0.2);
             flat[0].color = [level, level, level, 1.0];
         }
+        // Function-scoped like `parts`/`flat` above: the overlay struct
+        // only borrows these, and `placebo.render` reads them later in
+        // this same call — a block-scoped strips array would dangle.
+        let mut hole_parts = [full; 4];
         let overlay = if std::env::var_os("SIPHON_UI_CONST").is_some()
             && let Some(mask) = self.nits_mask
         {
@@ -548,7 +713,54 @@ impl UiRenderer {
                 num_parts: 1,
             }
         } else {
-            self.ui_overlay(&parts[..count])
+            // The decoded-video hole: the interface texture paints opaque
+            // backgrounds all the way up to `:root`, so no CSS transparency
+            // on the tile can reveal the underlay. When a frame is mapped,
+            // split the one full-window part into strips around the
+            // letterboxed crop instead (the drag-extension parts above
+            // keep the plain overlay — no hole while resizing).
+            #[cfg(all(feature = "video", target_os = "linux"))]
+            {
+                let hole =
+                    (count == 1 && self.mapped.is_some()).then(|| self.mapped_crop(width, height));
+                match hole {
+                    Some(crop)
+                        if crop.x0 > 0.0
+                            || crop.y0 > 0.0
+                            || crop.x1 < ui_width_f
+                            || crop.y1 < ui_height_f =>
+                    {
+                        let strip = |x0: f32, y0: f32, x1: f32, y1: f32| pl::pl_overlay_part {
+                            src: pl::pl_rect2df { x0, y0, x1, y1 },
+                            dst: pl::pl_rect2df { x0, y0, x1, y1 },
+                            color: [1.0, 1.0, 1.0, 1.0],
+                        };
+                        let mut n = 0;
+                        if crop.y0 > 0.0 {
+                            hole_parts[n] = strip(0.0, 0.0, ui_width_f, crop.y0);
+                            n += 1;
+                        }
+                        if crop.y1 < ui_height_f {
+                            hole_parts[n] = strip(0.0, crop.y1, ui_width_f, ui_height_f);
+                            n += 1;
+                        }
+                        if crop.x0 > 0.0 {
+                            hole_parts[n] = strip(0.0, crop.y0, crop.x0, crop.y1);
+                            n += 1;
+                        }
+                        if crop.x1 < ui_width_f {
+                            hole_parts[n] = strip(crop.x1, crop.y0, ui_width_f, crop.y1);
+                            n += 1;
+                        }
+                        self.ui_overlay(&hole_parts[..n])
+                    }
+                    _ => self.ui_overlay(&parts[..count]),
+                }
+            }
+            #[cfg(not(all(feature = "video", target_os = "linux")))]
+            {
+                self.ui_overlay(&parts[..count])
+            }
         };
         let mut overlays = [overlay; 4];
         let mut overlay_count = 0;
@@ -657,6 +869,19 @@ impl UiRenderer {
         target.overlays = overlays.as_ptr();
         target.num_overlays = i32::try_from(overlay_count).unwrap_or(0);
 
+        // The decoded frame underlay (mapped at the top of `present`):
+        // the Watch surface's rect letterboxes the target crop; the UI
+        // overlay above is window-sized either way, transparent over
+        // the surface.
+        #[cfg(all(feature = "video", target_os = "linux"))]
+        {
+            target.crop = self.mapped_crop(width, height);
+        }
+        #[cfg(all(feature = "video", target_os = "linux"))]
+        let image = self.mapped.as_ref().map(|mapped| mapped.pl_frame);
+        #[cfg(not(all(feature = "video", target_os = "linux")))]
+        let image: Option<pl::pl_frame> = None;
+
         // ZGUI just finished a pass into the interface texture, so it is in
         // `COLOR_ATTACHMENT_OPTIMAL`; hand it to libplacebo and take it back.
         self.placebo.release(
@@ -668,7 +893,7 @@ impl UiRenderer {
         if std::env::var_os("SIPHON_BLIT").is_some() {
             self.placebo.blit(self.ui, target.planes[0].texture);
             self.placebo.finish();
-        } else if !self.placebo.render(None, &target) {
+        } else if !self.placebo.render(image.as_ref(), &target) {
             tracing::warn!(target: "ui", "libplacebo: render failed for {width}x{height}");
             eprintln!("libplacebo: render failed for {width}x{height}");
         }
@@ -739,8 +964,34 @@ fn write_bmp(
     std::fs::write(path, out)
 }
 
+/// Letterboxes a `video_width`×`video_height` image into `area`
+/// (physical px), centered, preserving aspect.
+#[cfg(all(feature = "video", target_os = "linux"))]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "video sizes are well inside f32's exact integer range"
+)]
+fn fit_rect(area: VideoRect, video_width: u32, video_height: u32) -> pl::pl_rect2df {
+    let (x, y, w, h) = area;
+    let vw = video_width.max(1) as f32;
+    let vh = video_height.max(1) as f32;
+    let scale = (w / vw).min(h / vh);
+    let (dw, dh) = (vw * scale, vh * scale);
+    pl::pl_rect2df {
+        x0: x + (w - dw) / 2.0,
+        y0: y + (h - dh) / 2.0,
+        x1: x + (w - dw) / 2.0 + dw,
+        y1: y + (h - dh) / 2.0 + dh,
+    }
+}
+
 impl Drop for UiRenderer {
     fn drop(&mut self) {
+        #[cfg(all(feature = "video", target_os = "linux"))]
+        {
+            self.placebo.finish();
+            self.unmap_mapped();
+        }
         if let Some(mask) = self.nits_mask.take() {
             let mut mask = mask;
             self.placebo.destroy_texture(&mut mask);
@@ -852,5 +1103,32 @@ impl Renderer for UiRenderer {
 
     fn as_any(&self) -> Option<&dyn Any> {
         self.inner.as_any()
+    }
+}
+
+#[cfg(all(test, feature = "video", target_os = "linux"))]
+mod tests {
+    use super::fit_rect;
+
+    #[test]
+    fn letterboxing_centers_and_preserves_aspect() {
+        // 16:9 into a square area: full width, centered vertically.
+        let rect = fit_rect((10.0, 20.0, 1920.0, 1920.0), 1920, 1080);
+        assert_eq!(
+            (rect.x0, rect.y0, rect.x1, rect.y1),
+            (10.0, 440.0, 1930.0, 1520.0)
+        );
+        // Portrait into landscape: full height, centered horizontally.
+        let rect = fit_rect((0.0, 0.0, 1920.0, 1080.0), 1080, 1920);
+        assert_eq!(
+            (rect.x0, rect.y0, rect.x1, rect.y1),
+            (656.25, 0.0, 1263.75, 1080.0)
+        );
+        // Exact fit is the identity.
+        let rect = fit_rect((5.0, 5.0, 1280.0, 720.0), 1280, 720);
+        assert_eq!(
+            (rect.x0, rect.y0, rect.x1, rect.y1),
+            (5.0, 5.0, 1285.0, 725.0)
+        );
     }
 }

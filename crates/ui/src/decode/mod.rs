@@ -17,9 +17,62 @@
 #[cfg(all(feature = "video", target_os = "linux"))]
 mod linux;
 #[cfg(all(feature = "video", target_os = "linux"))]
-mod sys;
+mod player;
 #[cfg(all(feature = "video", target_os = "linux"))]
-use linux::HwDevice;
+mod sys;
+
+#[cfg(all(feature = "video", target_os = "linux"))]
+pub use linux::Frame as DecodedFrame;
+#[cfg(all(feature = "video", target_os = "linux"))]
+pub use linux::HwDevice;
+#[cfg(all(feature = "video", target_os = "linux"))]
+#[allow(unused_imports)]
+pub use linux::VideoSlot;
+#[cfg(all(feature = "video", target_os = "linux"))]
+#[allow(unused_imports)]
+pub use player::Player;
+#[cfg(not(all(feature = "video", target_os = "linux")))]
+pub use stub::HwDevice;
+#[cfg(not(all(feature = "video", target_os = "linux")))]
+pub use stub::Player;
+#[cfg(not(all(feature = "video", target_os = "linux")))]
+pub use stub::VideoSlot;
+
+/// Commands from the UI thread to a lane's decode thread.
+#[derive(Debug)]
+pub enum PlayerCmd {
+    /// Restart from a daemon `StreamStarted` position: flush both
+    /// decoders, discard buffered audio, and discard decoded frames
+    /// before `target_ms` (broadcast milliseconds — the user's seek
+    /// target, which the daemon's GOP-aligned start precedes).
+    /// `start_pts_ms` is where the daemon actually started (the GOP
+    /// keyframe, from its `StreamStarted` reply); the first frame after
+    /// the seek anchors the broadcast offset against it.
+    Seek { target_ms: u64, start_pts_ms: u64 },
+    /// Stop the decode thread (the lane closed, or the window went away).
+    Close,
+}
+
+/// What a lane's decode thread has done, for the Watch tab (and for
+/// telling "no drops" from "drops nobody counted").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Video frames decoded and handed to the slot.
+    pub video_frames: u64,
+    /// Video frames dropped as more than a second behind the audio clock.
+    pub video_dropped_late: u64,
+    /// Video frames discarded by a seek's precise target.
+    pub video_dropped_seek: u64,
+    /// Audio packets decoded.
+    pub audio_packets: u64,
+    /// Audio samples the ring would not take (the thread is behind).
+    pub audio_samples_dropped: u64,
+    /// Audio callback underruns (silence played, clock frozen).
+    pub underruns: u64,
+    /// Decoder reopens after an error.
+    pub resyncs: u64,
+}
+
 #[cfg(all(feature = "video", target_os = "linux"))]
 use linux::probe as probe_impl;
 
@@ -48,10 +101,75 @@ mod stub {
             eros::bail!("video decoding is not available in this build")
         }
     }
+
+    /// The stub's video slot: no frames, ever.
+    pub struct VideoSlot;
+
+    impl VideoSlot {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self
+        }
+    }
+
+    impl Default for VideoSlot {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// The stub's player: starting one is the error `probe` predicts.
+    pub struct Player {
+        slot: std::sync::Arc<VideoSlot>,
+    }
+
+    impl Player {
+        pub fn start(
+            _feed: kanal::Receiver<crate::media::FeedMsg>,
+            _key: siphon_shared::riffle::StreamKey,
+            _device: std::sync::Arc<HwDevice>,
+        ) -> eros::Result<Self> {
+            eros::bail!("video decoding is not available in this build")
+        }
+
+        pub const fn seek(&self, _target_ms: u64, _start_pts_ms: u64) {}
+
+        pub fn close(&mut self) {}
+
+        #[must_use]
+        pub const fn is_finished(&self) -> bool {
+            true
+        }
+
+        #[must_use]
+        pub const fn position(&self) -> Option<i64> {
+            None
+        }
+
+        #[must_use]
+        pub fn error(&self) -> Option<String> {
+            Some("video decoding is not available in this build".to_owned())
+        }
+
+        #[must_use]
+        pub const fn stats(&self) -> super::Stats {
+            super::Stats {
+                video_frames: 0,
+                video_dropped_late: 0,
+                video_dropped_seek: 0,
+                audio_packets: 0,
+                audio_samples_dropped: 0,
+                underruns: 0,
+                resyncs: 0,
+            }
+        }
+
+        pub fn slot(&self) -> &std::sync::Arc<VideoSlot> {
+            &self.slot
+        }
+    }
 }
 
-#[cfg(not(all(feature = "video", target_os = "linux")))]
-use stub::HwDevice;
 #[cfg(not(all(feature = "video", target_os = "linux")))]
 use stub::probe as probe_impl;
 

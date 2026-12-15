@@ -1511,6 +1511,31 @@ pub const SHEET: &str = css!(
     overflow: hidden;
     background-color: oklch(0 0 0);
 }
+
+/* The anchor tile while its stream plays: the decoded frame is
+   composited underneath the interface by libplacebo, so this box
+   paints nothing — transparent texels let the frame through (the
+   inline background-image signal also goes to `none`). */
+.wall-video.playing {
+    background-color: transparent;
+}
+
+/* Same hole, one level up: the tile's own black background would
+   otherwise show through the transparent video box. */
+.wall-tile.playing {
+    background-color: transparent;
+}
+
+.watch-controls {
+    gap: 8px;
+    align-items: center;
+    padding: 6px 8px;
+}
+
+.watch-status {
+    color: var(--ink-3);
+    font-size: 12px;
+}
 .pic-initials {
     font-size: 40px;
     font-variation-settings: "wght" 800, "wdth" 92;

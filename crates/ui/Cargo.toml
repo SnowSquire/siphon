@@ -18,7 +18,7 @@ path = "src/main.rs"
 # (`notes/video-decode.md`). Off by default so a build without FFmpeg
 # headers compiles the platform stub instead of failing; the Linux Nix
 # derivation turns it on and provides the headers (`nix/linux.nix`).
-video = ["libplacebo-sys/libav"]
+video = ["libplacebo-sys/libav", "dep:cpal"]
 
 [dependencies]
 ash = "0.38"
@@ -39,6 +39,11 @@ zgui = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace
 zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
 zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
 zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
+
+# Audio output for the `video` feature (ALSA here; the crate carries the
+# Windows backend for when D3D12 Video lands).
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.15", optional = true }
 
 # The Win32 shell: the tray, the single-instance handover and the WSI surface.
 [target.'cfg(windows)'.dependencies]

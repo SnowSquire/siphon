@@ -273,13 +273,13 @@ fn libav() {
             "#include <libavcodec/avcodec.h>\n#include <libavcodec/packet.h>\n#include <libavutil/frame.h>\n#include <libavutil/hwcontext.h>\n#include <libavutil/channel_layout.h>\n#include <libavutil/samplefmt.h>\n#include <libswresample/swresample.h>\n",
         )
         .allowlist_function(
-            "avcodec_.*|av_packet_.*|av_frame_.*|av_hwdevice_.*|av_buffer_.*|swr_.*|av_strerror|av_make_q|av_q2d|av_gcd_q",
+            "avcodec_.*|av_packet_.*|av_frame_.*|av_hwdevice_.*|av_hwframe_.*|av_buffer_.*|av_channel_layout_.*|swr_.*|av_strerror|av_make_q|av_q2d|av_gcd_q|av_new_packet|av_malloc.*",
         )
         .allowlist_type(
-            "AVCodecContext|AVCodec|AVPacket|AVFrame|AVCodecParameters|AVCodecHWConfig|AVBufferRef|AVHWDeviceType|AVPixelFormat|AVSampleFormat|AVChannelLayout|AVRational|SwrContext|AVDictionary|AVCodecID|AVMediaType|AVFrameSideData",
+            "AVCodecContext|AVCodec|AVPacket|AVFrame|AVCodecParameters|AVCodecHWConfig|AVBufferRef|AVHWDeviceType|AVHWFramesContext|AVPixelFormat|AVSampleFormat|AVChannelLayout|AVRational|SwrContext|AVDictionary|AVCodecID|AVMediaType|AVFrameSideData",
         )
         .allowlist_var(
-            "AV_PIX_FMT_.*|AV_CODEC_ID_.*|AV_HWDEVICE_TYPE_.*|AV_SAMPLE_FMT_.*|AVERROR.*|AV_CHANNEL_ORDER.*",
+            "AV_PIX_FMT_.*|AV_CODEC_ID_.*|AV_HWDEVICE_TYPE_.*|AV_SAMPLE_FMT_.*|AVERROR.*|AV_CHANNEL_ORDER.*|AV_EF_.*|AV_INPUT_BUFFER_PADDING_SIZE",
         )
         .default_enum_style(bindgen::EnumVariation::Rust {
             non_exhaustive: true,

@@ -123,7 +123,10 @@ pub fn create() -> eros::Result<(Arc<Gpu>, DmabufImport)> {
         (device, queue, imported)
     };
 
-    Ok((Gpu::from_existing(instance, adapter, device, queue), imported))
+    Ok((
+        Gpu::from_existing(instance, adapter, device, queue),
+        imported,
+    ))
 }
 
 /// Which of the dmabuf import extensions the physical device advertises.

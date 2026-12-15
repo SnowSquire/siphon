@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use siphon_shared::riffle::ChannelView;
@@ -21,7 +22,10 @@ use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
+use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Request;
+use siphon_shared::riffle::StreamKey;
+use siphon_shared::riffle::StreamPlayback;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_BOUNCE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_CURSED;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_X;
@@ -80,6 +84,191 @@ enum RailTab {
     Recordings,
     Notifications,
     Settings,
+}
+
+/// A lane being watched: its player and the seek/heartbeat bookkeeping
+/// the watch tick needs. Owned by the window (`run`), not `UiState` — a
+/// player is a thread and an audio stream, not protocol state. The wall
+/// holds many tiles but the player is single-stream for now: it follows
+/// the anchor tile (Manage's Watch button, a tile promotion, or the
+/// first candidate added), and the other tiles stay placeholders.
+struct WatchState {
+    player: crate::decode::Player,
+    key: StreamKey,
+    /// When watching started: the grace window before the daemon's lane
+    /// row exists (attach resolves variants and spawns the pipeline).
+    started_at: std::time::Instant,
+    /// Whether the lane row has been seen: only its later disappearance
+    /// means the stream ended (before that, absence is just slow attach).
+    saw_lane: bool,
+    /// A seek sent, awaiting its `StreamStarted`.
+    pending_seek: Option<PendingSeek>,
+    last_heartbeat: std::time::Instant,
+    last_sent_ms: Option<i64>,
+}
+
+/// A seek in flight, awaiting the daemon's `StreamStarted` reply.
+#[derive(Clone, Copy)]
+enum PendingSeek {
+    /// Discard frames before this precise target (broadcast ms).
+    Precise(u64),
+    /// Discard at the daemon's own start (a seek to the live edge).
+    LiveEdge,
+}
+
+/// Stops the watched lane, if any: closes its player (which stops the
+/// audio with it), tells the daemon to close the lane, and unplugs the
+/// renderer slot so the tile's hole goes dark.
+fn stop_watch(
+    watch: &Rc<RefCell<Option<WatchState>>>,
+    intents: &IntentSender,
+    video_slot: &Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
+    watching: RwSignal<Option<StreamKey>, LocalStorage>,
+) {
+    // The take drops the player after `close` joins its thread: the
+    // borrow ends before the intent goes out, so nothing here can
+    // deadlock on the cell.
+    let closing = watch.borrow_mut().take();
+    if let Some(mut old) = closing {
+        old.player.close();
+        intents.send(Request::StreamClose { key: old.key });
+    }
+    *video_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    watching.set(None);
+}
+
+/// One watch tick (every 250 ms while the window lives): publishes the
+/// anchor tile's rect for the renderer, applies a seek's
+/// `StreamStarted` to the player, sends the playback heartbeat, notices
+/// a finished thread or a vanished lane, and refreshes the status line.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "every argument is one handle the tick owns for the window's life"
+)]
+fn watch_tick(
+    state: &UiState,
+    intents: &IntentSender,
+    watch: &Rc<RefCell<Option<WatchState>>>,
+    video_slot: &Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
+    video_rect: &Arc<Mutex<Option<crate::renderer::VideoRect>>>,
+    surface: &NodeRef,
+    mode: RwSignal<Mode, LocalStorage>,
+    watching: RwSignal<Option<StreamKey>, LocalStorage>,
+    status: RwSignal<String, LocalStorage>,
+) {
+    // The surface's rect, for the renderer's underlay crop. Outside the
+    // Watch workspace there is no tile on screen, so the rect clears and
+    // the underlay rests (the player keeps decoding and sounding).
+    if mode.get_untracked() == Mode::Watch {
+        if let Some(bounds) = surface.window_bounds() {
+            *video_rect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            ));
+        }
+    } else {
+        *video_rect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    // Take the state out for the tick: ending the watch is then just not
+    // putting it back (its `Player` drop stops the thread), and no borrow
+    // of the cell is held across the work below.
+    let Some(mut current) = watch.borrow_mut().take() else {
+        return;
+    };
+    if current.player.is_finished() {
+        *video_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        watching.set(None);
+        status.set("the player stopped (the connection or the stream ended)".to_owned());
+        return;
+    }
+    let lane_alive = state
+        .lanes
+        .get_untracked()
+        .iter()
+        .any(|lane| lane.with_untracked(|lane| lane.key == current.key));
+    if lane_alive {
+        current.saw_lane = true;
+    } else if current.saw_lane || current.started_at.elapsed() >= Duration::from_secs(15) {
+        // The lane row existed and left (the stream ended), or never
+        // arrived within the attach grace (the open failed somewhere).
+        let ended = current.saw_lane;
+        current.player.close();
+        *video_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        watching.set(None);
+        status.set(if ended {
+            "the stream ended".to_owned()
+        } else {
+            "the lane never opened (see the Logs tab)".to_owned()
+        });
+        return;
+    }
+
+    // A seek's answer applies to the player (the discard target is the
+    // user's, the anchor is the daemon's start).
+    if current.pending_seek.is_some()
+        && let Some((key, started)) = state.started.get_untracked()
+        && key == current.key
+    {
+        let target = match current.pending_seek.take() {
+            Some(PendingSeek::Precise(target)) => target,
+            _ => started.start_pts_ms,
+        };
+        current.player.seek(target, started.start_pts_ms);
+    }
+
+    // The heartbeat: the daemon's flow control reads it. Five seconds,
+    // or a jump (a seek landed, a stall recovered).
+    let position = current.player.position();
+    let now = std::time::Instant::now();
+    let due = now.duration_since(current.last_heartbeat) >= Duration::from_secs(5);
+    let jumped =
+        matches!((position, current.last_sent_ms), (Some(a), Some(b)) if (a - b).abs() > 2_000);
+    if due || jumped {
+        let reported = match position {
+            Some(ms) if ms >= 0 => PlaybackPosition::Absolute {
+                pts_ms: u64::try_from(ms).unwrap_or(0),
+            },
+            _ => PlaybackPosition::Live,
+        };
+        intents.send(Request::StreamUpdate {
+            key: current.key.clone(),
+            playback: StreamPlayback {
+                position: reported,
+                rate: 1.0,
+                buffer_ms: 10_000,
+            },
+        });
+        current.last_heartbeat = now;
+        current.last_sent_ms = position;
+    }
+
+    let counters = current.player.stats();
+    if let Some(failure) = current.player.error() {
+        status.set(failure);
+    } else {
+        status.set(format!(
+            "playing — {} frames, {} late, {} seek-dropped, {} audio pkts, {} underruns",
+            counters.video_frames,
+            counters.video_dropped_late,
+            counters.video_dropped_seek,
+            counters.audio_packets,
+            counters.underruns,
+        ));
+    }
+    *watch.borrow_mut() = Some(current);
 }
 
 /// One sync group on the Watch wall. Shifts are in tenths of a second so
@@ -476,6 +665,17 @@ struct ViewState {
     record_dir_draft: RwSignal<String, LocalStorage>,
     start_watch: UnsyncCallback<u64>,
     wall: Wall,
+    /// The lane the single player is playing, if any (by channel id;
+    /// quality is the daemon-resolved one the player opened with).
+    watching: RwSignal<Option<StreamKey>, LocalStorage>,
+    watch_status: RwSignal<String, LocalStorage>,
+    /// The anchor tile's video box; the watch tick publishes its rect
+    /// for the renderer's underlay. Bound by the tile that is the
+    /// anchor when it mounts.
+    watch_surface: NodeRef,
+    stop_player: UnsyncCallback<()>,
+    seek_live: UnsyncCallback<()>,
+    seek_rel: UnsyncCallback<i64>,
 }
 
 /// Writes the wall time of every frame that took more than a few milliseconds
@@ -547,6 +747,16 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
 
     let window = window.with_fonts(fonts);
 
+    // The video slot and surface rect the renderer reads and the Watch
+    // wall writes, created here because the renderer factory below
+    // captures them. The watched lane and its hardware device live here
+    // too: one player at a time, one device for the window's life.
+    let video_slot: Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>> = Arc::new(Mutex::new(None));
+    let video_rect: Arc<Mutex<Option<crate::renderer::VideoRect>>> = Arc::new(Mutex::new(None));
+    let watch: Rc<RefCell<Option<WatchState>>> = Rc::new(RefCell::new(None));
+    let watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>> =
+        Rc::new(RefCell::new(None));
+
     let window = {
         let (gpu, dmabuf) = crate::gpu::create()?;
         if !dmabuf.supported() {
@@ -563,8 +773,18 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
         let graphics = zgui_render_wgpu::SharedGraphics::with_gpu(Arc::clone(&gpu));
         let factory_gpu = Arc::clone(&gpu);
         let factory_display = Rc::clone(&display);
+        let factory_slot = Arc::clone(&video_slot);
+        let factory_rect = Arc::clone(&video_rect);
         window.with_renderer(Box::new(move |surface, target| {
-            crate::chain::renderer(&graphics, &factory_gpu, surface, target, &factory_display)
+            crate::chain::renderer(
+                &graphics,
+                &factory_gpu,
+                surface,
+                target,
+                &factory_display,
+                Arc::clone(&factory_slot),
+                Arc::clone(&factory_rect),
+            )
         }))
     };
 
@@ -576,6 +796,10 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
             let intents = intents.clone();
             let events = events.clone();
             let display = Rc::clone(&display);
+            let video_slot = Arc::clone(&video_slot);
+            let video_rect = Arc::clone(&video_rect);
+            let watch = Rc::clone(&watch);
+            let watch_device = Rc::clone(&watch_device);
             let dark = dark;
             view! {
                 TooltipProvider(delay = Duration::from_millis(400)) {
@@ -589,7 +813,11 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
                                 intents = intents,
                                 events = events,
                                 display = display,
-                                logo_url = logo_url
+                                logo_url = logo_url,
+                                video_slot = Arc::clone(&video_slot),
+                                video_rect = Arc::clone(&video_rect),
+                                watch = Rc::clone(&watch),
+                                watch_device = Rc::clone(&watch_device),
                             )
                         }
                     }
@@ -667,7 +895,9 @@ fn release_hidden_memory() {
 #[allow(
     clippy::needless_pass_by_value,
     clippy::redundant_clone,
-    clippy::too_many_lines
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "every argument is one reactive handle the view reads"
 )]
 fn App(
     state: UiState,
@@ -675,6 +905,10 @@ fn App(
     events: kanal::Receiver<UiEvent>,
     display: Rc<Display>,
     logo_url: String,
+    video_slot: Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
+    video_rect: Arc<Mutex<Option<crate::renderer::VideoRect>>>,
+    watch: Rc<RefCell<Option<WatchState>>>,
+    watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
 ) -> impl IntoView {
     let intents = Rc::new(intents);
     let error_sig = state.error;
@@ -772,6 +1006,14 @@ fn App(
     let record_dir_draft = RwSignal::new_local(String::new());
     let wall = Wall::new();
 
+    // Watching a lane: the player the Watch wall's anchor tile shows.
+    // The signals and callbacks live here with the wall; the tick
+    // (`watch_tick`, armed below) publishes the tile rect, heartbeats
+    // and seek replies.
+    let watching = RwSignal::new_local(None::<StreamKey>);
+    let watch_status = RwSignal::new_local(String::new());
+    let watch_surface = NodeRef::new();
+
     let narrow = Signal::derive_local({
         let window = window.clone();
         move || window.size().get().width.0 < 1020.0
@@ -806,12 +1048,121 @@ fn App(
     let start_watch = UnsyncCallback::new({
         let state = state.clone();
         let wall = wall.clone();
+        let intents = Rc::clone(&intents);
+        let watch = Rc::clone(&watch);
+        let video_slot = Arc::clone(&video_slot);
+        let watch_device = Rc::clone(&watch_device);
         move |id: u64| {
             let channels = state.channels.get_untracked();
             wall.promote(&channels, id);
             mode.set(Mode::Watch);
+            // Start (or switch) the single player on this channel. The
+            // wall promotion above is the visual half; this is the lane
+            // attach and the decode thread. Watching attaches with no
+            // quality named: the daemon resolves its best variant.
+            let key = StreamKey::new(id, None);
+            tracing::info!(target: "media", channel = key.channel, "watch start requested");
+            stop_watch(&watch, &intents, &video_slot, watching);
+            let device = {
+                let mut cell = watch_device.borrow_mut();
+                if cell.is_none() {
+                    match crate::decode::HwDevice::open_vaapi() {
+                        Ok(opened) => *cell = Some(Arc::new(opened)),
+                        Err(failure) => {
+                            watch_status.set(format!("{failure}"));
+                            return;
+                        }
+                    }
+                }
+                Arc::clone(cell.as_ref().expect("just opened"))
+            };
+            let Some(feed) = state.take_feed() else {
+                watch_status.set("not connected to a backend".to_owned());
+                return;
+            };
+            match crate::decode::Player::start(feed, key.clone(), device) {
+                Ok(player) => {
+                    *video_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(Arc::clone(player.slot()));
+                    intents.send(Request::StreamOpen {
+                        key: key.clone(),
+                        playback: StreamPlayback {
+                            position: PlaybackPosition::Live,
+                            rate: 1.0,
+                            buffer_ms: 10_000,
+                        },
+                    });
+                    *watch.borrow_mut() = Some(WatchState {
+                        player,
+                        key: key.clone(),
+                        started_at: std::time::Instant::now(),
+                        saw_lane: false,
+                        pending_seek: None,
+                        last_heartbeat: std::time::Instant::now(),
+                        last_sent_ms: None,
+                    });
+                    watching.set(Some(key));
+                    watch_status.set("starting…".to_owned());
+                }
+                Err(failure) => watch_status.set(format!("{failure}")),
+            }
         }
     });
+
+    let stop_player = {
+        let intents = Rc::clone(&intents);
+        let watch = Rc::clone(&watch);
+        let video_slot = Arc::clone(&video_slot);
+        UnsyncCallback::new(move |()| {
+            stop_watch(&watch, &intents, &video_slot, watching);
+            watch_status.set(String::new());
+        })
+    };
+    let seek_live = {
+        let intents = Rc::clone(&intents);
+        let watch = Rc::clone(&watch);
+        UnsyncCallback::new(move |()| {
+            let mut guard = watch.borrow_mut();
+            if let Some(current) = guard.as_mut() {
+                let key = current.key.clone();
+                current.pending_seek = Some(PendingSeek::LiveEdge);
+                intents.send(Request::StreamSeek {
+                    key,
+                    target: PlaybackPosition::Live,
+                });
+            }
+        })
+    };
+    let seek_rel = {
+        let state = state.clone();
+        let intents = Rc::clone(&intents);
+        let watch = Rc::clone(&watch);
+        UnsyncCallback::new(move |delta: i64| {
+            let mut guard = watch.borrow_mut();
+            let Some(current) = guard.as_mut() else {
+                return;
+            };
+            let basis = current.player.position().or_else(|| {
+                state
+                    .lanes
+                    .get_untracked()
+                    .iter()
+                    .find(|lane| lane.with_untracked(|lane| lane.key == current.key))
+                    .map(|lane| {
+                        lane.with_untracked(|lane| i64::try_from(lane.position_ms).unwrap_or(0))
+                    })
+            });
+            let target = u64::try_from((basis.unwrap_or(0) + delta).max(0)).unwrap_or(0);
+            let key = current.key.clone();
+            current.pending_seek = Some(PendingSeek::Precise(target));
+            intents.send(Request::StreamSeek {
+                key,
+                target: PlaybackPosition::Absolute { pts_ms: target },
+            });
+        })
+    };
 
     let view_state = ViewState {
         intents: Rc::clone(&intents),
@@ -832,7 +1183,78 @@ fn App(
         record_dir_draft,
         start_watch,
         wall,
+        watching,
+        watch_status,
+        watch_surface,
+        stop_player,
+        seek_live,
+        seek_rel,
     };
+
+    {
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "every argument is one handle the tick owns for the window's life"
+        )]
+        fn arm_watch(
+            state: UiState,
+            intents: Rc<IntentSender>,
+            watch: Rc<RefCell<Option<WatchState>>>,
+            video_slot: Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
+            video_rect: Arc<Mutex<Option<crate::renderer::VideoRect>>>,
+            surface: NodeRef,
+            mode: RwSignal<Mode, LocalStorage>,
+            watching: RwSignal<Option<StreamKey>, LocalStorage>,
+            status: RwSignal<String, LocalStorage>,
+            slot: Rc<RefCell<Option<zgui::view::TimeoutHandle>>>,
+        ) {
+            let next = Rc::clone(&slot);
+            let state_next = state.clone();
+            let intents_next = Rc::clone(&intents);
+            let watch_next = Rc::clone(&watch);
+            let slot_next = Arc::clone(&video_slot);
+            let rect_next = Arc::clone(&video_rect);
+            let surface_next = surface;
+            let handle = set_timeout(Duration::from_millis(250), move || {
+                watch_tick(
+                    &state,
+                    &intents,
+                    &watch,
+                    &video_slot,
+                    &video_rect,
+                    &surface,
+                    mode,
+                    watching,
+                    status,
+                );
+                arm_watch(
+                    state_next,
+                    intents_next,
+                    watch_next,
+                    slot_next,
+                    rect_next,
+                    surface_next,
+                    mode,
+                    watching,
+                    status,
+                    next,
+                );
+            });
+            *slot.borrow_mut() = Some(handle);
+        }
+        arm_watch(
+            state.clone(),
+            Rc::clone(&intents),
+            Rc::clone(&watch),
+            Arc::clone(&video_slot),
+            Arc::clone(&video_rect),
+            watch_surface,
+            view_state.mode,
+            watching,
+            watch_status,
+            Rc::new(RefCell::new(None)),
+        );
+    }
 
     let maximized = window.maximized();
     let fullscreen = window.fullscreen();
@@ -2933,6 +3355,10 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let pill_view = view.clone();
     let dock_state = state.clone();
     let dock_view = view.clone();
+    let stop_player = view.stop_player;
+    let seek_live = view.seek_live;
+    let seek_rel = view.seek_rel;
+    let watch_status = view.watch_status;
 
     // The daemon joins the union of every connection's desired rooms, so
     // this connection announces its wall members whenever they change.
@@ -3032,6 +3458,30 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         ) {
                             vector(class = "icon", prop:svg = ICON_CHAT)
                         }
+                    }
+
+                    row(class = "watch-controls") {
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            on:click = move |_| stop_player.run(())
+                        ) {"Stop"}
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            on:click = move |_| seek_live.run(())
+                        ) {"Go live"}
+                        control(
+                            class = "btn-ghost-dark",
+                            tabindex = Focus::Sequential,
+                            on:click = move |_| seek_rel.run(-30_000)
+                        ) {"-30s"}
+                        control(
+                            class = "btn-ghost-dark",
+                            tabindex = Focus::Sequential,
+                            on:click = move |_| seek_rel.run(30_000)
+                        ) {"+30s"}
+                        text(class = "watch-status") {{move || watch_status.get()}}
                     }
 
                     column(
@@ -3219,11 +3669,30 @@ fn WallTile(
                 |row| row.with(|channel| chat_hue(channel.chat_color)),
             )
     });
+    let watching_sig = view.watching;
+    let playing =
+        Signal::derive_local(move || watching_sig.get().is_some_and(|key| key.channel == id));
+    // The anchor tile at mount binds the shared surface handle the
+    // watch tick measures; other tiles get a throwaway handle. A tile
+    // promoted later may not rebind (its box is already mounted), so
+    // its picture can lag the reorder until it remounts — the
+    // single-stream case (the anchor is first) is exact.
+    let surface_ref = if wall.members(&channels.get_untracked()).first() == Some(&id) {
+        view.watch_surface
+    } else {
+        NodeRef::new()
+    };
     let background = Signal::derive_local(move || {
-        let hue = hue.get();
-        format!(
-            "radial-gradient(120% 150% at 30% 15%, oklch(0.453 0.078 {hue:.1}), transparent 65%), linear-gradient(150deg, oklch(0.364 0.048 {hue:.1}), oklch(0.251 0.022 {hue:.1}))"
-        )
+        if playing.get() {
+            // The decoded frame composites underneath this box; paint
+            // nothing (see `.wall-video.playing` for the bg color).
+            "none".to_owned()
+        } else {
+            let hue = hue.get();
+            format!(
+                "radial-gradient(120% 150% at 30% 15%, oklch(0.453 0.078 {hue:.1}), transparent 65%), linear-gradient(150deg, oklch(0.364 0.048 {hue:.1}), oklch(0.251 0.022 {hue:.1}))"
+            )
+        }
     });
     let edge_color = Signal::derive_local(move || {
         channels
@@ -3244,17 +3713,18 @@ fn WallTile(
                 .then(|| GROUP_COLORS[group.color_index % GROUP_COLORS.len()].to_owned())
         })
     });
+    let start_watch = view.start_watch;
     let promote = {
-        let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| {
-            let list = channels.get_untracked();
-            wall.promote(&list, id);
+            // Promotes this tile to anchor and plays it (single player).
+            start_watch.run(id);
         }
     };
 
     view! {
         column(
             class = "wall-tile",
+            class:playing = move || playing.get(),
             style:width = move || Some(format!("{:.0}px", layout.get().tile_w)),
             style:height = move || Some(format!("{:.0}px", layout.get().tile_h + 1.0))
         ) {
@@ -3266,9 +3736,13 @@ fn WallTile(
             ) {
                 box(
                     class = "wall-video",
+                    class:playing = move || playing.get(),
+                    node_ref = surface_ref,
                     style:background-image = move || Some(background.get())
                 ) {
-                    text(class = "pic-initials") {{move || initials_sig.get()}}
+                    if move || !playing.get() {
+                        text(class = "pic-initials") {{move || initials_sig.get()}}
+                    }
                 }
             }
             if move || group_color.get().is_some() {
@@ -3516,6 +3990,7 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
 )]
 fn CandidateCard(id: u64, state: UiState, view: ViewState) -> impl IntoView {
     let wall = view.wall.clone();
+    let start_watch = view.start_watch;
     let channels = state.channels;
     let anchor_sig = wall.anchor;
     let selected_sig = wall.selected;
@@ -3562,7 +4037,14 @@ fn CandidateCard(id: u64, state: UiState, view: ViewState) -> impl IntoView {
                 return;
             }
             let list = channels.get_untracked();
-            wall.add(&list, id);
+            if wall.members(&list).is_empty() {
+                // The first stream on an empty wall becomes the anchor
+                // and starts playing; later additions are placeholder
+                // tiles until promoted (single player for now).
+                start_watch.run(id);
+            } else {
+                wall.add(&list, id);
+            }
         }
     };
     let add_button = {

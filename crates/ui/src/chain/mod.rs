@@ -9,6 +9,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use libplacebo_sys as pl;
 use zgui::platform::Surface;
@@ -20,8 +21,10 @@ use zgui::surface::wgpu;
 use zgui_render_wgpu::Gpu;
 use zgui_render_wgpu::SharedGraphics;
 
+use crate::decode::VideoSlot;
 use crate::placebo::Placebo;
 use crate::renderer::UiRenderer;
+use crate::renderer::VideoRect;
 
 #[cfg(windows)]
 mod display;
@@ -44,6 +47,8 @@ pub fn renderer(
     surface: &Arc<dyn Surface>,
     target: RenderTarget,
     display: &Rc<crate::settings::Display>,
+    video: Arc<Mutex<Option<Arc<VideoSlot>>>>,
+    video_rect: Arc<Mutex<Option<VideoRect>>>,
 ) -> Result<Box<dyn Renderer>, AppError> {
     let gpu_surface = Arc::clone(surface)
         .gpu_shared()
@@ -89,6 +94,8 @@ pub fn renderer(
         ui,
         graphics.clone(),
         Arc::clone(gpu),
+        video,
+        video_rect,
         target,
     )
     .map_err(|error| gpu_error(format!("{error}")))?;

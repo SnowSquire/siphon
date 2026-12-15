@@ -1,0 +1,972 @@
+//! The player's shared timing state: the audio ring buffer and the clock.
+//!
+//! Audio is the master clock (`notes/riffle.md`): the output callback
+//! pulls samples from the ring, and the playhead is where the *consumed*
+//! samples say it is — an underrun freezes the clock (silence is played,
+//! but not counted), so video freezes with it instead of drifting.
+//! The decode thread re-anchors the clock on every frame it pushes: the
+//! frame's presentation time paired with the ring position it was written
+//! at. Between anchors the clock is that pairing plus the samples the
+//! callback has consumed since, which stays exact across seeks (a new
+//! anchor, after the ring is discarded) and drops (a missing frame is a
+//! jump at the next anchor, not a permanent offset).
+//!
+//! Video-only streams have no audio clock; the playhead then advances by
+//! wall time from the last decoded frame's anchor.
+
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+/// Converts track ticks to milliseconds, saturating rather than wrapping
+/// (a lying timestamp must not become a wild playhead).
+#[must_use]
+pub fn ticks_to_ms(ticks: i64, timescale: u32) -> i64 {
+    if timescale == 0 {
+        return 0;
+    }
+    let ms = i128::from(ticks) * 1000 / i128::from(timescale);
+    i64::try_from(ms).unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// A single-producer/single-consumer ring of interleaved `f32` samples,
+/// in whole frames: pushes and pops round down to the frame size so a
+/// partial write can never split a frame the callback half-plays.
+///
+/// Indices are monotonic counters masked into the buffer; `pushed` and
+/// `popped` count every sample ever accepted or consumed, which is what
+/// the clock anchors against (dropping the buffer's contents must not
+/// renumber the timeline).
+pub struct Ring {
+    buffer: Vec<f32>,
+    mask: usize,
+    /// Samples per frame (the device's channel count).
+    frame: usize,
+    /// Producer index (only the decode thread advances it... and
+    /// `discard_all`, also the decode thread).
+    tail: AtomicUsize,
+    /// Consumer index (the audio callback; `discard_all` fast-forwards it
+    /// from the decode thread — a bounds-safe race, at worst a glitch of
+    /// stale samples on a seek).
+    head: AtomicUsize,
+    pushed: AtomicU64,
+    popped: AtomicU64,
+}
+
+impl Ring {
+    /// A ring holding at least `frames` frames of `channels` samples,
+    /// rounded up to a power of two.
+    #[must_use]
+    pub fn with_capacity(frames: usize, channels: usize) -> Self {
+        let frames = frames.max(1);
+        let channels = channels.max(1);
+        let wanted = frames.saturating_mul(channels).max(1);
+        let capacity = wanted.next_power_of_two();
+        Self {
+            buffer: vec![0.0; capacity],
+            mask: capacity - 1,
+            frame: channels,
+            tail: AtomicUsize::new(0),
+            head: AtomicUsize::new(0),
+            pushed: AtomicU64::new(0),
+            popped: AtomicU64::new(0),
+        }
+    }
+
+    /// Writes as much of `samples` as fits (whole frames only), returning
+    /// how many samples were accepted. The rest is the caller's to count.
+    pub fn push(&self, samples: &[f32]) -> usize {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let room = self.buffer.len() - tail.wrapping_sub(head);
+        let accept = (room.min(samples.len()) / self.frame) * self.frame;
+        let mut done = 0;
+        while done < accept {
+            let at = (tail + done) & self.mask;
+            let chunk = (self.buffer.len() - at).min(accept - done);
+            // SAFETY: this producer is the buffer's only writer; the range
+            // `at..at+chunk` is in bounds, and no consumer reads these
+            // indices until the release store below publishes them.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    samples.as_ptr().add(done),
+                    self.buffer.as_ptr().cast_mut().add(at),
+                    chunk,
+                );
+            }
+            done += chunk;
+        }
+        self.tail.store(tail + done, Ordering::Release);
+        self.pushed.fetch_add(done as u64, Ordering::Relaxed);
+        done
+    }
+
+    /// Reads up to `out.len()` samples (whole frames), returning how many
+    /// were there. Short reads are the callback's underrun signal.
+    pub fn pop(&self, out: &mut [f32]) -> usize {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let readable = ((tail.wrapping_sub(head)) / self.frame) * self.frame;
+        let read = readable.min((out.len() / self.frame) * self.frame);
+        let mut done = 0;
+        while done < read {
+            let at = (head + done) & self.mask;
+            let chunk = (self.buffer.len() - at).min(read - done);
+            // SAFETY: consumer-exclusive range; the producer's release
+            // store published these samples before we acquired `tail`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.buffer.as_ptr().add(at),
+                    out.as_mut_ptr().add(done),
+                    chunk,
+                );
+            }
+            done += chunk;
+        }
+        self.head.store(head + done, Ordering::Release);
+        self.popped.fetch_add(done as u64, Ordering::Relaxed);
+        done
+    }
+
+    /// Drops everything buffered (a seek): the consumer jumps to the
+    /// producer's position, and both totals jump together so the clock's
+    /// arithmetic is undisturbed (its anchors are reset by the caller).
+    pub fn discard_all(&self) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        self.head.store(tail, Ordering::Release);
+        let pushed = self.pushed.load(Ordering::Relaxed);
+        self.popped.store(pushed, Ordering::Relaxed);
+    }
+
+    /// Samples currently buffered.
+    #[must_use]
+    pub fn available(&self) -> usize {
+        self.tail
+            .load(Ordering::Relaxed)
+            .wrapping_sub(self.head.load(Ordering::Relaxed))
+    }
+
+    /// Every sample ever accepted (the producer's timeline position).
+    #[must_use]
+    pub fn pushed_total(&self) -> u64 {
+        self.pushed.load(Ordering::Relaxed)
+    }
+
+    /// Every sample ever consumed (the callback's timeline position).
+    #[must_use]
+    pub fn popped_total(&self) -> u64 {
+        self.popped.load(Ordering::Relaxed)
+    }
+}
+
+/// Which clock is driving, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// No clock anchored: nothing decoded yet, or a seek in flight.
+    None,
+    /// Audio samples consumed from the ring.
+    Audio,
+    /// Video frames against wall time (no audio track).
+    Video,
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    mode: Mode,
+    /// Audio: the presentation time (track ticks) of ring sample
+    /// `audio_anchor_pushed`, and the track timescale it is in.
+    audio_anchor_pts: i64,
+    audio_anchor_pushed: u64,
+    audio_timescale: u32,
+    /// Audio: the output (device) sample rate.
+    sample_rate: u32,
+    /// Video: the last anchored frame's presentation time and timescale,
+    /// and when it was anchored.
+    video_anchor_pts: i64,
+    video_timescale: u32,
+    video_anchor_at: Option<Instant>,
+    /// Broadcast-milliseconds offset: `ticks_to_ms(pts) + offset` is the
+    /// position the daemon understands. Zero until a seek's
+    /// `StreamStarted` anchors it; a live lane reports `Live` instead.
+    offset_ms: i64,
+    /// Whether a seek has anchored the offset (distinguishes "offset 0 by
+    /// anchor" from "never anchored").
+    anchored: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            mode: Mode::None,
+            audio_anchor_pts: 0,
+            audio_anchor_pushed: 0,
+            audio_timescale: 0,
+            sample_rate: 0,
+            video_anchor_pts: 0,
+            video_timescale: 0,
+            video_anchor_at: None,
+            offset_ms: 0,
+            anchored: false,
+        }
+    }
+}
+
+/// The playhead estimate shared by the decode thread (writer), the audio
+/// callback (reader, via the ring) and the UI thread (position queries).
+pub struct Clock {
+    state: Mutex<State>,
+}
+
+impl Clock {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Anchors the audio clock at a frame the decode thread is about to
+    /// push at ring position `pushed_before`.
+    pub fn set_audio_anchor(&self, pts: i64, pushed_before: u64, timescale: u32, sample_rate: u32) {
+        let mut state = self.lock();
+        state.mode = Mode::Audio;
+        state.audio_anchor_pts = pts;
+        state.audio_anchor_pushed = pushed_before;
+        state.audio_timescale = timescale;
+        state.sample_rate = sample_rate;
+    }
+
+    /// Anchors the video clock at a decoded frame.
+    pub fn set_video_anchor(&self, pts: i64, timescale: u32) {
+        let mut state = self.lock();
+        state.mode = Mode::Video;
+        state.video_anchor_pts = pts;
+        state.video_timescale = timescale;
+        state.video_anchor_at = Some(Instant::now());
+    }
+
+    /// Anchors the broadcast offset from a seek's `StreamStarted`: the
+    /// keyframe it named, in the video track's ticks, is at `start_pts_ms`.
+    pub fn anchor_offset(&self, keyframe_pts: i64, video_timescale: u32, start_pts_ms: u64) {
+        let mut state = self.lock();
+        state.offset_ms = i64::try_from(start_pts_ms).unwrap_or(i64::MAX)
+            - ticks_to_ms(keyframe_pts, video_timescale);
+        state.anchored = true;
+    }
+
+    /// Whether a seek has anchored the broadcast offset.
+    #[must_use]
+    pub fn anchored(&self) -> bool {
+        self.lock().anchored
+    }
+
+    /// Clears the clock (a seek before its anchors land, a close).
+    pub fn clear(&self) {
+        *self.lock() = State::default();
+    }
+
+    /// The current playhead: `(ticks, timescale)` in the active clock's
+    /// own units, or `None` before the first anchor.
+    #[must_use]
+    pub fn now_ticks(&self, ring: &Ring) -> Option<(i64, u32)> {
+        let state = self.lock();
+        match state.mode {
+            Mode::None => None,
+            Mode::Audio => {
+                if state.sample_rate == 0 || state.audio_timescale == 0 {
+                    return None;
+                }
+                let consumed =
+                    i128::from(ring.popped_total()) - i128::from(state.audio_anchor_pushed);
+                let ticks = i128::from(state.audio_anchor_pts)
+                    + consumed * i128::from(state.audio_timescale) / i128::from(state.sample_rate);
+                Some((
+                    i64::try_from(ticks).unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX }),
+                    state.audio_timescale,
+                ))
+            }
+            Mode::Video => {
+                let at = state.video_anchor_at?;
+                let elapsed = at.elapsed();
+                let ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+                Some((
+                    state
+                        .video_anchor_pts
+                        .saturating_add(ms.saturating_mul(i64::from(state.video_timescale)) / 1000),
+                    state.video_timescale,
+                ))
+            }
+        }
+    }
+
+    /// The playhead in broadcast milliseconds, when a seek has anchored
+    /// the offset. `None` on a live lane never sought (report `Live`).
+    #[must_use]
+    pub fn broadcast_ms(&self, ring: &Ring) -> Option<i64> {
+        let (ticks, timescale) = self.now_ticks(ring)?;
+        let state = self.lock();
+        state
+            .anchored
+            .then(|| ticks_to_ms(ticks, timescale).saturating_add(state.offset_ms))
+    }
+
+    /// The active clock's mode.
+    #[must_use]
+    pub fn mode(&self) -> Mode {
+        self.lock().mode
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_round_trips_and_wraps() {
+        let ring = Ring::with_capacity(4, 2); // 8 samples
+        let data: Vec<f32> = (0..10i16).map(f32::from).collect();
+        assert_eq!(ring.push(&data), 8, "whole frames only, up to capacity");
+        let mut out = [0.0f32; 4];
+        assert_eq!(ring.pop(&mut out), 4);
+        assert_eq!(out, [0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(ring.push(&data[8..]), 2);
+        let mut rest = [0.0f32; 8];
+        assert_eq!(ring.pop(&mut rest), 6);
+        assert_eq!(&rest[..6], &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        assert_eq!(ring.pop(&mut rest), 0);
+        assert_eq!(ring.pushed_total(), 10);
+        assert_eq!(ring.popped_total(), 10);
+    }
+
+    #[test]
+    fn ring_discards_to_the_producers_position() {
+        let ring = Ring::with_capacity(16, 1);
+        assert_eq!(ring.push(&[1.0, 2.0, 3.0, 4.0]), 4);
+        ring.discard_all();
+        assert_eq!(ring.available(), 0);
+        assert_eq!(ring.pushed_total(), 4);
+        assert_eq!(ring.popped_total(), 4);
+        assert_eq!(ring.push(&[9.0]), 1);
+        let mut out = [0.0f32; 1];
+        assert_eq!(ring.pop(&mut out), 1);
+        assert_eq!(out, [9.0]);
+    }
+
+    #[test]
+    fn the_audio_clock_counts_consumed_samples() {
+        let ring = Ring::with_capacity(48_000, 1);
+        let clock = Clock::new();
+        assert_eq!(clock.now_ticks(&ring), None);
+        // 90 kHz track, 48 kHz device: 2 ticks per sample.
+        clock.set_audio_anchor(90_000, 0, 90_000, 48_000);
+        assert_eq!(clock.now_ticks(&ring), Some((90_000, 90_000)));
+        // Play one second of samples: the playhead advances two seconds
+        // of ticks... no — one second of samples at 48 kHz is 90_000
+        // ticks at 90 kHz. Push and consume exactly that.
+        let second = vec![0.0f32; 48_000];
+        assert_eq!(ring.push(&second), 48_000);
+        let mut played = vec![0.0f32; 48_000];
+        assert_eq!(ring.pop(&mut played), 48_000);
+        assert_eq!(clock.now_ticks(&ring), Some((180_000, 90_000)));
+        // An underrun (nothing to pop) freezes the clock.
+        assert_eq!(ring.pop(&mut played), 0);
+        assert_eq!(clock.now_ticks(&ring), Some((180_000, 90_000)));
+    }
+
+    #[test]
+    fn the_offset_anchors_broadcast_milliseconds() {
+        let ring = Ring::with_capacity(16, 1);
+        let clock = Clock::new();
+        clock.set_video_anchor(90_000, 90_000);
+        assert_eq!(clock.broadcast_ms(&ring), None, "unanchored reports Live");
+        // The keyframe at tick 90_000 (1 s) is broadcast ms 61_000.
+        clock.anchor_offset(90_000, 90_000, 61_000);
+        let now = clock.broadcast_ms(&ring).expect("anchored");
+        assert!(
+            (60_000..=62_000).contains(&now),
+            "near the anchor, got {now}"
+        );
+    }
+}
+
+// ------------------------------------------------------- decode thread
+
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use cpal::traits::DeviceTrait;
+use cpal::traits::HostTrait;
+use cpal::traits::StreamTrait;
+use siphon_shared::riffle::Class;
+use siphon_shared::riffle::StreamConfig;
+use siphon_shared::riffle::StreamKey;
+
+use super::PlayerCmd;
+use super::Stats;
+use super::linux::AudioDecoder;
+use super::linux::Frame;
+use super::linux::HwDevice;
+use super::linux::SlotFrame;
+use super::linux::VideoDecoder;
+use super::linux::VideoSlot;
+use crate::media::FeedMsg;
+use crate::media::Packet;
+
+/// The decode thread's counters (see `Stats` for what the window sees).
+#[derive(Default)]
+struct Counters {
+    video_frames: AtomicU64,
+    video_dropped_late: AtomicU64,
+    video_dropped_seek: AtomicU64,
+    audio_packets: AtomicU64,
+    audio_samples_dropped: AtomicU64,
+    underruns: AtomicU64,
+    resyncs: AtomicU64,
+}
+
+impl Counters {
+    fn snapshot(&self) -> Stats {
+        Stats {
+            video_frames: self.video_frames.load(Ordering::Relaxed),
+            video_dropped_late: self.video_dropped_late.load(Ordering::Relaxed),
+            video_dropped_seek: self.video_dropped_seek.load(Ordering::Relaxed),
+            audio_packets: self.audio_packets.load(Ordering::Relaxed),
+            audio_samples_dropped: self.audio_samples_dropped.load(Ordering::Relaxed),
+            underruns: self.underruns.load(Ordering::Relaxed),
+            resyncs: self.resyncs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// One watched lane's player: a decode thread fed by `feed`, presenting
+/// into `slot` and sounding through the output device. The UI thread
+/// drives it with [`Player::seek`]/[`Player::close`] and reads
+/// [`Player::position`] for its `StreamPlayback` heartbeat.
+pub struct Player {
+    cmd: Option<kanal::Sender<PlayerCmd>>,
+    thread: Option<JoinHandle<()>>,
+    slot: Arc<VideoSlot>,
+    clock: Arc<Clock>,
+    ring: Arc<Ring>,
+    counters: Arc<Counters>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl Player {
+    /// Starts decoding `key`'s stream off `feed` (the connection's packet
+    /// feed). The lane number its packets carry is learned from its first
+    /// configuration message.
+    ///
+    /// Audio output is opened here: if the machine has none the player
+    /// still runs video-only (the failure is recorded in
+    /// [`Player::error`]), because a silent picture beats no picture.
+    ///
+    /// # Errors
+    ///
+    /// The decode thread itself could not spawn. (No hardware decode is
+    /// not an error here — `probe` is where that is decided.)
+    pub fn start(
+        feed: kanal::Receiver<FeedMsg>,
+        key: StreamKey,
+        device: Arc<HwDevice>,
+    ) -> eros::Result<Self> {
+        let counters = Arc::new(Counters::default());
+        let clock = Arc::new(Clock::new());
+        let slot = Arc::new(VideoSlot::new());
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        // The output device's spec sizes the ring (two seconds of it) and
+        // gives the resampler its target. The stream itself is opened on
+        // the decode thread (`cpal::Stream` is not `Send`), against this
+        // spec. No device still gets a player: the failure is recorded
+        // and the lane runs video-only silent.
+        let (spec, ring) = match audio_spec() {
+            Ok(spec) => {
+                let ring = Arc::new(Ring::with_capacity(
+                    usize::try_from(spec.sample_rate).unwrap_or(48_000) * 2,
+                    usize::from(spec.channels),
+                ));
+                (Some(spec), ring)
+            }
+            Err(failure) => {
+                *error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(format!("{failure}"));
+                (None, Arc::new(Ring::with_capacity(96_000, 2)))
+            }
+        };
+
+        let (cmd_tx, cmd_rx) = kanal::bounded(8);
+        // One blocking inbox for both sources (see `InMsg`): the feed and
+        // command channels are forwarded onto it by parked threads, so
+        // the runner never busy-waits.
+        let (inbox_tx, inbox_rx) = kanal::bounded(256);
+        let feed_fwd = inbox_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("siphon-feed-fwd".to_owned())
+            .spawn(move || {
+                while let Ok(msg) = feed.recv() {
+                    if feed_fwd.send(InMsg::Feed(msg)).is_err() {
+                        break;
+                    }
+                }
+            });
+        let cmd_fwd = inbox_tx;
+        let _ = std::thread::Builder::new()
+            .name("siphon-cmd-fwd".to_owned())
+            .spawn(move || {
+                while let Ok(cmd) = cmd_rx.recv() {
+                    if cmd_fwd.send(InMsg::Cmd(cmd)).is_err() {
+                        break;
+                    }
+                }
+            });
+        let runner = Runner {
+            inbox: inbox_rx,
+            key,
+            bound_lane: None,
+            device,
+            slot: Arc::clone(&slot),
+            clock: Arc::clone(&clock),
+            ring: Arc::clone(&ring),
+            counters: Arc::clone(&counters),
+            error: Arc::clone(&error),
+            audio_spec: spec,
+            video: None,
+            audio: None,
+            config: None,
+            discard_before_ms: i64::MIN,
+            pending_anchor_ms: None,
+        };
+        let thread = std::thread::Builder::new()
+            .name("siphon-decode".to_owned())
+            .spawn(move || runner.run())
+            .map_err(|failure| eros::error!("spawn the decode thread: {failure}"))?;
+        Ok(Self {
+            cmd: Some(cmd_tx),
+            thread: Some(thread),
+            slot,
+            clock,
+            ring,
+            counters,
+            error,
+        })
+    }
+
+    /// Seeks: `target_ms` is the user's target (broadcast ms, for the
+    /// discard), `start_pts_ms` where the daemon actually started.
+    pub fn seek(&self, target_ms: u64, start_pts_ms: u64) {
+        if let Some(tx) = &self.cmd {
+            let _ = tx.try_send(PlayerCmd::Seek {
+                target_ms,
+                start_pts_ms,
+            });
+        }
+    }
+
+    /// Stops the decode thread and drops the audio stream with it.
+    pub fn close(&mut self) {
+        if let Some(tx) = &self.cmd {
+            let _ = tx.try_send(PlayerCmd::Close);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    /// The playhead in broadcast milliseconds, when a seek has anchored
+    /// it. `None` on a live lane (the heartbeat reports `Live`).
+    #[must_use]
+    pub fn position(&self) -> Option<i64> {
+        self.clock.broadcast_ms(&self.ring)
+    }
+
+    /// The last decode/audio failure, for the Watch tab to show.
+    #[must_use]
+    pub fn error(&self) -> Option<String> {
+        self.error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The decode counters so far.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        self.counters.snapshot()
+    }
+
+    /// Whether the decode thread has ended (its feed closed, or it was
+    /// stopped). The window's watch tick uses it to notice a dead lane.
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// The slot the renderer presents from.
+    pub const fn slot(&self) -> &Arc<VideoSlot> {
+        &self.slot
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The output device's shape: channels and rate the resampler targets.
+#[derive(Clone, Copy)]
+struct AudioSpec {
+    channels: u16,
+    sample_rate: u32,
+}
+
+/// Queries the default output device's shape: an f32 config at its
+/// default rate and channel count. The device itself is dropped here —
+/// the stream is opened on the decode thread against this spec.
+fn audio_spec() -> eros::Result<AudioSpec> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| eros::error!("no audio output device"))?;
+    let supported = device
+        .default_output_config()
+        .map_err(|failure| eros::error!("audio output config: {failure}"))?;
+    if supported.sample_format() != cpal::SampleFormat::F32 {
+        eros::bail!(
+            "audio output is {:?}, not f32 — this build resamples to f32 only",
+            supported.sample_format()
+        );
+    }
+    Ok(AudioSpec {
+        channels: supported.channels(),
+        sample_rate: supported.sample_rate().0,
+    })
+}
+
+/// Builds and starts the output stream at `spec`, pulling from `ring`
+/// (the callback owns clones; silence fills an underrun and freezes the
+/// clock by not counting it — see `Clock`). Called on the decode thread:
+/// `cpal::Stream` is not `Send` and must live where it was created.
+fn build_stream(
+    spec: AudioSpec,
+    ring: &Arc<Ring>,
+    counters: &Arc<Counters>,
+) -> eros::Result<cpal::Stream> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| eros::error!("no audio output device"))?;
+    let config = cpal::StreamConfig {
+        channels: spec.channels,
+        sample_rate: cpal::SampleRate(spec.sample_rate),
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let ring = Arc::clone(ring);
+    let counters = Arc::clone(counters);
+    let stream = device
+        .build_output_stream(
+            &config,
+            move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
+                let read = ring.pop(data);
+                for sample in &mut data[read..] {
+                    *sample = 0.0;
+                }
+                if read < data.len() {
+                    counters.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            move |failure| {
+                tracing::warn!(target: "media", "audio output: {failure}");
+            },
+            None,
+        )
+        .map_err(|failure| eros::error!("audio stream: {failure}"))?;
+    stream
+        .play()
+        .map_err(|failure| eros::error!("start the audio stream: {failure}"))?;
+    Ok(stream)
+}
+
+/// What the decode thread wakes for: a feed message or a command,
+/// merged onto one blocking inbox (see `Player::start` — a timed wait
+/// on either channel alone busy-yields a core in kanal's backoff).
+enum InMsg {
+    Feed(FeedMsg),
+    Cmd(PlayerCmd),
+}
+
+/// The decode thread's state and loop. One lane, one thread.
+struct Runner {
+    inbox: kanal::Receiver<InMsg>,
+    /// The stream being played (packets name only its lane number).
+    key: StreamKey,
+    /// The lane number that stream's packets carry, learned from its
+    /// first configuration message.
+    bound_lane: Option<u16>,
+    device: Arc<HwDevice>,
+    slot: Arc<VideoSlot>,
+    clock: Arc<Clock>,
+    ring: Arc<Ring>,
+    counters: Arc<Counters>,
+    error: Arc<Mutex<Option<String>>>,
+    audio_spec: Option<AudioSpec>,
+    video: Option<VideoDecoder>,
+    audio: Option<AudioDecoder>,
+    /// The last configuration seen, to reopen from after an error.
+    config: Option<StreamConfig>,
+    /// Discard decoded video before this broadcast-ms position (a seek).
+    discard_before_ms: i64,
+    /// A seek's start, to anchor the clock offset on the next frame.
+    pending_anchor_ms: Option<u64>,
+}
+
+impl Runner {
+    fn run(mut self) {
+        // The output stream lives here, on this thread, for the thread's
+        // life (dropping it stops the output).
+        let _stream = match self.audio_spec {
+            Some(spec) => match build_stream(spec, &self.ring, &self.counters) {
+                Ok(stream) => Some(stream),
+                Err(failure) => {
+                    self.note_error(format!("{failure}"));
+                    None
+                }
+            },
+            None => None,
+        };
+        while let Ok(msg) = self.inbox.recv() {
+            match msg {
+                InMsg::Cmd(PlayerCmd::Close) => break,
+                InMsg::Cmd(PlayerCmd::Seek {
+                    target_ms,
+                    start_pts_ms,
+                }) => self.on_seek(target_ms, start_pts_ms),
+                InMsg::Feed(FeedMsg::Config { lane, key, config }) => {
+                    if key == self.key {
+                        self.bound_lane = Some(lane);
+                        self.on_config(config);
+                    }
+                }
+                InMsg::Feed(FeedMsg::Packet(packet)) => self.on_packet(&packet),
+            }
+        }
+        tracing::debug!(target: "media", channel = self.key.channel, "decode thread stopped");
+    }
+
+    fn note_error(&self, message: String) {
+        tracing::warn!(target: "media", channel = self.key.channel, "{message}");
+        *self
+            .error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
+    }
+
+    fn on_config(&mut self, config: StreamConfig) {
+        self.config = Some(config);
+        self.video = None;
+        self.audio = None;
+        self.clock.clear();
+        self.ring.discard_all();
+        self.slot.clear();
+        self.reopen_video(false);
+        self.reopen_audio(false);
+    }
+
+    fn reopen_video(&mut self, after_error: bool) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let Some(video_config) = &config.video else {
+            return;
+        };
+        match VideoDecoder::open(video_config, &self.device) {
+            Ok(decoder) => {
+                self.video = Some(decoder);
+                if after_error {
+                    self.counters.resyncs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(failure) => self.note_error(format!("video decoder: {failure}")),
+        }
+    }
+
+    fn reopen_audio(&mut self, after_error: bool) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let Some(audio_config) = &config.audio else {
+            return;
+        };
+        match AudioDecoder::open(audio_config) {
+            Ok(mut decoder) => {
+                if let Some(spec) = self.audio_spec {
+                    decoder.configure_output(spec.channels, spec.sample_rate);
+                }
+                self.audio = Some(decoder);
+                if after_error {
+                    self.counters.resyncs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(failure) => self.note_error(format!("audio decoder: {failure}")),
+        }
+    }
+
+    fn on_seek(&mut self, target_ms: u64, start_pts_ms: u64) {
+        self.discard_before_ms = i64::try_from(target_ms).unwrap_or(i64::MAX);
+        self.pending_anchor_ms = Some(start_pts_ms);
+        if let Some(video) = &mut self.video {
+            video.flush();
+        }
+        if let Some(audio) = &mut self.audio {
+            audio.flush();
+        }
+        self.ring.discard_all();
+        self.slot.clear();
+        self.clock.clear();
+    }
+
+    /// The clock's playhead in broadcast ms (anchored offset applied,
+    /// zero before any anchor).
+    fn clock_now_ms(&self) -> Option<i64> {
+        let (ticks, timescale) = self.clock.now_ticks(&self.ring)?;
+        let offset = self.clock.lock().offset_ms;
+        Some(ticks_to_ms(ticks, timescale).saturating_add(offset))
+    }
+
+    fn on_packet(&mut self, packet: &Packet) {
+        if self.bound_lane != Some(packet.lane) {
+            return;
+        }
+        match packet.class {
+            Class::Video => self.on_video(packet),
+            Class::Audio => self.on_audio(packet),
+            _ => {}
+        }
+    }
+
+    fn on_video(&mut self, packet: &Packet) {
+        if self.video.is_none() {
+            self.reopen_video(false);
+        }
+        let Some(decoder) = &mut self.video else {
+            return;
+        };
+        match decoder.push(packet) {
+            Ok(frames) => {
+                let timescale = decoder.timescale;
+                for frame in frames {
+                    self.present_video(frame, timescale);
+                }
+            }
+            Err(failure) => {
+                self.note_error(format!("video decode: {failure}"));
+                self.video = None;
+                self.reopen_video(true);
+            }
+        }
+    }
+
+    /// One decoded frame's way into the slot: seek discards, the
+    /// one-second-late supersede against the audio clock, then the put.
+    fn present_video(&mut self, frame: Frame, timescale: u32) {
+        let pts_ticks = frame.pts();
+        if let Some(start_ms) = self.pending_anchor_ms.take() {
+            self.clock.anchor_offset(pts_ticks, timescale, start_ms);
+        }
+        let offset = self.clock.lock().offset_ms;
+        let pts_ms = ticks_to_ms(pts_ticks, timescale).saturating_add(offset);
+        if pts_ms < self.discard_before_ms {
+            self.counters
+                .video_dropped_seek
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if self.audio.is_some()
+            && let Some(now_ms) = self.clock_now_ms()
+            && pts_ms < now_ms - 1_000
+        {
+            let dropped = self
+                .counters
+                .video_dropped_late
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            if dropped <= 3 || dropped.is_multiple_of(120) {
+                tracing::debug!(
+                    target: "media",
+                    pts_ms,
+                    now_ms,
+                    pts_ticks,
+                    timescale,
+                    "video frame dropped as late"
+                );
+            }
+            return;
+        }
+        let (width, height) = (frame.width(), frame.height());
+        if self.audio.is_none() {
+            self.clock.set_video_anchor(pts_ticks, timescale);
+        }
+        self.slot.put(SlotFrame {
+            frame,
+            pts_ms,
+            width,
+            height,
+        });
+        self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_audio(&mut self, packet: &Packet) {
+        if self.audio.is_none() {
+            self.reopen_audio(false);
+        }
+        // Clones for the emit closure: the decoder is borrowed mutably for
+        // the push, so the closure cannot borrow `self`.
+        let ring = Arc::clone(&self.ring);
+        let clock = Arc::clone(&self.clock);
+        let counters = Arc::clone(&self.counters);
+        let Some(spec) = self.audio_spec else {
+            return;
+        };
+        let Some(decoder) = &mut self.audio else {
+            return;
+        };
+        let timescale = decoder.timescale;
+        let mut emit = |pts: i64, samples: &[f32]| {
+            let before = ring.pushed_total();
+            let written = ring.push(samples);
+            if written < samples.len() {
+                counters.audio_samples_dropped.fetch_add(
+                    u64::try_from(samples.len() - written).unwrap_or(0),
+                    Ordering::Relaxed,
+                );
+            }
+            clock.set_audio_anchor(pts, before, timescale, spec.sample_rate);
+        };
+        match decoder.push(packet, &mut emit) {
+            Ok(()) => {
+                self.counters.audio_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(failure) => {
+                self.note_error(format!("audio decode: {failure}"));
+                self.audio = None;
+                self.reopen_audio(true);
+            }
+        }
+    }
+}

@@ -48,6 +48,7 @@ use std::time::Instant;
 use siphon_shared::riffle::Class;
 use siphon_shared::riffle::Flags;
 use siphon_shared::riffle::StreamConfig;
+use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::codec::RiffleFrame;
 use siphon_shared::riffle::object::Object;
 use siphon_shared::riffle::object::TIMESTAMP_PREFIX;
@@ -142,7 +143,14 @@ pub struct Packet {
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum FeedMsg {
-    Config { lane: u16, config: StreamConfig },
+    /// A lane's configuration. `key` rides along because packets carry
+    /// only the lane number: this message is where a consumer learns
+    /// which lane belongs to which stream.
+    Config {
+        lane: u16,
+        key: StreamKey,
+        config: StreamConfig,
+    },
     Packet(Packet),
 }
 
@@ -243,14 +251,18 @@ impl FeedSink {
     /// A lane's configuration arrived: forward it, then everything held
     /// behind it, in order. Called by [`run`] as control updates arrive; a
     /// re-sent config (unchanged) forwards again, which is the flush cue.
-    pub fn set_config(&mut self, lane: u16, config: StreamConfig) {
+    pub fn set_config(&mut self, lane: u16, key: StreamKey, config: StreamConfig) {
         // The config itself must not be lost to a full feed: it is tiny and
         // rare, and without it every later packet queues behind a config
         // that will never re-arrive. There is no honest non-blocking retry,
         // so a failure here is logged and the packets behind it still go —
         // the decoder treats a packet for an unconfigured lane as an error
         // to count, never as bytes to configure from.
-        if self.tx.try_send(FeedMsg::Config { lane, config }).is_err() {
+        if self
+            .tx
+            .try_send(FeedMsg::Config { lane, key, config })
+            .is_err()
+        {
             tracing::warn!(target: "media", lane, "feed closed before a lane config could be sent");
         }
         let pending = {
@@ -477,17 +489,22 @@ impl Partial {
     }
 }
 
-/// The per-lane reassembly state: the highest completed object id, and one
-/// pending list per class so `(lane, class)` is the demultiplex key.
+/// The per-lane reassembly state: each class's highest completed object
+/// id, and one pending list per class so `(lane, class)` is the
+/// demultiplex key. The high-water mark is per class, not per lane:
+/// object ids are lane-global, but completion order across classes is
+/// not — the sender drains audio ahead of (low-priority, behind-edge)
+/// video, so a completed audio object must not doom video objects whose
+/// fragments are still in flight.
 struct LaneState {
-    last_completed: Option<u64>,
+    last_completed: [Option<u64>; 4],
     pending: [Vec<Partial>; 4],
 }
 
 impl Default for LaneState {
     fn default() -> Self {
         Self {
-            last_completed: None,
+            last_completed: [None; 4],
             pending: std::array::from_fn(|_| Vec::new()),
         }
     }
@@ -551,13 +568,12 @@ impl<S: Sink> MediaReceiver<S> {
             stats,
         } = self;
         let lane = lanes.entry(object.lane).or_default();
-        // A completed object is the lane's high-water mark. Anything at or
-        // below it is either a duplicate of what was delivered or an object
-        // whose moment has passed.
-        if lane
-            .last_completed
-            .is_some_and(|last| object.obj_id <= last)
-        {
+        // A completed object is its class's high-water mark. Anything at
+        // or below it is either a duplicate of what was delivered or an
+        // object whose moment has passed. (Per class, not per lane: a
+        // completed audio object must not doom in-flight video objects —
+        // see `LaneState`.)
+        if lane.last_completed[slot(object.class)].is_some_and(|last| object.obj_id <= last) {
             return;
         }
 
@@ -591,10 +607,14 @@ impl<S: Sink> MediaReceiver<S> {
         }
 
         let partial = pending.swap_remove(index);
-        lane.last_completed = Some(object.obj_id);
-        // Every older object on this lane is now doomed, whatever its class:
-        // the newer object took its place in the timeline.
-        for older in &mut lane.pending {
+        lane.last_completed[slot(object.class)] = Some(object.obj_id);
+        // Every older object of this class is now doomed: the newer object
+        // took its place in the timeline. Other classes keep their
+        // partials — their object ids interleave with this class's, so
+        // cross-class doom would drop in-flight video whenever audio
+        // completes first.
+        {
+            let older = &mut lane.pending[slot(object.class)];
             let mut at = 0;
             while at < older.len() {
                 if older[at].obj_id < object.obj_id {
@@ -708,7 +728,7 @@ pub async fn run(
     source: Source,
     events: kanal::Sender<UiEvent>,
     feed: kanal::Sender<FeedMsg>,
-    configs: kanal::Receiver<(u16, StreamConfig)>,
+    configs: kanal::Receiver<(u16, StreamKey, StreamConfig)>,
 ) {
     let mut receiver = MediaReceiver::new(FeedSink::new(feed));
     let mut last_report = Instant::now();
@@ -722,8 +742,8 @@ pub async fn run(
         // Checked every pass, not only on idle: a config that lands a
         // segment behind its packets is the normal QUIC case, and the tick
         // alone would hold a whole segment for up to 100 ms.
-        while let Ok(Some((lane, config))) = configs.try_recv() {
-            receiver.sink_mut().set_config(lane, config);
+        while let Ok(Some((lane, key, config))) = configs.try_recv() {
+            receiver.sink_mut().set_config(lane, key, config);
         }
         let now = Instant::now();
         if now.saturating_duration_since(last_report) >= REPORT_INTERVAL {
@@ -1065,9 +1085,11 @@ mod tests {
             "nothing reaches the decoder unconfigured"
         );
 
-        receiver.sink_mut().set_config(4, test_config());
+        receiver
+            .sink_mut()
+            .set_config(4, StreamKey::new(4, None), test_config());
         match next_feed(&rx) {
-            Some(FeedMsg::Config { lane, config }) => {
+            Some(FeedMsg::Config { lane, config, .. }) => {
                 assert_eq!(lane, 4);
                 assert_eq!(config.video.expect("configured").width, 1920);
             }
@@ -1089,7 +1111,9 @@ mod tests {
     fn a_configured_lane_forwards_immediately_while_another_still_waits() {
         let now = Instant::now();
         let (mut receiver, rx) = feed_receiver(8);
-        receiver.sink_mut().set_config(1, test_config());
+        receiver
+            .sink_mut()
+            .set_config(1, StreamKey::new(1, None), test_config());
         for datagram in fragments(2, Class::Video, 1, (5, 5), true, &[0x01; 10], 100) {
             receiver.push(&datagram, now);
         }
@@ -1121,7 +1145,9 @@ mod tests {
         // to go. The sink runs on the compio thread, so it must drop, never
         // wait — and count what it dropped.
         let (mut receiver, _rx) = feed_receiver(1);
-        receiver.sink_mut().set_config(1, test_config());
+        receiver
+            .sink_mut()
+            .set_config(1, StreamKey::new(1, None), test_config());
         for datagram in fragments(1, Class::Video, 1, (7, 7), true, &[0x03; 10], 100) {
             receiver.push(&datagram, now);
         }

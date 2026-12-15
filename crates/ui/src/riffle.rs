@@ -440,7 +440,7 @@ async fn serve_connection(
     // QUIC datagram channel, or class-1 frames on the pipe. The receiver is its
     // own task, so a media burst never holds up the control-plane events, and it
     // ends when the carrier closes.
-    let source = client.datagrams().cloned().map_or_else(
+    let source = client.datagrams().map_or_else(
         || client.frames().cloned().map(crate::media::Source::Frames),
         |datagrams| Some(crate::media::Source::Datagrams(datagrams)),
     );
@@ -685,10 +685,11 @@ async fn serve_connection(
             // A lane configuration goes to the media task as well as to the
             // window: the reassembler holds that lane's packets behind it,
             // and on QUIC the control copy can land after the datagrams.
+            // The key rides along: packets name only the lane number.
             if let ClientEvent::Update(update) = &event
-                && let Update::StreamConfig { lane, config, .. } = &**update
+                && let Update::StreamConfig { key, lane, config } = &**update
             {
-                let _ = config_tx.try_send((*lane, config.clone()));
+                let _ = config_tx.try_send((*lane, key.clone(), config.clone()));
             }
             let forwarded = match event {
                 ClientEvent::Snapshot(snapshot) => events.try_send(UiEvent::Snapshot(snapshot)),
