@@ -39,7 +39,7 @@ use crate::utils::Generation;
 
 /// The `SmartTV` user agent measured working with the TV client: playback
 /// tokens and points calls ride the user-bound TV identity.
-const TV_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 7.1; Smart Box C1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36";
+pub const TV_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 7.1; Smart Box C1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36";
 const SLOT_GATE_MS: i64 = 55_000;
 const SLOT_HOLD_MS: i64 = 60_000;
 const ROUND_EVENTS: u32 = 15;
@@ -241,7 +241,7 @@ fn record_event(attempt: &mut StreakAttempt, broadcast_id: u64, now_ms: i64) -> 
 /// token, the stable device id and a per-install session id. Returns
 /// `(status, json)`; transport failures are strings. No body or header
 /// here ever carries a secret worth echoing into an error.
-async fn post_authed(
+pub async fn post_authed(
     client: &Client,
     access_token: &str,
     device_id: u128,
@@ -506,7 +506,7 @@ impl App {
     }
 
     /// The per-install client session id, generated on first use.
-    fn ensure_session_id(&mut self) -> u128 {
+    pub(crate) fn ensure_session_id(&mut self) -> u128 {
         if self.watchpoints.session_id.is_none() {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

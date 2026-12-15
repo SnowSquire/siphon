@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
@@ -25,6 +26,8 @@ use siphon_shared::riffle::ReplyRef;
 use siphon_shared::riffle::RoomModes;
 use siphon_shared::riffle::SharedSource;
 use siphon_shared::riffle::Update;
+use sonic_rs::JsonContainerTrait as _;
+use sonic_rs::JsonValueTrait as _;
 
 use crate::app::App;
 use crate::app::JobDone;
@@ -402,7 +405,7 @@ impl App {
     /// Sets one connection's desired rooms. Rooms gaining their first
     /// watcher are created (and their join-side tasks started); rooms losing
     /// their last watcher are parted and dropped.
-    pub(crate) fn handle_chat_set_rooms(&mut self, conn_id: usize, channels: &[u64]) {
+    pub(crate) async fn handle_chat_set_rooms(&mut self, conn_id: usize, channels: &[u64]) {
         let before = self.chat.desired();
         let wanted: HashSet<u64> = channels.iter().copied().collect();
         if wanted.is_empty() {
@@ -435,6 +438,11 @@ impl App {
             if self.config.chat_third_party_emotes && !over_limit {
                 self.start_room_emote_loads(*channel);
             }
+            if !over_limit {
+                self.register_topic(crate::hermes::Topic::PinnedChatUpdates(*channel))
+                    .await;
+                self.start_pin_snapshot(*channel);
+            }
         }
         let mut lost: Vec<u64> = before.difference(&after).copied().collect();
         lost.sort_unstable();
@@ -460,6 +468,7 @@ impl App {
     fn chat_drop_room(&mut self, channel: u64) {
         if self.chat.rooms.remove(&channel).is_some() {
             self.chat.pending_parts.push(channel);
+            self.unregister_topic(crate::hermes::Topic::PinnedChatUpdates(channel));
         }
     }
 
@@ -1008,6 +1017,23 @@ impl App {
                 "chat room is not joined yet".to_owned(),
             ));
         }
+        // `/pin <text>` is the send-and-pin GQL mutation, not an IRC form;
+        // the Hermes pin topic then drives the card like any other pin.
+        if let Some(rest) = text.strip_prefix("/pin ") {
+            let rest = rest.trim();
+            if rest.is_empty() || rest.chars().count() > 500 {
+                return Err(RpcError::BadRequest(
+                    "pinned message text is invalid".to_owned(),
+                ));
+            }
+            let query = format!(
+                "mutation {{ sendPinnedChatMessage(input: {{channelID: {}, messageText: {}}}) {{ __typename }} }}",
+                gql_quote(&channel.to_string()),
+                gql_quote(rest),
+            );
+            self.spawn_pin_mutation(channel, "sendPinnedChatMessage", query);
+            return Ok(Response::Ack);
+        }
         // The reply target is the direct parent's room-local id — never a
         // thread root, never a synthetic `local:` id, never a
         // shared-chat `source-id`.
@@ -1138,6 +1164,263 @@ impl App {
             self.chat.send_gate.queue.pop_front();
             self.chat.send_gate.note_sent(channel, Instant::now());
         }
+    }
+
+    fn publish_pinned(&self, channel: u64) {
+        let pinned = self
+            .chat
+            .rooms
+            .get(&channel)
+            .and_then(|room| room.pinned.clone());
+        self.bus.publish(Update::ChatPin { channel, pinned });
+    }
+
+    /// One Hermes pin-topic payload: upsert the pin, re-time it, or clear
+    /// it. The payload carries the whole object on `pin-message`.
+    pub(crate) fn on_pinned_chat(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        use sonic_rs::JsonValueTrait as _;
+
+        let data = &pubsub["data"];
+        match pubsub["type"].as_str() {
+            Some("pin-message") => {
+                let Some(pinned) = pinned_from_hermes(data, channel) else {
+                    return;
+                };
+                // Kick the pinned message's Twitch emote images, then let
+                // the ring copy win the rendering when it is present.
+                for range in fragment_twitch_ranges(&data["message"]["content"]) {
+                    let image_url = emote::twitch_image_url(&range.2);
+                    self.kick_emote_image(&image_url);
+                }
+                let enriched = {
+                    let Some(room) = self.chat.rooms.get(&channel) else {
+                        return;
+                    };
+                    let mut pinned = pinned;
+                    if let Some(ring_msg) = room.messages.get(&pinned.message.id) {
+                        pinned.message = ring_msg.view(
+                            channel,
+                            &self.chat.images,
+                            &room.emotes,
+                            &self.chat.globals,
+                            self.config.chat_third_party_emotes,
+                        );
+                    }
+                    pinned
+                };
+                if let Some(room) = self.chat.rooms.get_mut(&channel) {
+                    room.pinned = Some(enriched);
+                }
+                self.publish_pinned(channel);
+            }
+            Some("update-message") => {
+                let pin_id = data["id"].as_str().unwrap_or_default().to_owned();
+                let changed = if let Some(room) = self.chat.rooms.get_mut(&channel)
+                    && let Some(pinned) = room.pinned.as_mut()
+                    && pinned.pin_id == pin_id
+                {
+                    let updated = epoch_ms(&data["updated_at"]);
+                    let ends = epoch_ms(&data["ends_at"]);
+                    if let Some(updated) = updated {
+                        pinned.updated_at_ms = updated;
+                    }
+                    if let Some(ends) = ends {
+                        pinned.ends_at_ms = Some(ends);
+                    }
+                    updated.is_some() || ends.is_some()
+                } else {
+                    false
+                };
+                if changed {
+                    self.publish_pinned(channel);
+                }
+            }
+            Some("unpin-message") => {
+                let changed = if let Some(room) = self.chat.rooms.get_mut(&channel)
+                    && room.pinned.is_some()
+                {
+                    room.pinned = None;
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    self.publish_pinned(channel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Starts the `GetPinnedChat` snapshot fetch for a newly gained room.
+    fn start_pin_snapshot(&mut self, channel: u64) {
+        let Some(access) = self.login_state.access.clone() else {
+            return;
+        };
+        let device_id = self.ensure_device_id();
+        let session_id = self.ensure_session_id();
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let pinned =
+                fetch_pinned_snapshot(&client, &access, device_id, session_id, channel).await;
+            JobDone::ChatPinSnapshot(channel, pinned)
+        });
+    }
+
+    /// A pin snapshot landed: adopt it (ring-enriched) unless Hermes has
+    /// already moved the pin past it.
+    pub(crate) fn on_chat_pin_snapshot(
+        &mut self,
+        channel: u64,
+        pinned: Option<Box<PinnedChatView>>,
+    ) {
+        let Some(pinned) = pinned else {
+            return;
+        };
+        let enriched = {
+            let Some(room) = self.chat.rooms.get(&channel) else {
+                return;
+            };
+            if room.pinned.is_some() {
+                // Hermes already told us the live pin; the snapshot is older.
+                return;
+            }
+            let mut pinned = *pinned;
+            if let Some(ring_msg) = room.messages.get(&pinned.message.id) {
+                pinned.message = ring_msg.view(
+                    channel,
+                    &self.chat.images,
+                    &room.emotes,
+                    &self.chat.globals,
+                    self.config.chat_third_party_emotes,
+                );
+            }
+            pinned
+        };
+        if let Some(room) = self.chat.rooms.get_mut(&channel) {
+            room.pinned = Some(enriched);
+        }
+        self.publish_pinned(channel);
+    }
+
+    /// Runs one pin mutation job. The result lands as `JobDone` so the
+    /// loop stays the only place state changes.
+    fn spawn_pin_mutation(&mut self, channel: u64, field: &'static str, query: String) {
+        let Some(access) = self.login_state.access.clone() else {
+            return;
+        };
+        let device_id = self.ensure_device_id();
+        let session_id = self.ensure_session_id();
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let result =
+                run_gql_mutation(&client, &access, device_id, session_id, field, &query).await;
+            JobDone::ChatPinActionDone(channel, result)
+        });
+    }
+
+    /// Pins one message in a room (server-enforced role checks).
+    pub(crate) fn handle_chat_pin(
+        &mut self,
+        channel: u64,
+        message_id: &str,
+        duration_secs: Option<u32>,
+    ) -> Result<siphon_shared::riffle::Response, siphon_shared::riffle::RpcError> {
+        use siphon_shared::riffle::Response;
+        use siphon_shared::riffle::RpcError;
+
+        if self.login_state.access.is_none() {
+            return Err(RpcError::BadRequest(
+                "chat needs a sign-in first".to_owned(),
+            ));
+        }
+        if !pin_duration_ok(duration_secs) {
+            return Err(RpcError::BadRequest(
+                "pin duration must be 30..=1800 seconds".to_owned(),
+            ));
+        }
+        if !self.chat.rooms.contains_key(&channel) {
+            return Err(RpcError::BadRequest("not in that chat room".to_owned()));
+        }
+        let duration =
+            duration_secs.map_or_else(String::new, |secs| format!(", durationSeconds: {secs}"));
+        let query = format!(
+            "mutation {{ pinChatMessage(input: {{channelID: {}, messageID: {}, type: MOD{duration}}}) {{ __typename }} }}",
+            gql_quote(&channel.to_string()),
+            gql_quote(message_id),
+        );
+        self.spawn_pin_mutation(channel, "pinChatMessage", query);
+        Ok(Response::Ack)
+    }
+
+    /// Re-times the room's current pin.
+    pub(crate) fn handle_chat_pin_set_duration(
+        &mut self,
+        channel: u64,
+        duration_secs: Option<u32>,
+    ) -> Result<siphon_shared::riffle::Response, siphon_shared::riffle::RpcError> {
+        use siphon_shared::riffle::Response;
+        use siphon_shared::riffle::RpcError;
+
+        if self.login_state.access.is_none() {
+            return Err(RpcError::BadRequest(
+                "chat needs a sign-in first".to_owned(),
+            ));
+        }
+        if !pin_duration_ok(duration_secs) {
+            return Err(RpcError::BadRequest(
+                "pin duration must be 30..=1800 seconds".to_owned(),
+            ));
+        }
+        let Some(pin_id) = self
+            .chat
+            .rooms
+            .get(&channel)
+            .and_then(|room| room.pinned.as_ref().map(|pinned| pinned.pin_id.clone()))
+        else {
+            return Err(RpcError::BadRequest(
+                "nothing is pinned in that room".to_owned(),
+            ));
+        };
+        let duration =
+            duration_secs.map_or_else(String::new, |secs| format!(", durationSeconds: {secs}"));
+        let query = format!(
+            "mutation {{ updatePinnedChatMessage(input: {{id: {}{duration}}}) {{ __typename }} }}",
+            gql_quote(&pin_id),
+        );
+        self.spawn_pin_mutation(channel, "updatePinnedChatMessage", query);
+        Ok(Response::Ack)
+    }
+
+    /// Unpins the room's current pinned message.
+    pub(crate) fn handle_chat_unpin(
+        &mut self,
+        channel: u64,
+    ) -> Result<siphon_shared::riffle::Response, siphon_shared::riffle::RpcError> {
+        use siphon_shared::riffle::Response;
+        use siphon_shared::riffle::RpcError;
+
+        if self.login_state.access.is_none() {
+            return Err(RpcError::BadRequest(
+                "chat needs a sign-in first".to_owned(),
+            ));
+        }
+        let Some(pin_id) = self
+            .chat
+            .rooms
+            .get(&channel)
+            .and_then(|room| room.pinned.as_ref().map(|pinned| pinned.pin_id.clone()))
+        else {
+            return Err(RpcError::BadRequest(
+                "nothing is pinned in that room".to_owned(),
+            ));
+        };
+        let query = format!(
+            "mutation {{ unpinChatMessage(input: {{id: {}, reason: UNPIN}}) {{ __typename }} }}",
+            gql_quote(&pin_id),
+        );
+        self.spawn_pin_mutation(channel, "unpinChatMessage", query);
+        Ok(Response::Ack)
     }
 
     /// Handles one text frame: many CRLF lines, in order.
@@ -1373,6 +1656,33 @@ impl App {
         }
         self.insert_chat_msg(channel, msg);
         self.publish_chat_message(channel, &id);
+        // If this message is the pinned one, its card rendering now comes
+        // from the full ring copy (badges, Twitch emote ranges).
+        let pinned_hit = self
+            .chat
+            .rooms
+            .get(&channel)
+            .and_then(|room| room.pinned.as_ref())
+            .is_some_and(|pinned| pinned.message.id == id);
+        if pinned_hit {
+            let ring_view = self.chat.rooms.get(&channel).and_then(|room| {
+                room.messages.get(&id).map(|ring_msg| {
+                    ring_msg.view(
+                        channel,
+                        &self.chat.images,
+                        &room.emotes,
+                        &self.chat.globals,
+                        self.config.chat_third_party_emotes,
+                    )
+                })
+            });
+            if let (Some(view), Some(room)) = (ring_view, self.chat.rooms.get_mut(&channel))
+                && let Some(pinned) = room.pinned.as_mut()
+            {
+                pinned.message = view;
+            }
+            self.publish_pinned(channel);
+        }
     }
 
     fn on_clearmsg(&mut self, line: &irc::IrcLine) {
@@ -1477,6 +1787,296 @@ impl App {
             });
         }
     }
+}
+
+/// The `GetPinnedChat` snapshot query (raw text; the persisted hash works
+/// too, but a raw query needs no catalog lookup). Answered unauthenticated
+/// by Twitch, and under our TV identity when signed in.
+const PIN_SNAPSHOT_QUERY: &str = "query GetPinnedChat($channelID: ID!, $count: Int!) { channel(id: $channelID) { pinnedChatMessages(first: $count) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } } }";
+
+/// Quotes one GraphQL string literal (mutations here use inline literals,
+/// so no input-type names are needed).
+fn gql_quote(value: &str) -> String {
+    sonic_rs::to_string(&sonic_rs::json!(value)).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+/// An epoch timestamp (Hermes seconds, sometimes already ms) as ms.
+fn epoch_ms(value: &sonic_rs::Value) -> Option<i64> {
+    let raw = value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))?;
+    Some(if raw < 10_000_000_000 {
+        raw * 1000
+    } else {
+        raw
+    })
+}
+
+/// An ISO timestamp as ms epoch.
+fn iso_ms(value: &sonic_rs::Value) -> Option<i64> {
+    value.as_str().and_then(crate::time::parse_iso_ms)
+}
+
+/// Whether a pin duration is in the range Twitch accepts (or omitted).
+fn pin_duration_ok(duration: Option<u32>) -> bool {
+    duration.is_none_or(|secs| (30..=1800).contains(&secs))
+}
+
+/// Parses one sender object (either wire shape carries the same fields
+/// except badges, which the caller decodes first).
+fn pinned_user(value: &sonic_rs::Value, badges: Vec<ChatBadge>) -> ChatUserView {
+    let login = value["login"].as_str().unwrap_or_default().to_owned();
+    ChatUserView {
+        id: value["id"]
+            .as_str()
+            .and_then(|text| text.parse().ok())
+            .or_else(|| value["id"].as_u64())
+            .unwrap_or(0),
+        display_name: value["displayName"].as_str().unwrap_or(&login).to_owned(),
+        login,
+        color: value["chatColor"].as_str().and_then(irc::parse_color),
+        badges,
+    }
+}
+
+/// Hermes badges: `[{id: "moderator", version: "1"}]`.
+fn hermes_badges(value: &sonic_rs::Value) -> Vec<ChatBadge> {
+    value.as_array().map_or_else(Vec::new, |list| {
+        list.iter()
+            .filter_map(|badge| {
+                badge["id"].as_str().map(|set| ChatBadge {
+                    set: set.to_owned(),
+                    version: badge["version"].as_str().unwrap_or_default().to_owned(),
+                })
+            })
+            .collect()
+    })
+}
+
+/// GQL snapshot badges: `[{id: <base64 "set;version">, version}]`.
+fn snapshot_badges(value: &sonic_rs::Value) -> Vec<ChatBadge> {
+    value.as_array().map_or_else(Vec::new, |list| {
+        list.iter()
+            .filter_map(|badge| {
+                let raw = badge["id"].as_str()?;
+                let decoded = crate::utils::base64_decode(raw)
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                Some(
+                    match decoded.and_then(|text| {
+                        // The decoded form is `set;version;` — a trailing
+                        // separator the split simply runs past.
+                        let mut parts = text.split(';');
+                        let set = parts.next()?;
+                        let version = parts.next().unwrap_or_default();
+                        Some((set.to_owned(), version.to_owned()))
+                    }) {
+                        Some((set, version)) => ChatBadge { set, version },
+                        None => ChatBadge {
+                            set: raw.to_owned(),
+                            version: badge["version"].as_str().unwrap_or_default().to_owned(),
+                        },
+                    },
+                )
+            })
+            .collect()
+    })
+}
+
+/// Twitch emote ranges from a message content's fragments, by sequential
+/// search (fragments arrive in text order; emote fragments carry the id
+/// under one of a few spellings across surfaces).
+fn fragment_twitch_ranges(content: &sonic_rs::Value) -> Vec<(usize, usize, String)> {
+    let mut ranges = Vec::new();
+    let Some(text) = content["text"].as_str() else {
+        return ranges;
+    };
+    let Some(fragments) = content["fragments"].as_array() else {
+        return ranges;
+    };
+    let mut cursor = 0usize;
+    for fragment in fragments {
+        let Some(fragment_text) = fragment["text"].as_str() else {
+            continue;
+        };
+        let emote_id = fragment["emote"]["id"]
+            .as_str()
+            .or_else(|| fragment["emoteId"].as_str())
+            .or_else(|| fragment["emoteID"].as_str())
+            .or_else(|| fragment["emote_id"].as_str());
+        let Some(emote_id) = emote_id else {
+            if let Some(pos) = text[cursor..].find(fragment_text) {
+                cursor += pos + fragment_text.len();
+            }
+            continue;
+        };
+        if let Some(pos) = text[cursor..].find(fragment_text) {
+            let start = cursor + pos;
+            ranges.push((start, start + fragment_text.len(), emote_id.to_owned()));
+            cursor = start + fragment_text.len();
+        }
+    }
+    ranges
+}
+
+/// Builds the pin view from one Hermes `pin-message` payload's `data`.
+fn pinned_from_hermes(data: &sonic_rs::Value, channel: u64) -> Option<PinnedChatView> {
+    let message = &data["message"];
+    let content = &message["content"];
+    let text = content["text"].as_str()?.to_owned();
+    let sender = pinned_user(
+        &message["sender"],
+        hermes_badges(&message["sender"]["badges"]),
+    );
+    let own = false;
+    let msg = ChatMsg {
+        id: message["id"].as_str()?.to_owned(),
+        sender,
+        sent_at_ms: epoch_ms(&message["sent_at"]).unwrap_or(0),
+        kind: ChatKind::Normal,
+        text,
+        twitch: fragment_twitch_ranges(content),
+        reply: None,
+        bits: None,
+        first_msg: false,
+        deleted: false,
+        own,
+        source: None,
+    };
+    // The pin's timestamps ride on the message object in this payload.
+    let starts = epoch_ms(&message["starts_at"])
+        .or_else(|| epoch_ms(&data["starts_at"]))
+        .unwrap_or(0);
+    Some(PinnedChatView {
+        pin_id: data["id"].as_str()?.to_owned(),
+        message: msg.view(
+            channel,
+            &HashMap::new(),
+            &emote::RoomEmotes::default(),
+            &emote::GlobalEmotes::default(),
+            false,
+        ),
+        pinned_by_login: data["pinned_by"]["login"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        pinned_by_display_name: data["pinned_by"]["display_name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        starts_at_ms: starts,
+        ends_at_ms: epoch_ms(&message["ends_at"]).or_else(|| epoch_ms(&data["ends_at"])),
+        updated_at_ms: epoch_ms(&message["updated_at"])
+            .or_else(|| epoch_ms(&data["updated_at"]))
+            .unwrap_or(starts),
+    })
+}
+
+/// Fetches the channel's current pin (the join snapshot).
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_pinned_snapshot(
+    client: &crate::http::Client,
+    access: &str,
+    device_id: u128,
+    session_id: u128,
+    channel: u64,
+) -> Option<Box<PinnedChatView>> {
+    let body = sonic_rs::json!({
+        "operationName": "GetPinnedChat",
+        "variables": { "channelID": channel.to_string(), "count": 1 },
+        "query": PIN_SNAPSHOT_QUERY,
+    });
+    let (status, value) =
+        crate::watchpoints::post_authed(client, access, device_id, session_id, &body)
+            .await
+            .ok()?;
+    if status != 200 {
+        tracing::info!(target: "chat", "pin snapshot for {channel} returned {status}");
+        return None;
+    }
+    let edges = value["data"]["channel"]["pinnedChatMessages"]["edges"].as_array()?;
+    let node = &edges.first()?["node"];
+    if node.is_null() {
+        return None;
+    }
+    let message = &node["pinnedMessage"];
+    let content = &message["content"];
+    let text = content["text"].as_str()?.to_owned();
+    let sender = pinned_user(
+        &message["sender"],
+        snapshot_badges(&message["sender"]["displayBadges"]),
+    );
+    let msg = ChatMsg {
+        id: message["id"].as_str()?.to_owned(),
+        sender,
+        sent_at_ms: iso_ms(&message["sentAt"]).unwrap_or(0),
+        kind: ChatKind::Normal,
+        text,
+        twitch: fragment_twitch_ranges(content),
+        reply: None,
+        bits: None,
+        first_msg: false,
+        deleted: false,
+        own: false,
+        source: None,
+    };
+    let starts = iso_ms(&node["startsAt"]).unwrap_or(0);
+    Some(Box::new(PinnedChatView {
+        pin_id: node["id"].as_str()?.to_owned(),
+        message: msg.view(
+            channel,
+            &HashMap::new(),
+            &emote::RoomEmotes::default(),
+            &emote::GlobalEmotes::default(),
+            false,
+        ),
+        pinned_by_login: node["pinnedBy"]["login"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        pinned_by_display_name: node["pinnedBy"]["displayName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        starts_at_ms: starts,
+        ends_at_ms: iso_ms(&node["endsAt"]),
+        updated_at_ms: iso_ms(&node["updatedAt"]).unwrap_or(starts),
+    }))
+}
+
+/// Runs one GQL mutation and reports its typed refusal, if any.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn run_gql_mutation(
+    client: &crate::http::Client,
+    access: &str,
+    device_id: u128,
+    session_id: u128,
+    field: &str,
+    query: &str,
+) -> Result<(), String> {
+    let body = sonic_rs::json!({ "query": query });
+    let (status, value) =
+        crate::watchpoints::post_authed(client, access, device_id, session_id, &body).await?;
+    if status != 200 {
+        return Err(format!("{field} returned {status}"));
+    }
+    if let Some(errors) = value["errors"].as_array()
+        && let Some(first) = errors.first()
+    {
+        let detail = first["message"].as_str().unwrap_or("refused");
+        return Err(format!("{field}: {detail}"));
+    }
+    let payload = &value["data"][field];
+    if payload.is_null() {
+        return Err(format!("{field} was refused"));
+    }
+    if !payload["error"].is_null() {
+        let detail = payload["error"]["code"]
+            .as_str()
+            .or_else(|| payload["error"]["message"].as_str())
+            .unwrap_or("refused");
+        return Err(format!("{field}: {detail}"));
+    }
+    Ok(())
 }
 
 /// Builds one outbound `PRIVMSG` line. A reply names the direct parent's
@@ -1586,6 +2186,57 @@ mod tests {
         assert_eq!(
             build_send_line("n1", "sunnys", "hello", Some("parent-9")),
             "@client-nonce=n1 reply-parent-msg-id=parent-9 PRIVMSG #sunnys :hello"
+        );
+    }
+
+    #[test]
+    fn a_hermes_pin_payload_builds_the_card() {
+        // The shape captured live on pooshy1k (2026-12-15).
+        let data: sonic_rs::Value = sonic_rs::from_str(
+            r##"{"id":"5e8a453c-285f-4a84-a152-142e35bb8e28",
+                "pinned_by":{"id":"112206400","login":"ozeniken","display_name":"ozeniken"},
+                "message":{"id":"033d267c-203a-4345-8c31-2f14271814a4",
+                  "sender":{"id":"237719657","login":"fossabot","display_name":"Fossabot",
+                    "badges":[{"id":"moderator","version":"1"}],"chat_color":"#1976D2"},
+                  "content":{"text":"Check Out Pooshy's Spotify - https://open.spotify.com/artist/7J3hNDwvWAxyRFp4AMagf7",
+                    "fragments":[{"text":"Check Out Pooshy's Spotify - "},{"text":"https://open.spotify.com/artist/7J3hNDwvWAxyRFp4AMagf7","link":{"host":"open.spotify.com"}}]},
+                  "type":"MOD","starts_at":1797320086,"updated_at":1797320086,"ends_at":1797321286,"sent_at":1797320047}}"##,
+        )
+        .expect("fixture");
+        let pinned = pinned_from_hermes(&data, 906_639_435).expect("pin");
+        assert_eq!(pinned.pin_id, "5e8a453c-285f-4a84-a152-142e35bb8e28");
+        assert_eq!(pinned.message.id, "033d267c-203a-4345-8c31-2f14271814a4");
+        assert_eq!(pinned.message.sender.login, "fossabot");
+        assert!(pinned.message.sender.is_mod());
+        assert_eq!(pinned.pinned_by_login, "ozeniken");
+        // Hermes timestamps are seconds; the protocol carries ms.
+        assert_eq!(pinned.starts_at_ms, 1_797_320_086_000);
+        assert_eq!(pinned.ends_at_ms, Some(1_797_321_286_000));
+    }
+
+    #[test]
+    fn snapshot_badges_decode_their_base64_set() {
+        let value: sonic_rs::Value =
+            sonic_rs::from_str(r#"[{"id":"cGFydG5lcjsxOw==","version":"1"}]"#).expect("fixture");
+        let badges = snapshot_badges(&value);
+        assert_eq!(
+            badges,
+            [ChatBadge {
+                set: "partner".to_owned(),
+                version: "1".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn fragment_ranges_find_emote_fragments_in_order() {
+        let content: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"text":"a Kappa b PogU c","fragments":[{"text":"a "},{"text":"Kappa","emote":{"id":"25"}},{"text":" b "},{"text":"PogU","emoteId":"303"}]}"#,
+        )
+        .expect("fixture");
+        assert_eq!(
+            fragment_twitch_ranges(&content),
+            [(2, 7, "25".to_owned()), (10, 14, "303".to_owned())]
         );
     }
 

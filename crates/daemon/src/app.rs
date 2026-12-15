@@ -216,6 +216,10 @@ pub enum JobDone {
     ChatEmotesLoaded(u64, Generation, Box<crate::chat::emote::LoadedSets>),
     /// The global third-party emote set load finished.
     ChatGlobalEmotesLoaded(Box<crate::chat::emote::LoadedSets>),
+    /// A room's pin snapshot fetch finished.
+    ChatPinSnapshot(u64, Option<Box<siphon_shared::riffle::PinnedChatView>>),
+    /// A pin mutation finished; the error rides along for the composer notice.
+    ChatPinActionDone(u64, Result<(), String>),
 }
 
 /// One in-flight config save, or the want of one.
@@ -1166,6 +1170,18 @@ impl App {
             JobDone::ChatGlobalEmotesLoaded(sets) => {
                 self.on_chat_global_emotes_loaded(*sets);
             }
+            JobDone::ChatPinSnapshot(channel, pinned) => {
+                self.on_chat_pin_snapshot(channel, pinned);
+            }
+            JobDone::ChatPinActionDone(channel, result) => {
+                if let Err(error) = result {
+                    tracing::info!(target: "chat", "pin action in {channel}: {error}");
+                    self.bus.publish(Update::ChatNotice {
+                        channel,
+                        message: error,
+                    });
+                }
+            }
         }
     }
 
@@ -1263,7 +1279,7 @@ impl App {
             Request::GetAvatar { id } => get_avatar(id).await,
             Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
             Request::ChatSetRooms(channels) => {
-                self.handle_chat_set_rooms(conn_id, &channels);
+                self.handle_chat_set_rooms(conn_id, &channels).await;
                 Ok(Response::Ack)
             }
             Request::ChatSend {
@@ -1274,10 +1290,17 @@ impl App {
                 self.handle_chat_send(channel, &text, reply_to.as_deref())
                     .await
             }
-            Request::ChatPin { .. }
-            | Request::ChatPinSetDuration { .. }
-            | Request::ChatUnpin { .. }
-            | Request::PredictionPlaceBet { .. } => Err(RpcError::Unsupported),
+            Request::ChatPin {
+                channel,
+                message_id,
+                duration_secs,
+            } => self.handle_chat_pin(channel, &message_id, duration_secs),
+            Request::ChatPinSetDuration {
+                channel,
+                duration_secs,
+            } => self.handle_chat_pin_set_duration(channel, duration_secs),
+            Request::ChatUnpin { channel } => self.handle_chat_unpin(channel),
+            Request::PredictionPlaceBet { .. } => Err(RpcError::Unsupported),
             Request::SetThirdPartyEmotes(on) => {
                 self.config.chat_third_party_emotes = on;
                 self.publish_config();

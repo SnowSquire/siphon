@@ -77,11 +77,15 @@ function sendText(client: Client, value: object): void {
 }
 
 function notify(client: Client, sub: Subscription, type: string): void {
+  notifyPayload(client, sub, { type });
+}
+
+function notifyPayload(client: Client, sub: Subscription, payload: object): void {
   sendText(client, {
     type: "notification",
     notification: {
       subscription: { id: sub.id, topic: sub.topic },
-      pubsub: JSON.stringify({ type }),
+      pubsub: JSON.stringify(payload),
     },
   });
 }
@@ -132,6 +136,45 @@ function handleSubscribe(
       subscribeResponse: { result: "ok", subscription },
     });
 
+    if (sub.topic.startsWith("pinned-chat-updates-v1.")) {
+      // One pin shortly after subscribing, in the shape Twitch sends (the
+      // 2026-12-15 capture on pooshy1k), so the card path is exercisable.
+      const timer = setTimeout(() => {
+        client.timers.delete(timer);
+        if (client.closed) {
+          return;
+        }
+        const now = Math.floor(Date.now() / 1000);
+        notifyPayload(client, sub, {
+          type: "pin-message",
+          data: {
+            id: "mock-pin-1",
+            pinned_by: { id: "1", login: "mockmod", display_name: "MockMod" },
+            message: {
+              id: "mock-pinned-msg-1",
+              sender: {
+                id: "424242",
+                login: "mockfan",
+                display_name: "MockFan",
+                badges: [{ id: "subscriber", version: "6" }],
+                chat_color: "#FF7F50",
+              },
+              content: {
+                text: "mock pinned message Kappa",
+                fragments: [{ text: "mock pinned message " }, { text: "Kappa", emote: { id: "25" } }],
+              },
+              type: "MOD",
+              starts_at: now,
+              updated_at: now,
+              ends_at: now + 1200,
+              sent_at: now - 5,
+            },
+          },
+        });
+      }, 800);
+      client.timers.add(timer);
+      continue;
+    }
     if (!sub.video) {
       continue;
     }

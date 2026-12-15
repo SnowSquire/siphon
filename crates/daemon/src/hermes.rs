@@ -265,6 +265,8 @@ pub enum Topic {
     CommunityPointsUser(u64),
     /// The signed-in account's streak milestones (`viewer-milestones`).
     ViewerMilestones(u64),
+    /// A channel's pinned-chat updates (`pinned-chat-updates-v1`).
+    PinnedChatUpdates(u64),
 }
 
 impl Topic {
@@ -292,6 +294,7 @@ impl core::fmt::Display for Topic {
             Self::VideoPlaybackById(id) => write!(f, "video-playback-by-id.{id}"),
             Self::CommunityPointsUser(id) => write!(f, "community-points-user-v1.{id}"),
             Self::ViewerMilestones(id) => write!(f, "viewer-milestones.{id}"),
+            Self::PinnedChatUpdates(id) => write!(f, "pinned-chat-updates-v1.{id}"),
         }
     }
 }
@@ -1442,17 +1445,51 @@ impl App {
     /// baseline landing after `welcome` must not duplicate the replay's
     /// subscribes (the server answers the duplicate with `SUB004`).
     pub(crate) async fn subscribe_channel(&mut self, id: u64) {
-        let pairs: Vec<(NanoId, Topic)> = Topic::for_channel(id)
-            .into_iter()
+        self.subscribe_topics(&Topic::for_channel(id)).await;
+    }
+
+    /// Sends subscribes for registered topics never yet sent on this socket.
+    pub(crate) async fn subscribe_topics(&mut self, topics: &[Topic]) {
+        let pairs: Vec<(NanoId, Topic)> = topics
+            .iter()
             .filter_map(|topic| {
                 self.hermes_state
                     .sub_ids
-                    .get(&topic)
+                    .get(topic)
                     .filter(|entry| entry.attempt == Generation::default())
-                    .map(|entry| (entry.sub_id, topic))
+                    .map(|entry| (entry.sub_id, *topic))
             })
             .collect();
         self.subscribe(&pairs).await;
+    }
+
+    /// Registers one topic if absent and subscribes it when the live socket
+    /// may carry it now (public topics immediately, OAuth after `ok`).
+    pub(crate) async fn register_topic(&mut self, topic: Topic) {
+        if !self.hermes_state.sub_ids.contains_key(&topic) {
+            self.hermes_state.sub_ids.insert(
+                topic,
+                SubEntry {
+                    sub_id: self.rng.nano_id(),
+                    attempt: Generation::default(),
+                    state: SubState::Pending,
+                },
+            );
+        }
+        if self.hermes_state.socket.welcomed()
+            && (!topic.is_oauth() || self.hermes_state.authenticated)
+        {
+            self.subscribe_topics(&[topic]).await;
+        }
+    }
+
+    /// Drops one topic registration, queuing its unsubscribe for the flush.
+    pub(crate) fn unregister_topic(&mut self, topic: Topic) {
+        if let Some(entry) = self.hermes_state.sub_ids.remove(&topic) {
+            self.hermes_state
+                .pending_unsubscribes
+                .push((entry.sub_id, topic));
+        }
     }
 
     /// Sends subscribes for already-registered topics and arms one confirmation
@@ -1588,6 +1625,9 @@ impl App {
             }
             Topic::ViewerMilestones(_) => {
                 self.on_milestones_notification(&pubsub);
+            }
+            Topic::PinnedChatUpdates(id) => {
+                self.on_pinned_chat(id, &pubsub);
             }
         }
     }
