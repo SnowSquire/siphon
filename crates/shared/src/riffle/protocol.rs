@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 12; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 13; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -985,6 +985,29 @@ pub enum ChatKind {
     Notice(String),
 }
 
+/// FFZ modifier-effect flags (`modifier_flags` in the FFZ API).
+///
+/// Carried in [`ChatSegment::Emote`]'s `effects` after the daemon applies
+/// them to the target emote. `HIDDEN` is consumed by the daemon (the
+/// modifier's own icon is not emitted); the rest describe how the UI
+/// presents the target.
+pub const FFZ_EFFECT_HIDDEN: u32 = 1;
+pub const FFZ_EFFECT_FLIP_X: u32 = 2;
+pub const FFZ_EFFECT_FLIP_Y: u32 = 4;
+pub const FFZ_EFFECT_GROW_X: u32 = 8;
+pub const FFZ_EFFECT_SLIDE: u32 = 16;
+pub const FFZ_EFFECT_APPEAR: u32 = 32;
+pub const FFZ_EFFECT_LEAVE: u32 = 64;
+pub const FFZ_EFFECT_ROTATE: u32 = 128;
+pub const FFZ_EFFECT_GREYSCALE: u32 = 512;
+pub const FFZ_EFFECT_SEPIA: u32 = 1024;
+pub const FFZ_EFFECT_RAINBOW: u32 = 2048;
+pub const FFZ_EFFECT_HYPER_RED: u32 = 4096;
+pub const FFZ_EFFECT_SHAKE: u32 = 8192;
+pub const FFZ_EFFECT_CURSED: u32 = 16384;
+pub const FFZ_EFFECT_JAM: u32 = 32768;
+pub const FFZ_EFFECT_BOUNCE: u32 = 65536;
+
 /// One inline piece of a chat message, in display order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1004,6 +1027,9 @@ pub enum ChatSegment {
         animated: bool,
         /// A zero-width modifier stacked onto the previous emote.
         zero_width: bool,
+        /// FFZ emote-effect bitmask (see `FFZ_EFFECT_*`), already applied to
+        /// the target emote; zero for ordinary emotes.
+        effects: u32,
     },
     /// An `@name` mention in the text.
     Mention { login: String, display_name: String },
@@ -1747,6 +1773,7 @@ mod tests {
                     code: "Kappa".to_owned(),
                     animated: true,
                     zero_width: false,
+                    effects: 0,
                 },
                 ChatSegment::Mention {
                     login: "bob".to_owned(),

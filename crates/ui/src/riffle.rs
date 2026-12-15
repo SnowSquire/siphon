@@ -1845,6 +1845,7 @@ mod tests {
                 code: "Kappa".to_owned(),
                 animated: false,
                 zero_width: false,
+                effects: 0,
             }];
             state.apply(Update::ChatMessage(Box::new(msg.clone())));
             let asked = intent_rx.try_recv().unwrap().expect("a request");

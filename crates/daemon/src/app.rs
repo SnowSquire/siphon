@@ -765,12 +765,21 @@ impl App {
             crate::chat::events::EventsSocket::Down { .. }
             | crate::chat::events::EventsSocket::Connecting { .. } => {}
         }
-        // The BTTV live-updates reconnect deadline.
-        if let crate::chat::bttv::Socket::Down { retry_at, .. } = &self.chat.bttv.socket
-            && self.config.chat_third_party_emotes
-            && !self.chat.rooms.is_empty()
-        {
-            at = at.min(*retry_at);
+        // The BTTV live-updates reconnect deadline, and the next queued
+        // user announcement while the socket is open.
+        match &self.chat.bttv.socket {
+            crate::chat::bttv::Socket::Down { retry_at, .. }
+                if self.config.chat_third_party_emotes && !self.chat.rooms.is_empty() =>
+            {
+                at = at.min(*retry_at);
+            }
+            crate::chat::bttv::Socket::Open(_) if !self.chat.bttv.lookup_queue.is_empty() => {
+                let due = self.chat.bttv.last_broadcast.map_or(now, |last| {
+                    last + crate::chat::bttv::ChatBttv::BROADCAST_INTERVAL
+                });
+                at = at.min(due);
+            }
+            _ => {}
         }
         // Only a live socket can flush queued sends; on a down socket the
         // queue waits for the reconnect deadline instead of waking the

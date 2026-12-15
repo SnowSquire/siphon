@@ -382,11 +382,16 @@ Message → segments (`ChatMsg::view`):
 1. Twitch emote ranges from the tag are authoritative and positional.
 2. Text runs between them are tokenized on whitespace for third-party
    codes, resolved in priority order: the sender's 7TV personal emotes →
-   FFZ channel → BTTV channel → 7TV channel → FFZ global → BTTV global
-   → 7TV global.
+   BTTV personal emotes → FFZ channel → BTTV channel → 7TV channel → FFZ
+   global → BTTV global → 7TV global.
 3. Zero-width/modifier emotes (7TV `ZeroWidth` flag, BTTV `modifier`, FFZ
    modifiers) stack onto the previous emote segment instead of standing
-   alone.
+   alone. FFZ modifier effects (`modifier_flags`: `ffzX`, `ffzY`, `ffzW`,
+   `ffzCursed`, …) attach their bitmask to the previous base emote's
+   `effects` field and hidden ones (`Hidden` bit) emit no segment; with no
+   target emote they render as ordinary emotes, matching the FFZ docs. The
+   UI maps flips/grow to an initial `transform`, filters to `filter`, and
+   animation flags to CSS animations.
 
 The channel provider sets are merged into one dense priority table per room
 (FFZ > BTTV > 7TV), and the globals into one table with the same order;
@@ -423,6 +428,12 @@ Providers (concrete structs, no trait — the established chat design):
   `emote_update` / `emote_delete` for a room refetch that channel's BTTV
   set (the docs say events miss some edits) and republish; reconnect
   refetches every joined room. WebSocket pings ride `WsStream`.
+  Personal emotes come from `lookup_user` events (the user's `emotes`
+  array; verified live 2026-12-15 with a `broadcast_me` probe). The client
+  queues `broadcast_me` for active chatters and our own account in joined
+  rooms, one per 5.1 s per socket (the server's budget), and stores the
+  result per owning Twitch id in the same sender-scoped map as 7TV
+  personal emotes (7TV wins a code collision, BTTV next, then channel).
 - **FFZ**: `GET api.frankerfacez.com/v1/room/id/{channel_id}` (all sets for
   the room) and `/v1/set/global`. Images `cdn.frankerfacez.com/emote/{id}/2`.
   No live channel; refetch on join.
@@ -484,7 +495,7 @@ unauthenticated):
 - v3 flat fields use signed int32 RGBA colors and are deprecated in favor
   of `layers`; the v3 docs' `paints` query no longer exists (use v4).
 
-## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 12)
+## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13)
 
 New types in `protocol.rs`, all ids typed (channel `u64`, message UUID
 `String`, image ids `u128`):
@@ -610,7 +621,7 @@ in the same panel.
    captures; the remaining consent-gated live confirmation (pin/unpin on
    pooshy1k, where the user moderates — the bet probe completed
    2026-12-15, see Predictions); ZGUI inline-flow + scroll-stickiness probe.
-1. **Protocol**: types above, `PROTOCOL_VERSION` 12, bus keys, snapshot
+1. **Protocol**: types above, `PROTOCOL_VERSION` 13, bus keys, snapshot
    field, codec round-trip tests. No behaviour change.
 2. **IRC read path**: `chat.rs` + `irc.rs` parser with recorded-line unit
    tests, socket lifecycle, rooms from `ChatSetRooms`, snapshot seeding,

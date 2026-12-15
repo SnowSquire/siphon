@@ -261,8 +261,9 @@ fn live_yugi2x_chat_flows() {
                 daemon_log.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>()
             );
             println!(
-                "live emote updates connected: 7TV EventAPI + BTTV (personal entitlement events seen: {})",
-                daemon_log.matches("7TV personal emote set").count()
+                "live emote updates connected: 7TV EventAPI + BTTV (personal entitlement events seen: {}, BTTV user lookups: {})",
+                daemon_log.matches("7TV personal emote set").count(),
+                daemon_log.matches("BTTV user lookup").count()
             );
             if messages > 0 {
                 let _ = std::fs::remove_dir_all(&root);

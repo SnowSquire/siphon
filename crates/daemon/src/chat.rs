@@ -755,6 +755,14 @@ impl App {
         // fetch it once rather than waiting for an entitlement event that
         // only a 7TV extension presence would trigger.
         self.discover_own_seven_tv_personal();
+        // Our own BTTV personal emotes come from a `lookup_user` broadcast.
+        if self.config.chat_third_party_emotes && self.chat.account_id != 0 {
+            let owner = self.chat.account_id;
+            let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
+            for channel in channels {
+                self.chat.bttv.request_lookup(channel, owner);
+            }
+        }
     }
 
     /// Sign-out teardown: the socket closes, rooms clear to `SignedOut`.
@@ -783,6 +791,7 @@ impl App {
         self.chat.send_gate = SendGate::default();
         self.chat.events.set_loading.clear();
         self.chat.events.set_pending.clear();
+        self.chat.bttv.reset_lookups();
         let rooms: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in rooms {
             let mut bet_cleared = false;
@@ -1256,6 +1265,9 @@ impl App {
                 .send_gate
                 .queue
                 .push_back(PendingSend { channel, line });
+        }
+        if self.config.chat_third_party_emotes && self.chat.account_id != 0 {
+            self.chat.bttv.request_lookup(channel, self.chat.account_id);
         }
         let own_id = own.id.clone();
         self.insert_chat_msg(channel, own);
@@ -1791,8 +1803,47 @@ impl App {
                 let attempt = *attempt;
                 self.start_chat_bttv_connect(attempt);
             }
-            bttv::Socket::Open(_) => self.chat_bttv_sync_joins().await,
+            bttv::Socket::Open(_) => {
+                self.chat_bttv_sync_joins().await;
+                self.chat_bttv_flush_lookups().await;
+            }
             _ => {}
+        }
+    }
+
+    /// Sends one queued `broadcast_me` when the BTTV server's five-second
+    /// budget allows, so `lookup_user` announces that chatter's personal
+    /// emotes to us.
+    async fn chat_bttv_flush_lookups(&mut self) {
+        if let Some(last) = self.chat.bttv.last_broadcast
+            && last.elapsed() < bttv::ChatBttv::BROADCAST_INTERVAL
+        {
+            return;
+        }
+        while let Some((channel, twitch_id)) = self.chat.bttv.lookup_queue.pop_front() {
+            if !self.config.chat_third_party_emotes || !self.chat.rooms.contains_key(&channel) {
+                continue;
+            }
+            let joined = matches!(
+                &self.chat.bttv.socket,
+                bttv::Socket::Open(open) if open.joined.contains(&channel)
+            );
+            if !joined {
+                self.chat.bttv.lookup_queue.push_front((channel, twitch_id));
+                return;
+            }
+            let frame = bttv::broadcast_frame(channel, twitch_id);
+            let Some(socket) = self.chat.bttv.socket.socket_mut() else {
+                return;
+            };
+            if let Err(error) = socket.send_text(&frame).await {
+                tracing::info!(target: "chat", "BTTV broadcast_me send failed: {error}");
+                self.chat.bttv.lookup_queue.push_front((channel, twitch_id));
+                self.chat_bttv_disconnect("bttv-send-failed").await;
+                return;
+            }
+            self.chat.bttv.last_broadcast = Some(Instant::now());
+            return;
         }
     }
 
@@ -1840,6 +1891,7 @@ impl App {
                     attempt,
                     joined: HashSet::new(),
                 }));
+                self.chat.bttv.last_broadcast = None;
                 tracing::info!(target: "chat", "BTTV live updates connected");
                 if attempt > 0 {
                     // The docs advise a refetch after a reconnect because
@@ -1920,6 +1972,7 @@ impl App {
                 open.joined.remove(&channel);
             }
         }
+        let account_id = self.chat.account_id;
         for channel in to_join {
             let frame = bttv::join_frame(channel);
             let Some(socket) = self.chat.bttv.socket.socket_mut() else {
@@ -1933,6 +1986,9 @@ impl App {
             if let bttv::Socket::Open(open) = &mut self.chat.bttv.socket {
                 open.joined.insert(channel);
             }
+            if account_id != 0 {
+                self.chat.bttv.request_lookup(channel, account_id);
+            }
         }
     }
 
@@ -1941,6 +1997,20 @@ impl App {
             Some(bttv::Frame::ChannelChanged(channel)) => {
                 if self.chat.rooms.contains_key(&channel) {
                     self.schedule_bttv_refresh(channel);
+                }
+            }
+            Some(bttv::Frame::UserLookup {
+                channel: _,
+                twitch_id,
+                emotes,
+            }) => {
+                tracing::info!(
+                    target: "chat",
+                    "BTTV user lookup for {twitch_id}: {} personal emote(s)",
+                    emotes.len()
+                );
+                if self.chat.personal.set_bttv_personal(twitch_id, emotes) {
+                    self.republish_owner_messages(twitch_id);
                 }
             }
             Some(bttv::Frame::Other) => {}
@@ -2632,6 +2702,9 @@ impl App {
             for image_url in third_party_urls {
                 self.kick_emote_image(&image_url);
             }
+        }
+        if self.config.chat_third_party_emotes && msg.sender.id != 0 {
+            self.chat.bttv.request_lookup(channel, msg.sender.id);
         }
         self.insert_chat_msg(channel, msg);
         self.publish_chat_message(channel, &id);

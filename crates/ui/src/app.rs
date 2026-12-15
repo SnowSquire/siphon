@@ -22,6 +22,17 @@ use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::Request;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_BOUNCE;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_CURSED;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_X;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_Y;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_GREYSCALE;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_GROW_X;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_HYPER_RED;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_JAM;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_RAINBOW;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::HdrMode;
 use siphon_shared::settings::PreferredQuality;
@@ -3682,10 +3693,18 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
                 mix(b"t");
                 mix(text.as_bytes());
             }
-            ChatSegment::Emote { image, code, .. } => {
+            ChatSegment::Emote {
+                image,
+                code,
+                zero_width,
+                effects,
+                ..
+            } => {
                 mix(b"e");
                 mix(&image.to_le_bytes());
                 mix(code.as_bytes());
+                mix(&effects.to_le_bytes());
+                mix(&[u8::from(*zero_width)]);
             }
             ChatSegment::Mention { login, .. } => {
                 mix(b"m");
@@ -4856,6 +4875,42 @@ fn ChatSegmentGroupView(
     }
 }
 
+/// FFZ effect transforms: horizontal/vertical flips and doubled width
+/// (`ffzX`, `ffzY`, `ffzW`) as one scale so combined modifiers compose.
+fn emote_effects_transform(effects: u32) -> Option<String> {
+    let mut sx = 1.0f32;
+    let mut sy = 1.0f32;
+    if effects & FFZ_EFFECT_FLIP_X != 0 {
+        sx = -sx;
+    }
+    if effects & FFZ_EFFECT_FLIP_Y != 0 {
+        sy = -sy;
+    }
+    if effects & FFZ_EFFECT_GROW_X != 0 {
+        sx *= 2.0;
+    }
+    if (sx - 1.0).abs() < f32::EPSILON && (sy - 1.0).abs() < f32::EPSILON {
+        None
+    } else {
+        Some(format!("scale({sx}, {sy})"))
+    }
+}
+
+/// FFZ effect filters (`ffzCursed`, `ffzHyper`, greyscale/sepia).
+fn emote_effects_filter(effects: u32) -> Option<String> {
+    if effects & FFZ_EFFECT_CURSED != 0 {
+        Some("grayscale(1) brightness(0.7) contrast(2.5)".to_owned())
+    } else if effects & FFZ_EFFECT_HYPER_RED != 0 {
+        Some("brightness(0.2) sepia(1) brightness(2.2) contrast(3) saturate(8)".to_owned())
+    } else if effects & FFZ_EFFECT_GREYSCALE != 0 {
+        Some("grayscale(1)".to_owned())
+    } else if effects & FFZ_EFFECT_SEPIA != 0 {
+        Some("sepia(1)".to_owned())
+    } else {
+        None
+    }
+}
+
 /// One emote inside a stack: the base renders in flow; zero-width ones
 /// overlay it centered (see `.emote-stack .chat-emote.zw` in css.rs).
 #[component]
@@ -4866,12 +4921,18 @@ fn ChatStackSegmentView(
 ) -> impl IntoView {
     view! {
         { match segment {
-            ChatSegment::Emote { image, code, zero_width, .. } => view! {
+            ChatSegment::Emote { image, code, zero_width, effects, .. } => view! {
                 box(class = "chat-seg") {
                     image(
                         class = "chat-emote",
                         class:zw = move || zero_width,
+                        class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
+                        class:fx-rotate = move || effects & FFZ_EFFECT_ROTATE != 0,
+                        class:fx-jam = move || effects & FFZ_EFFECT_JAM != 0,
+                        class:fx-bounce = move || effects & FFZ_EFFECT_BOUNCE != 0,
                         class:hidden = move || !images.with(|map| map.contains_key(&image)),
+                        style:transform = move || emote_effects_transform(effects),
+                        style:filter = move || emote_effects_filter(effects),
                         src = move || images.with(|map| map.get(&image).cloned())
                     )
                     text(
@@ -4908,12 +4969,18 @@ fn ChatSegmentView(
                     text(class = "chat-link") {{host}}
                 }
             },
-            ChatSegment::Emote { image, code, zero_width, .. } => view! {
+            ChatSegment::Emote { image, code, zero_width, effects, .. } => view! {
                 box(class = "chat-seg") {
                     image(
                         class = "chat-emote",
                         class:zw = move || zero_width,
+                        class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
+                        class:fx-rotate = move || effects & FFZ_EFFECT_ROTATE != 0,
+                        class:fx-jam = move || effects & FFZ_EFFECT_JAM != 0,
+                        class:fx-bounce = move || effects & FFZ_EFFECT_BOUNCE != 0,
                         class:hidden = move || !images.with(|map| map.contains_key(&image)),
+                        style:transform = move || emote_effects_transform(effects),
+                        style:filter = move || emote_effects_filter(effects),
                         src = move || images.with(|map| map.get(&image).cloned())
                     )
                     text(
@@ -5263,6 +5330,7 @@ mod tests {
             code: format!("e{image}"),
             animated: false,
             zero_width,
+            effects: 0,
         };
         // Base + overlay stack into one group; a zero-width with no base
         // stays a lone segment (rendered wide); text breaks a stack.
@@ -5318,5 +5386,24 @@ mod tests {
             &groups[4],
             SegmentGroup::Single(ChatSegment::Text(_))
         ));
+    }
+
+    #[test]
+    fn ffz_effects_combine_into_transform_and_filter() {
+        assert_eq!(
+            emote_effects_transform(FFZ_EFFECT_FLIP_X),
+            Some("scale(-1, 1)".to_owned())
+        );
+        assert_eq!(
+            emote_effects_transform(FFZ_EFFECT_FLIP_X | FFZ_EFFECT_GROW_X),
+            Some("scale(-2, 1)".to_owned())
+        );
+        assert_eq!(emote_effects_transform(0), None);
+        assert!(
+            emote_effects_filter(FFZ_EFFECT_CURSED)
+                .expect("cursed filter")
+                .contains("grayscale(1)")
+        );
+        assert!(emote_effects_filter(FFZ_EFFECT_FLIP_X).is_none());
     }
 }
