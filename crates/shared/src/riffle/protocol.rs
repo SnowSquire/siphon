@@ -492,6 +492,11 @@ pub struct AuthView {
     /// expired): signed out until the user logs in again. Fires once per
     /// transition into this state, never per retry.
     pub login_again: bool,
+    /// The current TV token was granted `chat:edit`, so chat sending can
+    /// work. Existing tokens enrolled before the scope was requested answer
+    /// false; the dock then asks for a fresh sign-in instead of offering a
+    /// composer that can never send.
+    pub chat_edit: bool,
 }
 
 /// One watch-streak attempt's persisted progress.

@@ -179,6 +179,7 @@ impl App {
     /// `auth.login_again` at the transition before calling.
     pub(crate) fn publish_auth(&mut self) {
         self.login_state.view.phase = self.login_state.flow.phase();
+        self.login_state.view.chat_edit = self.chat_can_send();
         self.bus
             .publish(Update::Auth(self.login_state.view.clone()));
     }
@@ -632,6 +633,9 @@ impl App {
                 }
                 if let Some(rotated) = &grant.refresh_token {
                     self.login_state.refresh = Some(rotated.clone());
+                }
+                if let Some(scopes) = grant.scopes {
+                    self.login_state.scopes = scopes;
                 }
                 self.login_state.access = Some(grant.access_token.clone());
                 self.registry.set_playback_auth(Some(grant.access_token));

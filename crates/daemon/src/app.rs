@@ -367,6 +367,7 @@ impl App {
             account: has_tv_credential.then(|| config.account.clone()).flatten(),
             phase: LoginPhase::Idle,
             login_again: false,
+            chat_edit: false,
         };
         // Chat seeds its identity from the config cache before the move.
         let chat_account_login = config.account.as_ref().map(|account| account.login.clone());
@@ -685,7 +686,12 @@ impl App {
             }
             crate::chat::ChatSocket::Down { .. } | crate::chat::ChatSocket::Connecting { .. } => {}
         }
-        if let Some(due) = self.chat.send_gate.next_due() {
+        // Only a live socket can flush queued sends; on a down socket the
+        // queue waits for the reconnect deadline instead of waking the
+        // loop every pass.
+        if self.chat.socket.welcomed()
+            && let Some(due) = self.chat.send_gate.next_due()
+        {
             at = at.min(due);
         }
         // A connected replacement waiting on its welcome gets the same
@@ -1180,15 +1186,20 @@ impl App {
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);
             }
-            JobDone::ChatPredictionBetDone(channel, result) => {
-                if let Err(error) = result {
+            JobDone::ChatPredictionBetDone(channel, result) => match result {
+                Ok(()) => {
+                    // Refresh the snapshot so the card shows the own bet
+                    // even if the user-topic event has not arrived yet.
+                    self.start_prediction_snapshot(channel);
+                }
+                Err(error) => {
                     tracing::info!(target: "chat", "bet in {channel}: {error}");
                     self.bus.publish(Update::ChatNotice {
                         channel,
                         message: error,
                     });
                 }
-            }
+            },
             JobDone::ChatPinActionDone(channel, result) => {
                 if let Err(error) = result {
                     tracing::info!(target: "chat", "pin action in {channel}: {error}");

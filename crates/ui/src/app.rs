@@ -2917,12 +2917,16 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     // Idempotent and self-healing: a reconnect re-sends the same set.
     let rooms_effect = RenderEffect::new({
         let intents = Rc::clone(&view.intents);
-        move |previous: Option<Vec<u64>>| {
+        let conn = state.conn;
+        move |previous: Option<(Vec<u64>, ConnHealth)>| {
             let members = members.get();
-            if previous.as_ref() != Some(&members) {
+            let conn_health = conn.get();
+            if previous.as_ref().is_none_or(|(prev_members, prev_conn)| {
+                prev_members != &members || *prev_conn != conn_health
+            }) {
                 intents.send(Request::ChatSetRooms(members.clone()));
             }
-            members
+            (members, conn_health)
         }
     });
     let _rooms_effect = StoredValue::new_local(rooms_effect);
@@ -3837,13 +3841,28 @@ fn ChatDockBody(
             state.clear_chat_notice(channel);
         })
     };
+    let chat_edit = Signal::derive_local({
+        let auth = state.auth;
+        move || auth.with(|auth| auth.chat_edit)
+    });
+    let needs_chat_login = Signal::derive_local({
+        let auth = state.auth;
+        move || auth.with(|auth| auth.account.is_some() && !auth.chat_edit)
+    });
     let composer_disabled = Signal::derive_local(move || {
         room.get()
             .is_none_or(|room| room.status != ChatRoomStatus::Joined)
+            || !chat_edit.get()
     });
     let placeholder = Signal::derive_local(move || match room.get() {
         Some(room) => match room.status {
-            ChatRoomStatus::Joined => "Send a message".to_owned(),
+            ChatRoomStatus::Joined => {
+                if chat_edit.get() {
+                    "Send a message".to_owned()
+                } else {
+                    "Log in again to send chat".to_owned()
+                }
+            }
             ChatRoomStatus::Joining => "Joining chat…".to_owned(),
             ChatRoomStatus::Failed(_) => "Chat unavailable".to_owned(),
             ChatRoomStatus::SignedOut => "Sign in to chat".to_owned(),
@@ -3952,6 +3971,9 @@ fn ChatDockBody(
                         }
                     ) {"Clear"}
                 }
+            }
+            if move || needs_chat_login.get() {
+                text(class = "chat-notice") {"Chat sending needs a fresh sign-in (chat:edit)."}
             }
             if move || notice.get().is_some() {
                 text(class = "chat-notice") {{move || notice.get().unwrap_or_default()}}

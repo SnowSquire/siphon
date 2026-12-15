@@ -741,6 +741,9 @@ impl App {
         self.chat.account_login = None;
         self.chat.account_id = 0;
         self.chat.pending_parts.clear();
+        // Queued sends belong to the signed-out session: drop them rather
+        // than flush them on some later sign-in.
+        self.chat.send_gate = SendGate::default();
         let rooms: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in rooms {
             if let Some(room) = self.chat.rooms.get_mut(&channel) {
@@ -839,11 +842,14 @@ impl App {
     )]
     fn start_room_emote_loads(&mut self, channel: u64) {
         self.ensure_global_emotes();
-        let generation = self
-            .chat
-            .rooms
-            .get(&channel)
-            .map_or_else(Generation::default, |room| room.emote_gen);
+        // Every load bumps the room's generation: a reload (toggle, rejoin)
+        // supersedes any in-flight one, and a parted-then-recreated room
+        // never adopts a stale completion.
+        let generation = if let Some(room) = self.chat.rooms.get_mut(&channel) {
+            room.emote_gen.bump()
+        } else {
+            Generation::default()
+        };
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
             let sets = emote::load_room_sets(&client, channel).await;
@@ -1540,8 +1546,9 @@ impl App {
         self.publish_poll(channel);
     }
 
-    /// Starts the prediction snapshot fetch for a newly gained room.
-    fn start_prediction_snapshot(&mut self, channel: u64) {
+    /// Starts the prediction snapshot fetch for a newly gained room (or a
+    /// post-bet refresh).
+    pub(crate) fn start_prediction_snapshot(&mut self, channel: u64) {
         let Some(access) = self.login_state.access.clone() else {
             return;
         };
@@ -1565,15 +1572,29 @@ impl App {
         let Some(prediction) = prediction else {
             return;
         };
-        let adopt = if let Some(room) = self.chat.rooms.get_mut(&channel)
-            && room.prediction.is_none()
-        {
-            room.prediction = Some(*prediction);
-            true
+        let changed = if let Some(room) = self.chat.rooms.get_mut(&channel) {
+            match room.prediction.as_mut() {
+                None => {
+                    room.prediction = Some(*prediction);
+                    true
+                }
+                // Post-bet refresh: Hermes carries the live totals, but the
+                // snapshot is where `self.prediction` lives, so merge the
+                // own bet into the same prediction.
+                Some(existing) if existing.id == prediction.id => {
+                    if prediction.your_bet.is_some() && existing.your_bet != prediction.your_bet {
+                        existing.your_bet.clone_from(&prediction.your_bet);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(_) => false,
+            }
         } else {
             false
         };
-        if adopt {
+        if changed {
             self.publish_prediction(channel);
         }
     }
@@ -1725,9 +1746,17 @@ impl App {
         }
     }
 
-    /// Builds the sender view from a line's tags and prefix.
+    /// Builds the sender view from a line's tags and prefix. `USERNOTICE`
+    /// lines are prefixed by `tmi.twitch.tv`, not the sender, and carry the
+    /// sender in the `login` tag; `PRIVMSG` has no `login` tag and is read
+    /// from the prefix.
     fn irc_sender(line: &irc::IrcLine) -> ChatUserView {
-        let login = line.nick().unwrap_or_default().to_owned();
+        let login = line
+            .tag("login")
+            .filter(|login| !login.is_empty())
+            .or_else(|| line.nick())
+            .unwrap_or_default()
+            .to_owned();
         let display_name = line
             .tag("display-name")
             .filter(|name| !name.is_empty())
@@ -2789,6 +2818,21 @@ mod tests {
         assert_eq!(view.choices.len(), 2);
         assert_eq!(view.total_votes, 10);
         assert_eq!(view.choices[0].votes_channel_points, 5);
+    }
+
+    #[test]
+    fn usernotice_sender_comes_from_the_login_tag() {
+        // Real USERNOTICE lines are prefixed by `tmi.twitch.tv` and name the
+        // sender only in the `login` tag.
+        let line = irc::parse_line(
+            "@login=mocksub;display-name=MockSub;user-id=777;badges=subscriber/12;msg-id=sub :tmi.twitch.tv USERNOTICE #room :thanks",
+        )
+        .expect("line");
+        let sender = App::irc_sender(&line);
+        assert_eq!(sender.login, "mocksub");
+        assert_eq!(sender.display_name, "MockSub");
+        assert_eq!(sender.id, 777);
+        assert!(sender.is_subscriber());
     }
 
     #[test]

@@ -214,6 +214,19 @@ pub fn intent_channel() -> (IntentSender, kanal::Receiver<Intent>, Arc<Wake>) {
     )
 }
 
+/// The channel a chat request belongs to, for the ones whose refusal must be
+/// surfaced as that room's composer notice. `None` for every other request.
+const fn chat_request_channel(request: &Request) -> Option<u64> {
+    match request {
+        Request::ChatSend { channel, .. }
+        | Request::ChatPin { channel, .. }
+        | Request::ChatPinSetDuration { channel, .. }
+        | Request::ChatUnpin { channel }
+        | Request::PredictionPlaceBet { channel, .. } => Some(*channel),
+        _ => None,
+    }
+}
+
 /// How many notifications and log lines the window keeps.
 const NOTIFICATION_CAP: usize = 64;
 const LOG_CAP: usize = 512;
@@ -506,11 +519,29 @@ async fn serve_connection(
                     })
                     .detach();
                 }
-                // Fire and forget: a slow handler must not stall the update
-                // stream, and the ack would be discarded anyway. A rejected
-                // intent arrives as an `Update`.
                 Intent::Rpc(request) => {
-                    if let Err(error) = client.send(request) {
+                    // Chat actions can be refused with a typed error (missing
+                    // `chat:edit`, rate queue full, stale reply target, ...):
+                    // wait for that answer on its own task and report it as a
+                    // composer notice instead of dropping it. Success needs no
+                    // handling — the resulting state arrives as `Update`s.
+                    if let Some(channel) = chat_request_channel(&request) {
+                        let client = Rc::clone(&client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            if let Err(error) = client.request(request).await {
+                                let _ = events.try_send(UiEvent::Update(Box::new(
+                                    Update::ChatNotice {
+                                        channel,
+                                        message: error.to_string(),
+                                    },
+                                )));
+                            }
+                        })
+                        .detach();
+                    } else if let Err(error) = client.send(request) {
+                        // Fire and forget: a slow handler must not stall the
+                        // update stream, and the ack would be discarded anyway.
                         let _ = events.try_send(UiEvent::Update(Box::new(Update::Error(Some(
                             error.to_string(),
                         )))));

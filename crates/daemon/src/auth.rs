@@ -357,6 +357,10 @@ pub struct TokenGrant {
     /// by rejection, not this clock, until points scheduling reads it).
     #[allow(dead_code)]
     pub expires_in: u64,
+    /// Scopes the grant carries when the endpoint lists them (`scope` as a
+    /// space-delimited string or array). `None` when absent: callers keep
+    /// the scopes they already recorded.
+    pub scopes: Option<Vec<String>>,
 }
 
 /// Why a device-code poll did not produce a token yet. `Pending` and
@@ -425,6 +429,7 @@ async fn post_form(
 }
 
 fn token_grant(value: &sonic_rs::Value) -> Result<TokenGrant, String> {
+    use sonic_rs::JsonContainerTrait as _;
     use sonic_rs::JsonValueTrait as _;
 
     let access_token = value["access_token"]
@@ -432,10 +437,28 @@ fn token_grant(value: &sonic_rs::Value) -> Result<TokenGrant, String> {
         .filter(|token| !token.is_empty())
         .ok_or("token response has no access token")?
         .to_owned();
+    let scopes = ["scope", "scopes"].into_iter().find_map(|key| {
+        let field = &value[key];
+        field
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|scope| scope.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| {
+                field.as_str().map(|text| {
+                    text.split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+            })
+    });
     Ok(TokenGrant {
         access_token,
         refresh_token: value["refresh_token"].as_str().map(str::to_owned),
         expires_in: value["expires_in"].as_u64().unwrap_or(0),
+        scopes,
     })
 }
 
