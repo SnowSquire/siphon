@@ -207,10 +207,10 @@ RESULTS:
   transitive to 5 ms across the three pairs). Where no shared
   acoustics remain (Stable outside, others inside, ~8:00–9:00) the
   gates reject and the tracker coasts on prediction, with only
-  sparse spurious windows accepted. Known wart: the final Kalman
-  skew state is meaningless after late envelope reacquisitions
-  (it is a diagnostic only; the filtered offset series and the
-  GCC line fit are the products). Jason↔Adapt's ~−80 ppm drift may
+  sparse spurious windows accepted. (The tracker's internal drift
+  estimate is not reported: after late reacquisitions its final value
+  is meaningless — the filtered offset series and the GCC line fit
+  are the products.) Jason↔Adapt's ~−80 ppm drift may
   partly be a decode/timestamp artifact (decoded PCM lengths differ
   by 1.8 s over 900 s) — the tracker corrects the decoded timelines
   either way, which is what playback hears.

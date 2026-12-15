@@ -332,7 +332,7 @@ fn print_pair(report: &analyze::PairReport) {
     println!(
         "pair {} vs {}: pdt_aligned={} coarse={:+.3}s (env_corr {:.3}) \
          acquisition={:+.4}s offset@0={:+.4}s drift={:+.1}ppm \
-         kalman_skew={:+.1}ppm residual={:.2}ms \
+         residual={:.2}ms \
          inliers={}/{} early_corr={:.3} late_corr={:.3} transition={}",
         report.a,
         report.b,
@@ -342,7 +342,6 @@ fn print_pair(report: &analyze::PairReport) {
         report.acquisition_lag_s,
         report.offset_s,
         report.drift_ppm,
-        report.kalman_skew_ppm,
         report.fit_residual_ms,
         report.inlier_windows,
         report.total_windows,

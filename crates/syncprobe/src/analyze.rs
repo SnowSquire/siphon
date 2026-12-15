@@ -182,8 +182,6 @@ pub struct PairReport {
     pub offset_s: f64,
     /// Robust line-fit drift, parts per million (positive: B runs fast).
     pub drift_ppm: f64,
-    /// Final Kalman skew state, parts per million.
-    pub kalman_skew_ppm: f64,
     /// Median absolute residual of fitted windows, milliseconds.
     pub fit_residual_ms: f64,
     pub inlier_windows: usize,
@@ -294,7 +292,6 @@ pub fn analyze_pair(a: &CapturedAudio, b: &CapturedAudio, params: &Params) -> Pa
         envelope_corr,
         offset_s,
         drift_ppm: slope_s_per_s * 1e6,
-        kalman_skew_ppm: tracker.skew * 1e6,
         fit_residual_ms: residual_ms,
         inlier_windows: inliers,
         total_windows: windows.len(),
@@ -1290,14 +1287,8 @@ mod tests {
         );
         assert!(
             (report.drift_ppm - 20.0).abs() < 8.0,
-            "line drift {} ppm, kalman {} ppm",
-            report.drift_ppm,
-            report.kalman_skew_ppm
-        );
-        assert!(
-            (report.kalman_skew_ppm - 20.0).abs() < 10.0,
-            "kalman skew {} ppm",
-            report.kalman_skew_ppm
+            "line drift {} ppm",
+            report.drift_ppm
         );
         assert!(
             report.fit_residual_ms < 5.0,
