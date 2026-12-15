@@ -44,6 +44,7 @@ use crate::spool::ConsumerWake;
 use crate::utils::Generation;
 use crate::utils::attribute;
 use crate::utils::base64_encode;
+use crate::utils::hex;
 use crate::utils::parse_iso8601_millis;
 use crate::utils::query_string;
 use crate::utils::random_id;
@@ -746,8 +747,8 @@ async fn private_dvr(
 /// `{channel}_{stream_id}_{start}`, plus the unhashed path.
 fn dvr_path(channel: &str, stream_id: &str, start_secs: i64, offset: i64) -> (String, String) {
     let vod_path = format!("{channel}_{stream_id}_{}", start_secs + offset);
-    let digest = sha1::hex(vod_path.as_bytes());
-    (digest[..20].to_owned(), vod_path)
+    let hash = hex(&sha1::digest(vod_path.as_bytes())[..10]);
+    (hash, vod_path)
 }
 
 async fn gql(client: &Client, query: sonic_rs::Value) -> Option<sonic_rs::Value> {
@@ -911,7 +912,7 @@ https://cdn/1080p-portrait/index-dvr.m3u8
 
         let (hash, path) = dvr_path("sunnys", "123", 1_794_119_852, -1);
         assert_eq!(path, "sunnys_123_1794119851");
-        assert_eq!(hash, sha1::hex(path.as_bytes())[..20].to_owned());
+        assert_eq!(hash, hex(&sha1::digest(path.as_bytes())[..10]));
     }
 
     #[test]

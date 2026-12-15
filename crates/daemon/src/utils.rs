@@ -187,6 +187,20 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Lowercase hex of `bytes`, two digits per byte: the one spelling every
+/// URL or filename boundary in the daemon writes.
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
 /// Percent-encodes `value` as a URL query component.
 ///
 /// RFC 3986 unreserved bytes pass through; everything else, including the `+`,

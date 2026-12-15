@@ -164,18 +164,6 @@ pub fn packetize(raw: &[u8]) -> Vec<u8> {
     packet
 }
 
-/// Lowercase hex of an `AudioSpecificConfig`.
-#[must_use]
-pub fn config_hex(asc: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::with_capacity(asc.len() * 2);
-    for byte in asc {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,10 +249,5 @@ mod tests {
         // 13-bit size 5 in the first 13 bits of the AU header.
         assert_eq!(&packet[2..4], &[0x00, 0x28]);
         assert_eq!(&packet[4..], &[1, 2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn config_hex_is_lowercase() {
-        assert_eq!(config_hex(&[0x11, 0x90]), "1190");
     }
 }

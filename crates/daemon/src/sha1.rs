@@ -4,8 +4,6 @@
 //! is not security-sensitive; it just has to match Node's `crypto.createHash`.
 //! Keeping it local avoids a dependency for one 40-byte digest.
 
-use std::fmt::Write;
-
 const INITIAL: [u32; 5] = [
     0x6745_2301,
     0xEFCD_AB89,
@@ -14,16 +12,8 @@ const INITIAL: [u32; 5] = [
     0xC3D2_E1F0,
 ];
 
-/// Hex-encoded SHA-1 of `input`, lowercase.
-pub fn hex(input: &[u8]) -> String {
-    let mut out = String::with_capacity(40);
-    for byte in digest(input) {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-/// Raw 20-byte SHA-1 digest of `input`.
+/// Raw 20-byte SHA-1 digest of `input`. Callers that need the hex spelling
+/// render it themselves (`utils::hex`).
 pub fn digest(input: &[u8]) -> [u8; 20] {
     let mut state = INITIAL;
     let bit_len = (input.len() as u64).wrapping_mul(8);
@@ -94,6 +84,10 @@ fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(input: &[u8]) -> String {
+        crate::utils::hex(&digest(input))
+    }
 
     #[test]
     fn matches_the_standard_vectors() {
