@@ -158,7 +158,7 @@ impl App {
             let result = auth::request_device_code(
                 &client,
                 crate::constants::TV_CLIENT_ID,
-                &device_id,
+                device_id,
                 crate::constants::TV_SCOPES,
             )
             .await;
@@ -262,7 +262,7 @@ impl App {
             let result = auth::poll_device_token(
                 &client,
                 crate::constants::TV_CLIENT_ID,
-                &device_id,
+                device_id,
                 &device_code,
             )
             .await;
@@ -548,7 +548,7 @@ impl App {
             let result = auth::refresh_tv_token(
                 &client,
                 crate::constants::TV_CLIENT_ID,
-                &device_id,
+                device_id,
                 &refresh,
             )
             .await;

@@ -12,7 +12,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 6; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 7; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -235,7 +235,7 @@ pub struct Channel {
 /// it as the 32-char lowercase hex string it used to be, and those still
 /// read, so an upgrade keeps the account (and its picture id) instead of
 /// discarding the whole config over one field's shape.
-fn de_opt_avatar_id<'de, D>(deserializer: D) -> Result<Option<u128>, D::Error>
+fn de_opt_u128_id<'de, D>(deserializer: D) -> Result<Option<u128>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -314,12 +314,32 @@ where
     deserializer.deserialize_option(AvatarId)
 }
 
+/// Writes an optional `u128` id: as the integer itself on the wire, as
+/// zero-padded hex in human-readable formats (the JSON config files
+/// existing installs already carry).
+#[allow(
+    clippy::ref_option,
+    reason = "serde's serialize_with passes &Option<T> by convention"
+)]
+fn ser_opt_u128_id<S>(id: &Option<u128>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match id {
+        Some(id) if serializer.is_human_readable() => {
+            serializer.serialize_some(&format!("{id:032x}"))
+        }
+        Some(id) => serializer.serialize_some(id),
+        None => serializer.serialize_none(),
+    }
+}
+
 /// Who this daemon is acting as, cached from the token.
 ///
 /// Not a credential: the token itself is in `auth.json` and is authoritative.
 /// The id is here because a few queries need the authenticated user's id, and
 /// reading it out of the token would be a request.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub login: String,
@@ -327,37 +347,12 @@ pub struct Account {
     /// The avatar cache content id, resolved at enrollment; `None` until
     /// the account's picture has been fetched (or after an upgrade whose
     /// older files never recorded one).
-    #[serde(default, deserialize_with = "de_opt_avatar_id")]
+    #[serde(
+        default,
+        deserialize_with = "de_opt_u128_id",
+        serialize_with = "ser_opt_u128_id"
+    )]
     pub avatar: Option<u128>,
-}
-
-/// Manual because the avatar id's JSON form is a hex string while its
-/// wire form is the `u128` itself: human-readable serializers (the JSON
-/// config files) get the string existing files already carry, the
-/// postcard wire gets the integer.
-impl Serialize for Account {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct as _;
-
-        let human_readable = serializer.is_human_readable();
-        let mut state = serializer.serialize_struct("Account", 3)?;
-        state.serialize_field("login", &self.login)?;
-        state.serialize_field("userId", &self.user_id)?;
-        match self.avatar {
-            Some(id) if human_readable => {
-                state.serialize_field("avatar", &format!("{id:032x}"))?;
-            }
-            // The wire form is the `Option<u128>` itself (discriminant
-            // included); the human-readable `None` is a plain null.
-            _ => {
-                state.serialize_field("avatar", &self.avatar)?;
-            }
-        }
-        state.end()
-    }
 }
 
 /// Where a TV device-flow login currently stands. This is state, not a
@@ -479,7 +474,12 @@ pub struct Config {
     pub network: Network,
     /// One stable device id per install, sent as `X-Device-Id` on authed
     /// points/playback requests. Generated on first load when absent.
-    pub device_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_opt_u128_id",
+        serialize_with = "ser_opt_u128_id"
+    )]
+    pub device_id: Option<u128>,
     /// Watch-streak attempts and redeemed claim ids (see
     /// [`WatchpointsState`]).
     pub watchpoints: WatchpointsState,

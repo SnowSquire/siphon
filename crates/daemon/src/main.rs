@@ -463,7 +463,7 @@ async fn resolve_record_variants(
         client,
         cfg.client_id.as_deref(),
         auth_token,
-        "",
+        None,
         login,
         cfg.low_latency,
     )
@@ -501,7 +501,7 @@ async fn resolve_record_variants(
                     client,
                     cfg.client_id.as_deref(),
                     auth_token,
-                    "",
+                    None,
                     login,
                     cfg.low_latency,
                 )
@@ -659,7 +659,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         Rc::clone(&downloader_metrics),
         RegistryOptions {
             client_id: cfg.client_id.clone(),
-            device_id: config.device_id.clone(),
+            device_id: config.device_id,
             low_latency: cfg.low_latency,
             recording: RegistryRecording {
                 output: args

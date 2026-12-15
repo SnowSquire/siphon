@@ -165,9 +165,16 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
         record_dual_format: raw.record_dual_format.unwrap_or(false),
         account: raw.account,
         network: raw.network.unwrap_or_default(),
+        // The persisted form is the legacy hex string (see RawConfig);
+        // anything unparseable mints a fresh id rather than failing the
+        // whole config over one field.
         device_id: Some(
             raw.device_id
-                .filter(|id| !id.trim().is_empty())
+                .as_deref()
+                .and_then(|id| {
+                    let trimmed = id.trim();
+                    u128::from_str_radix(trimmed.strip_prefix("0x").unwrap_or(trimmed), 16).ok()
+                })
                 .unwrap_or_else(generate_device_id),
         ),
         watchpoints: raw.watchpoints.unwrap_or_default(),
@@ -183,14 +190,14 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
 }
 
 /// A fresh stable device id for `X-Device-Id`: time-and-pid mixed into
-/// 128 bits of hex. Generated once per install (then stored); uniqueness
+/// 128 bits. Generated once per install (then stored); uniqueness
 /// across installs only needs to be overwhelmingly likely, not proven.
-pub fn generate_device_id() -> String {
+/// Rendered as zero-padded hex only at the header boundary.
+pub fn generate_device_id() -> u128 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let mixed = nanos ^ (u128::from(std::process::id()) << 64) ^ (nanos >> 64);
-    format!("{mixed:032x}")
+    nanos ^ (u128::from(std::process::id()) << 64) ^ (nanos >> 64)
 }
 
 /// Writes the config atomically enough for this app: one async write on the
@@ -348,14 +355,14 @@ mod tests {
         let path = scratch_path("device-id");
         std::fs::write(&path, r#"{"version":6,"channels":[]}"#).unwrap();
         let first = load(&path);
-        let generated = first.device_id.clone().expect("device id generated");
-        assert_eq!(generated.len(), 32);
+        let generated = first.device_id.expect("device id generated");
+        assert_ne!(generated, 0);
         // Saving stores it explicitly; the next load keeps the same id
         // instead of minting a new one per start.
         compio::runtime::Runtime::new().unwrap().block_on(async {
             save(&first, &path).await.unwrap();
         });
-        assert_eq!(load(&path).device_id.as_deref(), Some(generated.as_str()));
+        assert_eq!(load(&path).device_id, Some(generated));
         std::fs::remove_file(&path).ok();
     }
 

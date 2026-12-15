@@ -329,7 +329,7 @@ async fn post_form(
     client: &crate::http::Client,
     url: &str,
     fields: &[(&str, &str)],
-    device_id: &str,
+    device_id: u128,
 ) -> Result<(u16, sonic_rs::Value), String> {
     let mut body = String::new();
     for (index, (key, value)) in fields.iter().enumerate() {
@@ -340,9 +340,10 @@ async fn post_form(
         body.push('=');
         body.push_str(&crate::hermes::percent_encode(value));
     }
+    let device_header = format!("{device_id:032x}");
     let headers: [(&str, &str); 3] = [
         ("Client-ID", crate::constants::TV_CLIENT_ID),
-        ("X-Device-Id", device_id),
+        ("X-Device-Id", &device_header),
         ("User-Agent", DEVICE_USER_AGENT),
     ];
     let mut response = crate::http::timeout(
@@ -410,7 +411,7 @@ fn poll_error(status: u16, value: &sonic_rs::Value) -> LoginPollError {
 pub async fn request_device_code(
     client: &crate::http::Client,
     client_id: &str,
-    device_id: &str,
+    device_id: u128,
     scopes: &str,
 ) -> Result<DeviceCodeGrant, String> {
     use sonic_rs::JsonValueTrait as _;
@@ -454,7 +455,7 @@ pub async fn request_device_code(
 pub async fn poll_device_token(
     client: &crate::http::Client,
     client_id: &str,
-    device_id: &str,
+    device_id: u128,
     device_code: &str,
 ) -> Result<TokenGrant, LoginPollError> {
     let fields: Vec<(&str, &str)> = vec![
@@ -482,7 +483,7 @@ pub async fn poll_device_token(
 pub async fn refresh_tv_token(
     client: &crate::http::Client,
     client_id: &str,
-    device_id: &str,
+    device_id: u128,
     refresh_token: &str,
 ) -> Result<TokenGrant, String> {
     let fields: Vec<(&str, &str)> = vec![

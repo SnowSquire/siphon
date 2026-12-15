@@ -83,7 +83,7 @@ pub struct Watchpoints {
     claim_channels: HashSet<u64>,
     claim_in_flight: HashSet<String>,
     context_in_flight: HashSet<u64>,
-    session_id: String,
+    session_id: Option<u128>,
     last_streak_read_ms: i64,
     next_cycle: Instant,
 }
@@ -99,7 +99,7 @@ impl Default for Watchpoints {
             claim_channels: HashSet::new(),
             claim_in_flight: HashSet::new(),
             context_in_flight: HashSet::new(),
-            session_id: String::new(),
+            session_id: None,
             last_streak_read_ms: 0,
             next_cycle: Instant::now() + Duration::from_secs(20),
         }
@@ -237,17 +237,19 @@ fn record_event(attempt: &mut StreakAttempt, broadcast_id: u64, now_ms: i64) -> 
 async fn post_authed(
     client: &Client,
     access_token: &str,
-    device_id: &str,
-    session_id: &str,
+    device_id: u128,
+    session_id: u128,
     body: &Value,
 ) -> Result<(u16, Value), String> {
     let authorization = format!("OAuth {access_token}");
+    let device_header = format!("{device_id:032x}");
+    let session_header = format!("{session_id:032x}");
     let headers: [(&str, &str); 5] = [
         ("Client-Id", constants::TV_CLIENT_ID),
         ("Authorization", authorization.as_str()),
-        ("X-Device-Id", device_id),
+        ("X-Device-Id", &device_header),
         ("User-Agent", TV_USER_AGENT),
-        ("Client-Session-Id", session_id),
+        ("Client-Session-Id", &session_header),
     ];
     let bytes = sonic_rs::to_vec(body).map_err(|error| error.to_string())?;
     let mut response = crate::http::timeout(
@@ -322,8 +324,8 @@ fn parse_streak_rows(rows: &Value) -> Vec<StreakListRow> {
 async fn fetch_streaks(
     client: &Client,
     access: &str,
-    device_id: &str,
-    session_id: &str,
+    device_id: u128,
+    session_id: u128,
 ) -> Result<StreaksData, String> {
     let mut lists = Vec::with_capacity(2);
     for filter in ["ALL", "NEEDS_PROGRESS"] {
@@ -362,8 +364,8 @@ struct HeartbeatInput {
 async fn send_minute_watched(
     client: &Client,
     access: &str,
-    device_id: &str,
-    session_id: &str,
+    device_id: u128,
+    session_id: u128,
     event: &HeartbeatInput,
 ) -> Result<u16, String> {
     let payload = json!([{
@@ -415,8 +417,8 @@ async fn send_minute_watched(
 async fn fetch_points_context(
     client: &Client,
     access: &str,
-    device_id: &str,
-    session_id: &str,
+    device_id: u128,
+    session_id: u128,
     channel_login: &str,
 ) -> Result<PointsContext, String> {
     let body = json!({
@@ -441,8 +443,8 @@ async fn fetch_points_context(
 async fn claim_community_points(
     client: &Client,
     access: &str,
-    device_id: &str,
-    session_id: &str,
+    device_id: u128,
+    session_id: u128,
     claim_id: &str,
 ) -> Result<ClaimOutcome, String> {
     let body = json!({
@@ -484,37 +486,32 @@ impl App {
 
     /// The stable per-install device id, generated (and queued for
     /// saving) on first use after a config that predates one.
-    pub(crate) fn ensure_device_id(&mut self) -> String {
-        if self
-            .config
-            .device_id
-            .as_ref()
-            .is_none_or(|id| id.trim().is_empty())
-        {
+    pub(crate) fn ensure_device_id(&mut self) -> u128 {
+        if self.config.device_id.is_none() {
             self.config.device_id = Some(crate::config::generate_device_id());
             self.queue_save();
         }
-        let device_id = self.config.device_id.clone().unwrap_or_default();
-        if !device_id.is_empty() {
-            self.registry.set_device_id(device_id.clone());
+        let device_id = self.config.device_id.unwrap_or_default();
+        if device_id != 0 {
+            self.registry.set_device_id(device_id);
         }
         device_id
     }
 
     /// The per-install client session id, generated on first use.
-    fn ensure_session_id(&mut self) -> String {
-        if self.watchpoints.session_id.is_empty() {
+    fn ensure_session_id(&mut self) -> u128 {
+        if self.watchpoints.session_id.is_none() {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_nanos());
-            self.watchpoints.session_id = format!("{nanos:032x}");
+            self.watchpoints.session_id = Some(nanos);
         }
-        self.watchpoints.session_id.clone()
+        self.watchpoints.session_id.unwrap_or_default()
     }
 
     /// Credentials snapshot for one job: access token, device id and
     /// session id, cloned off the app so the job owns them.
-    fn authed_parts(&mut self) -> Option<(String, String, String)> {
+    fn authed_parts(&mut self) -> Option<(String, u128, u128)> {
         if !self.watchpoints_ready() {
             return None;
         }
@@ -754,7 +751,7 @@ impl App {
         };
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let result = fetch_streaks(&client, &access, &device_id, &session_id).await;
+            let result = fetch_streaks(&client, &access, device_id, session_id).await;
             JobDone::StreaksFetched(result)
         });
     }
@@ -773,7 +770,7 @@ impl App {
             user_id: event.user_id.clone(),
         };
         self.spawn_job(async move {
-            let ok = send_minute_watched(&client, &access, &device_id, &session_id, &input)
+            let ok = send_minute_watched(&client, &access, device_id, session_id, &input)
                 .await
                 .inspect_err(|error| {
                     tracing::info!(
@@ -891,7 +888,7 @@ impl App {
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
             let result =
-                fetch_points_context(&client, &access, &device_id, &session_id, &login).await;
+                fetch_points_context(&client, &access, device_id, session_id, &login).await;
             JobDone::PointsContextFetched(channel_id, result)
         });
     }
@@ -950,7 +947,7 @@ impl App {
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
             let result =
-                claim_community_points(&client, &access, &device_id, &session_id, &claim_id).await;
+                claim_community_points(&client, &access, device_id, session_id, &claim_id).await;
             JobDone::ClaimFinished(channel_id, Some(claim_id), result)
         });
     }

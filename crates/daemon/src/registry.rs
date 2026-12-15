@@ -92,7 +92,7 @@ pub struct Options {
     /// The stable per-install device id for playback requests. No auth
     /// token lives here: playback rides the TV access token the app
     /// loop pushes in via `set_playback_auth`, or stays anonymous.
-    pub device_id: Option<String>,
+    pub device_id: Option<u128>,
     pub low_latency: bool,
     /// Recording settings at startup. The live values are on the registry,
     /// because the UI can change them while the daemon runs.
@@ -134,7 +134,7 @@ pub struct Registry {
     /// the app loop on enrollment/refresh/logout. `None` is anonymous.
     playback_token: RefCell<Option<String>>,
     /// The stable per-install device id for playback requests.
-    playback_device_id: RefCell<Option<String>>,
+    playback_device_id: RefCell<Option<u128>>,
     low_latency: bool,
     notify: Option<Notifier>,
     keep_runs: bool,
@@ -521,28 +521,32 @@ impl Registry {
     }
 
     /// Pushes the stable per-install device id once one exists.
-    pub fn set_device_id(&self, device_id: String) {
+    pub fn set_device_id(&self, device_id: u128) {
         *self.playback_device_id.borrow_mut() = Some(device_id);
     }
 
     /// The `(client_id, auth_token, device_id)` one playback resolve
     /// should present right now.
-    fn playback_auth(&self) -> (String, Option<String>, String) {
-        let device_id = self.playback_device_id.borrow().clone().unwrap_or_default();
-        match self.playback_token.borrow().clone() {
-            Some(token) => (
-                crate::constants::TV_CLIENT_ID.to_owned(),
-                Some(token),
-                device_id,
-            ),
-            None => (
-                self.client_id
-                    .clone()
-                    .unwrap_or_else(|| crate::constants::DEFAULT_CLIENT_ID.to_owned()),
-                None,
-                device_id,
-            ),
-        }
+    fn playback_auth(&self) -> (String, Option<String>, Option<u128>) {
+        let device_id = *self.playback_device_id.borrow();
+        self.playback_token.borrow().clone().map_or_else(
+            || {
+                (
+                    self.client_id
+                        .clone()
+                        .unwrap_or_else(|| crate::constants::DEFAULT_CLIENT_ID.to_owned()),
+                    None,
+                    device_id,
+                )
+            },
+            |token| {
+                (
+                    crate::constants::TV_CLIENT_ID.to_owned(),
+                    Some(token),
+                    device_id,
+                )
+            },
+        )
     }
 
     /// Test-only: the next pipeline spawned reads from `source` instead of the
@@ -795,7 +799,7 @@ impl Registry {
             &self.client,
             Some(client_id.as_str()),
             auth_token.as_deref(),
-            &device_id,
+            device_id,
             login,
             self.low_latency,
         )
