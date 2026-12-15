@@ -194,19 +194,27 @@ End to end on this box (ADL-N iGPU): a real Twitch 60 fps stream at 720p60
 (300 frames per 5 s), 0 late, 0 seek-dropped, 0 producer drops, audio at
 realtime with underruns confined to startup. A generated 1920x1080@60 mock
 fixture (120×2 s TS segments through `servermock`) reaches the same steady
-state at release speed — ~60 fps of puts, audio at the nominal packet rate,
-0 late / seek-dropped / producer / feed / sample drops in steady windows,
-presented tracking puts at ~60/s, underruns frozen after the startup
-burst. One residual remains measured on this box: a startup stall (a
-~10 s decode-thread block during the initial burst in some runs;
-underruns spike then freeze). The presented gap that preceded the slot
-queue was put bursts landing between draws and overwriting the
-one-deep slot unseen (measured: ~15–25 presented/s against 60 puts/s;
-attempts were only the draws where slot pts had changed). The slot is
-now a bounded queue the renderer pops one frame per draw, which
-absorbed the bursts and brought presented to parity with puts; wider
-spacing sleeps on the decode thread were tried first and only traded
-presented rate against audio starvation.
+state at release speed — verified over a full 240 s fixture runway:
+12227 puts vs 12224 presented (gap ≤5, the mapped frame in flight),
+0 late / seek-dropped / feed / sample drops, underruns frozen at
+their startup value (4) for the whole broadcast. Getting there took
+three more fixes beyond the slot queue. The presented gap that
+preceded the queue was put bursts landing between draws and
+overwriting the one-deep slot unseen (measured: ~15–25 presented/s
+against 60 puts/s). Slot eviction at segment bursts (gap 5528 by
+run end) and a ~123 draws/s composite churn traced to two places:
+puts raced in bursts because the bound-wait throttle either slept
+the decode thread (starving the audio it waited for, underruns past
+100; a covered wait once slept ~10 s realtime toward a far-ahead
+frame) or escaped into early puts that evicted queued frames; and
+every present returned the inner wgpu renderer's `Skipped` outcome,
+which asks zgui for an immediate retry frame — doubling draw and
+composite work on the shared iGPU. Admission deferral (below), a
+timed flush, and returning `Presented` on chain success brought
+presented to parity; the lane-open supply freeze (producer pause
+closing its registration, scheduler parking and clearing its
+window, ~15–20 s gaps with underruns in the hundreds) is fixed by
+the pause drain-drop in `notes/riffle.md`.
 What it took, beyond the path
 above:
 
@@ -233,11 +241,21 @@ above:
   pauses across a seek) instead of at thread start: an empty ring waiting
   on the lane open counted as underruns, dozens before the first packet.
 - Decoded frames queue pending and flush to the slot as the audio clock
-  reaches them (one per packet, waiting at a 16-frame bound for the
-  surface pool): putting frames as decoded presents each producer batch
+  reaches them: putting frames as decoded presents each producer batch
   seconds early, then freezes — measured as slot pts frozen for seconds,
-  then jumping ~10 s. Sleeping the decode thread to pace puts was tried
-  and rejected: it stalls the audio decoding the clock runs on.
+  then jumping ~10 s. The throttle is now at packet admission, not a
+  sleep: past `DEFER_BOUND` (16) held frames the loop defers compressed
+  video packets (no surfaces pinned) and decodes audio first — FIFO on
+  one thread starved the ring whenever a burst arrived video-first —
+  draining deferred packets FIFO before the inbox below the bound
+  (once any packet is held, all later video queues behind it: decoding
+  a later packet first loses its references, measured as h264 POC
+  errors). Flush puts every clock-due frame, with a 4 ms timed flush
+  when the inbox is empty: packet-arrival pacing alone caps puts at
+  the audio packet rate (~47/s), and the backlog then ages into late
+  drops (measured: late storm past 1000 after the open freeze).
+  Sleeping the decode thread to pace puts was tried and rejected: it
+  stalls the audio decoding the clock runs on.
 - The feed into the decoder queues and drains with backpressure instead
   of dropping on a full channel (and the client's media queue awaits
   space instead of `try_send`): the lane-open burst overflowed both and
@@ -248,6 +266,10 @@ above:
   frames never map new video (~4 presented frames/s at the 250 ms tick).
   An animation-frame registration chain was tried and removed — it
   engaged the present pacer's hold and lowered presented rate.
+  `present()` must also return `Presented` when the libplacebo chain
+  succeeds: passing the inner wgpu renderer's `Skipped` outcome through
+  asks zgui for an immediate retry frame, doubling draws (~123/s on a
+  16 ms tick) and GPU composite work on the shared iGPU.
 - The slot is a bounded queue (40) the renderer pops one frame per
   draw, not one-deep latest-wins: bursts absorbed there instead of
   overwriting unseen frames between draws (presented ≈ puts at 60/s

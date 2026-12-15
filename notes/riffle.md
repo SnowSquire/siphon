@@ -212,12 +212,18 @@ timestamp of the last access unit handed to the carrier, with the container's
 clock mapped onto the playlist's by a per-track offset taken from the first
 access unit seen. The producer checks the rule before every access unit, and when
 it fails there is no queue to fill: the rest of the segment is dropped and the
-lane's consumer registration is **torn down**, so the scheduler stops dispatching
-and no spool slot is pinned by a lane that is not reading. It waits on a
-computed deadline (capped at 500 ms, so a `StreamUpdate` is noticed) and then
-registers again — with the retained window, because a lane that was paused is
-behind by construction. Access units it already sent are recognized and skipped,
-so the replay neither duplicates nor counts as loss.
+lane pauses **without** tearing its registration down — incoming segment
+messages are drained and dropped while paused (Init/discontinuity still
+apply), so the scheduler never sees an empty reader set mid-pause. (Closing
+the registration instead let the scheduler park and clear its window on
+every pause, and each resume restarted from the edge with a pts gap and
+seconds of fetch latency: measured ~15–20 s supply freezes at lane open.)
+It waits on a computed deadline (capped at 500 ms, so a `StreamUpdate` is
+noticed), then re-registers with the retained window — the new
+registration is adopted before the old one closes, for the same reason —
+because a lane that was paused is behind by construction. Access units it
+already sent are recognized and skipped, so the replay neither duplicates
+nor counts as loss.
 
 That is why `LaneState::Paused` is real now: it is a lane whose producer has
 pushed the whole buffer and is waiting, which is exactly `buffered_ahead_ms >=
