@@ -183,7 +183,9 @@
           # The Windows payload links libplacebo's archive into the executable:
           # no DLL beside it, and the payload is two files. The LGPL material for
           # that is the source and this flake (README.md).
-          msvc = callPackage ./nix/msvc.nix { };
+          # The project baseline is x86-64-v3 (AVX2/FMA era): the default
+          # payload is built for it, matching the Linux derivation.
+          msvc = callPackage ./nix/msvc.nix { cpu = "x86_64-v3"; };
           windows = callPackage ./nix/windows.nix { inherit msvc; };
 
           # One machine's tuning: every C and Rust translation unit built for

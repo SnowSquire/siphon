@@ -221,6 +221,14 @@ RESULTS:
   Per-hop live cost is ~0.2 s against a 4 s hop — seamless with 20×
   margin. Component baseline (262144-point FFT): ~20 ms/call, the
   dominant cost; decimation quarters the number of such FFTs.
+  SIMD note: the project baseline is now x86-64-v3 in every build
+  path (Nix defaults + repo `.cargo/config.toml`), worth ~28% on the
+  FFT (14.4 ms vs ~20 ms per 262144-point transform, FMA contraction
+  in the butterflies). A split-re/im (SoA) FFT rewrite was tried and
+  reverted: with strided or sequential twiddles LLVM still would not
+  pack the butterfly loop (measured scalar, slower), so packed-SIMD
+  FFT remains future work requiring explicit intrinsics or a
+  Stockham formulation — not needed at 23× realtime.
 - Bug found by the all-pairs run: `correlation_from_spectrum` had
   the lag range backwards for unequal-length signals
   (`[-(b_len-1), a_len-1]` instead of `[-(a_len-1), b_len-1]`), so

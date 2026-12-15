@@ -64,6 +64,12 @@ let
     env = {
       # `build.rs` downloads Chillax unless this names a copy (see nix/sources.nix).
       SIPHON_CHILLAX_TTF = sources.chillaxTtf;
+      # The project baseline is x86-64-v3 (AVX2/FMA era), matching the
+      # Windows payload's `cpu` choice in msvc.nix and the repo's
+      # .cargo/config.toml for local builds.
+      RUSTFLAGS = "-C target-cpu=x86-64-v3";
+      CFLAGS = "-march=x86-64-v3";
+      CXXFLAGS = "-march=x86-64-v3";
     };
   };
 

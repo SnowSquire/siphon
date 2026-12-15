@@ -1,0 +1,10 @@
+# The project baseline is x86-64-v3 (AVX2/FMA/BMI era): local builds
+# target it so autovectorization matches the shipped Nix payloads
+# (nix/msvc.nix `cpu = "x86_64-v3"`, nix/linux.nix RUSTFLAGS). Machines
+# older than Haswell/Zen 1 will SIGILL on these binaries — that is the
+# accepted baseline. This applies to the host target; the Windows
+# cross target's rustflags live in ~/.cargo/config.toml (xwin splat
+# paths) and take precedence there, and the Nix Windows build sets
+# RUSTFLAGS itself.
+[build]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
