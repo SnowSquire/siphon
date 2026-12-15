@@ -160,6 +160,7 @@
               inherit
                 self
                 version
+                ffmpegLgpl
                 cargoHashes
                 cargoSrc
                 craneLib
@@ -179,6 +180,30 @@
           # installer consumes the Windows payload, so that is one binding too.
           # Both Rust packages return `{ package, clippy }`: the lint shares the
           # dependency artifacts, so it does not recompile them.
+          # The FFmpeg the UI's video path links: nixpkgs' headless build
+          # with its default GPL licensing switched off, which is what keeps
+          # the distribution LGPL (`notes/video-decode.md`). Every
+          # GPL-gated component (x264/x265, the DVD tools, ...) follows
+          # `withGPL` off with it. The cuda/nvcodec cluster is NVENC/NVDEC
+          # and the Vulkan pieces are FFmpeg's own Vulkan hwaccel; this
+          # build uses neither (VA-API on Linux), so they stay off too.
+          # Clang throughout, like the rest of the tree's C (bindgen's
+          # libclang here, clang-cl on Windows) — one compiler's headers
+          # and diagnostics instead of GCC's alongside them.
+          ffmpegLgpl = pkgs.ffmpeg-headless.override {
+            stdenv = pkgs.clangStdenv;
+            withGPL = false;
+            withVersion3 = false;
+            withUnfree = false;
+            withCuda = false;
+            withNvcodec = false;
+            withNvdec = false;
+            withNvenc = false;
+            withCuvid = false;
+            withVulkan = false;
+            withDav1d = false;
+          };
+
           linux = callPackage ./nix/linux.nix { };
           # The Windows payload links libplacebo's archive into the executable:
           # no DLL beside it, and the payload is two files. The LGPL material for

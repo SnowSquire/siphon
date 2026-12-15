@@ -14,6 +14,7 @@
   clang,
   symlinkJoin,
   libplacebo,
+  ffmpegLgpl,
   vulkan-headers,
   libxkbcommon,
   fontconfig,
@@ -38,6 +39,10 @@ let
 
   buildInputs = [
     libplacebo
+    # The UI's video path (`notes/video-decode.md`): libavcodec/libavutil/
+    # libswresample headers for the bindings and the shared libraries to
+    # link. LGPL only — see `ffmpegLgpl` in the flake.
+    ffmpegLgpl
     vulkan-headers
     # zgui's text stack resolves system fonts through fontconfig, and the
     # Wayland driver needs xkbcommon. wgpu is only a build-time dependency of
@@ -59,7 +64,11 @@ let
     inherit nativeBuildInputs buildInputs;
 
     cargoVendorDir = cargoLib.vendorDeps;
-    cargoExtraArgs = "--locked";
+    # `video` is the UI's decode path, on for this derivation (and the
+    # clippy check on the same artifacts) and off everywhere else: the
+    # Windows build has no FFmpeg yet, and a plain `cargo` build on a box
+    # without the headers compiles the stub instead of failing.
+    cargoExtraArgs = "--locked --features siphon-ui/video";
 
     env = {
       # `build.rs` downloads Chillax unless this names a copy (see nix/sources.nix).
