@@ -1645,17 +1645,13 @@ const fn mock_dvr_url(_: &Variant) -> Option<String> {
     None
 }
 
-/// `(login, quality)` collapsed to one gate key, so no string is allocated.
-fn gate_key(login: &str, quality: Option<&QualityRef>) -> u64 {
-    let login = xxhash_rust::xxh3::xxh3_64(login.as_bytes());
-    let quality = match quality {
-        None => 0,
-        Some(QualityRef::Exact(text)) => xxhash_rust::xxh3::xxh3_64(text.as_bytes()),
-        Some(QualityRef::Height(height)) => {
-            xxhash_rust::xxh3::xxh3_64(&height.get().to_le_bytes()) ^ 0x517c_c1b7_2722_0a95
-        }
-    };
-    login ^ quality.rotate_left(32)
+/// One gate key: the `(login, quality)` pair itself. Resolution is rare,
+/// so the owned key beats a hash the gate would have to trust never to
+/// collide two different resolutions into one another.
+type GateKey = (String, Option<QualityRef>);
+
+fn gate_key(login: &str, quality: Option<&QualityRef>) -> GateKey {
+    (login.to_owned(), quality.cloned())
 }
 
 /// One async mutex per key, without three dependency crates.
@@ -1665,13 +1661,13 @@ fn gate_key(login: &str, quality: Option<&QualityRef>) -> u64 {
 /// happens at most twice per resolution.
 #[derive(Default)]
 struct Gate {
-    busy: RefCell<HashSet<u64>>,
+    busy: RefCell<HashSet<GateKey>>,
     waiters: RefCell<Vec<Waker>>,
 }
 
 struct GateGuard<'a> {
     gate: &'a Gate,
-    key: u64,
+    key: GateKey,
 }
 
 impl Drop for GateGuard<'_> {
@@ -1684,9 +1680,12 @@ impl Drop for GateGuard<'_> {
 }
 
 impl Gate {
-    async fn acquire(&self, key: u64) -> GateGuard<'_> {
+    async fn acquire(&self, key: GateKey) -> GateGuard<'_> {
         loop {
-            if self.busy.borrow_mut().insert(key) {
+            // Check-then-insert with no `.await` between: one reactor
+            // thread, so nothing can take the key in between.
+            if !self.busy.borrow().contains(&key) {
+                self.busy.borrow_mut().insert(key.clone());
                 return GateGuard { gate: self, key };
             }
             poll_fn(|context| {
@@ -1862,12 +1861,12 @@ mod tests {
     fn the_gate_serializes_the_same_key_only() {
         let gate = Gate::default();
         run(async {
-            let first = gate.acquire(1).await;
-            let other = gate.acquire(2).await;
+            let first = gate.acquire(gate_key("sunnys", None)).await;
+            let other = gate.acquire(gate_key("shroud", None)).await;
             drop(other);
 
             // The same key must wait until the first guard is dropped.
-            let wait = gate.acquire(1);
+            let wait = gate.acquire(gate_key("sunnys", None));
             let timeout = compio::time::sleep(Duration::from_millis(20));
             pin_mut!(wait, timeout);
             assert!(
@@ -1876,7 +1875,7 @@ mod tests {
             );
 
             drop(first);
-            let second = gate.acquire(1).await;
+            let second = gate.acquire(gate_key("sunnys", None)).await;
             drop(second);
         });
     }

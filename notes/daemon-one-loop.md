@@ -67,8 +67,9 @@ a separate snapshot-only structure.
   a recorder that ended — is a `registry::Job` queued on the loop's existing job
   channel; the loop applies it. There is no `watch_finished` task and no
   finished-recordings channel any more: the disk watcher queues the job itself.
-- The gate (one async mutex per key) is keyed by `xxh3(login) ^ xxh3(quality)`,
-  so no string is allocated per resolve.
+- The gate (one async mutex per key) is keyed by the `(login, quality)` pair
+  itself: resolution is rare, so the owned key beats a hash that could collide
+  two resolutions into one another.
 - `StreamRuntime.recording` is `RefCell<Option<Recorder { disk, metrics }>>`, so
   "recording but no metrics" is unrepresentable.
 
