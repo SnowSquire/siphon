@@ -1160,7 +1160,14 @@ impl Registry {
         }
         let listed = withheld
             .iter()
-            .map(|entry| format!("{} ({} [{}])", entry.id, entry.resolution, entry.reasons))
+            .map(|entry| {
+                format!(
+                    "{} ({} [{}])",
+                    entry.id,
+                    entry.resolution_label(),
+                    entry.reasons
+                )
+            })
             .collect::<Vec<_>>()
             .join("; ");
         let message = format!(
@@ -1985,7 +1992,10 @@ mod tests {
                     Rc::get_mut(data).expect("seeded").unavailable = vec![Unavailable {
                         id: "1440p60".to_owned(),
                         groups: "landscape".to_owned(),
-                        resolution: "2560x1440".to_owned(),
+                        resolution: Some((
+                            std::num::NonZeroU16::new(2560).expect("width"),
+                            std::num::NonZeroU16::new(1440).expect("height"),
+                        )),
                         reasons: "FR_EXAMPLE".to_owned(),
                     }];
                 }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 
 use siphon_shared::riffle::QualityRef;
@@ -24,8 +25,18 @@ use crate::utils::random_id;
 pub struct Unavailable {
     pub id: String,
     pub groups: String,
-    pub resolution: String,
+    /// Parsed once, at the boundary: `None` is an audio-only rendition
+    /// (or a resolution Twitch did not send in `WxH` form).
+    pub resolution: Option<(NonZeroU16, NonZeroU16)>,
     pub reasons: String,
+}
+
+fn parse_resolution(text: &str) -> Option<(NonZeroU16, NonZeroU16)> {
+    let (width, height) = text.split_once('x')?;
+    Some((
+        NonZeroU16::new(width.parse().ok()?)?,
+        NonZeroU16::new(height.parse().ok()?)?,
+    ))
 }
 
 impl Unavailable {
@@ -34,7 +45,15 @@ impl Unavailable {
     /// endpoint returns only when asked for. A withheld *video* variant means
     /// the request did not ask for something it could have had.
     pub fn is_audio(&self) -> bool {
-        self.resolution.is_empty() || self.id == "ertmpaudio1" || self.id == "audio_only"
+        self.resolution.is_none() || self.id == "ertmpaudio1"
+    }
+
+    /// The `WxH` spelling for logs; empty when there is no resolution.
+    #[must_use]
+    pub fn resolution_label(&self) -> String {
+        self.resolution.map_or_else(String::new, |(width, height)| {
+            format!("{}x{}", width.get(), height.get())
+        })
     }
 }
 
@@ -96,7 +115,7 @@ pub fn unavailable_media(master: &str) -> Vec<Unavailable> {
             Some(Unavailable {
                 id,
                 groups: text("IVS-GROUPS"),
-                resolution: text("RESOLUTION"),
+                resolution: parse_resolution(&text("RESOLUTION")),
                 reasons,
             })
         })
@@ -124,7 +143,10 @@ pub fn log_unavailable_media(master: &str, source: &str) {
         .map(|entry| {
             format!(
                 "{} ({} [{}] groups={})",
-                entry.id, entry.resolution, entry.reasons, entry.groups
+                entry.id,
+                entry.resolution_label(),
+                entry.reasons,
+                entry.groups
             )
         })
         .collect::<Vec<_>>()
@@ -143,11 +165,6 @@ pub fn log_unavailable_media(master: &str, source: &str) {
 /// the same resolution) never qualify — losing those is not losing quality.
 #[must_use]
 pub fn withheld_above<'a>(unavailable: &'a [Unavailable], best: &Variant) -> Vec<&'a Unavailable> {
-    fn pixels(resolution: &str) -> Option<u64> {
-        let (width, height) = resolution.split_once('x')?;
-        Some(width.parse::<u64>().ok()? * height.parse::<u64>().ok()?)
-    }
-
     let Some((width, height)) = best.res else {
         return Vec::new();
     };
@@ -155,7 +172,11 @@ pub fn withheld_above<'a>(unavailable: &'a [Unavailable], best: &Variant) -> Vec
     unavailable
         .iter()
         .filter(|entry| !entry.is_audio())
-        .filter(|entry| pixels(&entry.resolution).is_some_and(|px| px > best_pixels))
+        .filter(|entry| {
+            entry.resolution.is_some_and(|(width, height)| {
+                u64::from(width.get()) * u64::from(height.get()) > best_pixels
+            })
+        })
         .collect()
 }
 
@@ -314,10 +335,7 @@ pub enum Codec {
     Aac,
 }
 
-fn parse_kind(
-    variant_id: &str,
-    res: Option<(std::num::NonZeroU16, std::num::NonZeroU16)>,
-) -> VariantKind {
+fn parse_kind(variant_id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> VariantKind {
     // `RESOLUTION` is the only stable signal: Twitch names a portrait source by
     // its long edge in the live master ("1920p" at 1080x1920) and by its short
     // edge with a suffix in the archive ("1080p-portrait"), so the id alone
@@ -382,13 +400,13 @@ fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
 #[allow(dead_code)]
 #[derive(Clone)]
 pub struct Variant {
-    pub score: Option<std::num::NonZeroU16>,
+    pub score: Option<NonZeroU16>,
     pub url: Box<str>,
     pub id: Box<str>,
     pub kind: VariantKind,
     pub codec: Option<Codec>,
-    pub res: Option<(std::num::NonZeroU16, std::num::NonZeroU16)>,
-    pub frame_rate: Option<std::num::NonZeroU16>,
+    pub res: Option<(NonZeroU16, NonZeroU16)>,
+    pub frame_rate: Option<NonZeroU16>,
 }
 
 /// The highest-`SCORE` variant, which is what a recording takes when no id is
@@ -398,7 +416,7 @@ pub struct Variant {
 pub fn best_variant(variants: &[Variant]) -> Option<&Variant> {
     variants
         .iter()
-        .max_by_key(|variant| variant.score.map_or(0, std::num::NonZeroU16::get))
+        .max_by_key(|variant| variant.score.map_or(0, NonZeroU16::get))
 }
 
 /// The best variant at or below `height` pixels: the tallest such variant,
@@ -408,7 +426,7 @@ pub fn best_variant(variants: &[Variant]) -> Option<&Variant> {
 #[must_use]
 pub fn choose_variant_by_height(variants: &[Variant], height: u16) -> Option<&Variant> {
     let height_of = |variant: &Variant| variant.res.map(|(_, height)| height.get());
-    let score_of = |variant: &Variant| variant.score.map_or(0, std::num::NonZeroU16::get);
+    let score_of = |variant: &Variant| variant.score.map_or(0, NonZeroU16::get);
     variants
         .iter()
         .filter(|variant| height_of(variant).is_some_and(|h| h <= height))
@@ -467,12 +485,12 @@ pub fn choose_variant<'a>(
 #[must_use]
 pub fn debug_variant(base: &str) -> Variant {
     Variant {
-        score: std::num::NonZeroU16::new(6),
+        score: NonZeroU16::new(6),
         url: format!("{base}/index.m3u8").into(),
         id: crate::constants::DEBUG_VARIANT_ID.into(),
         kind: VariantKind::Landscape,
         codec: None,
-        res: std::num::NonZeroU16::new(1920).zip(std::num::NonZeroU16::new(1080)),
+        res: NonZeroU16::new(1920).zip(NonZeroU16::new(1080)),
         frame_rate: None,
     }
 }
@@ -485,12 +503,12 @@ pub fn debug_variant(base: &str) -> Variant {
 #[must_use]
 pub fn debug_portrait_variant(base: &str) -> Variant {
     Variant {
-        score: std::num::NonZeroU16::new(5),
+        score: NonZeroU16::new(5),
         url: format!("{base}/portrait.m3u8").into(),
         id: crate::constants::DEBUG_PORTRAIT_VARIANT_ID.into(),
         kind: VariantKind::Portrait,
         codec: None,
-        res: std::num::NonZeroU16::new(1080).zip(std::num::NonZeroU16::new(1920)),
+        res: NonZeroU16::new(1080).zip(NonZeroU16::new(1920)),
         frame_rate: None,
     }
 }
@@ -523,8 +541,8 @@ fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<NonZeroU64>) {
 
     var_vec.sort_by(|a, b| {
         b.score
-            .map_or(0, std::num::NonZeroU16::get)
-            .cmp(&a.score.map_or(0, std::num::NonZeroU16::get))
+            .map_or(0, NonZeroU16::get)
+            .cmp(&a.score.map_or(0, NonZeroU16::get))
     });
 
     var_vec.shrink_to_fit();
@@ -620,11 +638,8 @@ mod tests {
                 .map(|(width, height)| (width.get(), height.get())),
             Some((1920, 1080))
         );
-        assert_eq!(
-            variant.frame_rate.map(std::num::NonZeroU16::get),
-            Some(6000)
-        );
-        assert_eq!(variant.score.map(std::num::NonZeroU16::get), Some(950));
+        assert_eq!(variant.frame_rate.map(NonZeroU16::get), Some(6000));
+        assert_eq!(variant.score.map(NonZeroU16::get), Some(950));
         assert!(matches!(variant.codec, Some(Codec::H264)));
     }
 
@@ -649,7 +664,7 @@ mod tests {
             Unavailable {
                 id: "audio_only".to_owned(),
                 groups: String::new(),
-                resolution: String::new(),
+                resolution: None,
                 reasons: "FR_AUDIO_DISALLOWED".to_owned(),
             }
             .is_audio()
@@ -657,7 +672,13 @@ mod tests {
         assert!(!entries[1].is_audio());
         assert_eq!(entries[1].id, "1080p60-portrait");
         assert_eq!(entries[1].groups, "portrait");
-        assert_eq!(entries[1].resolution, "1080x1920");
+        assert_eq!(
+            entries[1].resolution,
+            Some((
+                NonZeroU16::new(1080).expect("width"),
+                NonZeroU16::new(1920).expect("height")
+            ))
+        );
         assert_eq!(entries[1].reasons, "FR_DUALFORMAT_INCOMPATIBLE");
     }
 
@@ -671,25 +692,34 @@ mod tests {
             Unavailable {
                 id: "1440p60".to_owned(),
                 groups: "landscape".to_owned(),
-                resolution: "2560x1440".to_owned(),
+                resolution: Some((
+                    NonZeroU16::new(2560).expect("width"),
+                    NonZeroU16::new(1440).expect("height"),
+                )),
                 reasons: "FR_PARTNER_ONLY".to_owned(),
             },
             Unavailable {
                 id: "1080p60-portrait".to_owned(),
                 groups: "portrait".to_owned(),
-                resolution: "1080x1920".to_owned(),
+                resolution: Some((
+                    NonZeroU16::new(1080).expect("width"),
+                    NonZeroU16::new(1920).expect("height"),
+                )),
                 reasons: "FR_DUALFORMAT_INCOMPATIBLE".to_owned(),
             },
             Unavailable {
                 id: "audio_only".to_owned(),
                 groups: String::new(),
-                resolution: String::new(),
+                resolution: None,
                 reasons: "FR_AUDIO_DISALLOWED".to_owned(),
             },
             Unavailable {
                 id: "720p60".to_owned(),
                 groups: "landscape".to_owned(),
-                resolution: "1280x720".to_owned(),
+                resolution: Some((
+                    NonZeroU16::new(1280).expect("width"),
+                    NonZeroU16::new(720).expect("height"),
+                )),
                 reasons: "FR_EXAMPLE".to_owned(),
             },
         ];
@@ -745,14 +775,11 @@ mod tests {
             id: id.into(),
             // A zero dimension means no resolution (the audio entry), which
             // is exactly the shape `parse_stream_inf` gives it.
-            res: match (
-                std::num::NonZeroU16::new(width),
-                std::num::NonZeroU16::new(height),
-            ) {
+            res: match (NonZeroU16::new(width), NonZeroU16::new(height)) {
                 (Some(width), Some(height)) => Some((width, height)),
                 _ => None,
             },
-            score: std::num::NonZeroU16::new(score),
+            score: NonZeroU16::new(score),
             ..debug_variant("mock")
         }
     }

@@ -364,7 +364,14 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     if !withheld.is_empty() {
         let listed = withheld
             .iter()
-            .map(|entry| format!("{} ({} [{}])", entry.id, entry.resolution, entry.reasons))
+            .map(|entry| {
+                format!(
+                    "{} ({} [{}])",
+                    entry.id,
+                    entry.resolution_label(),
+                    entry.reasons
+                )
+            })
             .collect::<Vec<_>>()
             .join("; ");
         let message = format!(
