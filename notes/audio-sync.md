@@ -95,6 +95,15 @@ measured lag in wall coordinates is then the residual to correct.
    `captures/core-snow-trip-2026-12-14/jason-adapt-synced-proof.mp4`
    is the 15-minute proof render: Jason's video, Jason audio left,
    warped Adapt audio right, x264 ultrafast at shit-tier bitrate.
+   `jason-adapt-synced-sidebyside.mp4` is the same with both pictures
+   side by side: Adapt's video delayed by the measured relative lag
+   (3.364 s, `tpad` frame-count clone — timestamp offsets do not
+   survive an mp4 round-trip or hstack framesync). The video shift
+   was measured PDT-free, directly from the decoded PCMs: envelope
+   rel lag −3.380 s, GCC windows −3.372 s @2:00 → −3.411 s @11:00
+   (the −72 ppm drift). Frame checks: left-vs-right PSNR 25.9 dB at
+   1:00 (same ingest picture, overlays only), same-moment/different
+   crop at 2:00, split angles by 8:00.
 
 ## Capture layout (reusable)
 
@@ -142,12 +151,14 @@ the first 10 min, then split to their own feeds side by side.
 
 RESULTS (first three pairs analyzed; full six-channel run pending):
 
-- Early shared feed (all three): plain waveform correlation 0.95–1.00
-  from ~0:20 to ~2:30 (Jason↔Stable, Adapt↔Stable) and ~3:10
-  (Jason↔Adapt). Offsets are transitive to 5 ms — Jason→Adapt
-  −307 ms, Jason→Stable +148 ms, Adapt→Stable +460 ms
-  (= 148 − (−307) + 5 ms) — the three feeds are one feed with three
-  pipeline delays.
+- Early shared feed (all three): the first ~3 minutes are one ingest
+  on every channel (only overlays/chat/sub-alerts differ), measured
+  as plain waveform correlation 0.95–1.00 from ~0:20 to ~2:30
+  (Jason↔Stable, Adapt↔Stable) and ~3:10 (Jason↔Adapt). Offsets are
+  transitive to 5 ms — Jason→Adapt −307 ms, Jason→Stable +148 ms,
+  Adapt→Stable +460 ms (= 148 − (−307) + 5 ms) — the three feeds are
+  one feed with three pipeline delays. Stable splits ~30 s earlier
+  than Jason/Adapt, with a lag jump at the split.
 - The switch to own feeds is at **~2:30–3:10**, not ~10:00: waveform
   correlation collapses (0.99 → 0.1) while the envelope lag line
   continues. Physically they stay together (below).
