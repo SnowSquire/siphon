@@ -96,14 +96,18 @@ measured lag in wall coordinates is then the residual to correct.
    is the 15-minute proof render: Jason's video, Jason audio left,
    warped Adapt audio right, x264 ultrafast at shit-tier bitrate.
    `jason-adapt-synced-sidebyside.mp4` is the same with both pictures
-   side by side: Adapt's video delayed by the measured relative lag
-   (3.364 s, `tpad` frame-count clone — timestamp offsets do not
-   survive an mp4 round-trip or hstack framesync). The video shift
-   was measured PDT-free, directly from the decoded PCMs: envelope
-   rel lag −3.380 s, GCC windows −3.372 s @2:00 → −3.411 s @11:00
-   (the −72 ppm drift). Frame checks: left-vs-right PSNR 25.9 dB at
-   1:00 (same ingest picture, overlays only), same-moment/different
-   crop at 2:00, split angles by 8:00.
+   side by side. The video shift follows the drift continuously —
+   Adapt's timestamps scaled by 1.000072, `fps=30` drops/dupes frames
+   to the output grid, then a 3.364 s `tpad` clone delay (frame-count
+   based, because timestamp offsets do not survive an mp4 round-trip
+   or hstack framesync). The shift was measured PDT-free, directly
+   from the decoded PCMs: envelope rel lag −3.380 s, GCC windows
+   −3.372 s @2:00 → −3.411 s @11:00 (the −72 ppm drift). Frame
+   checks: left-vs-right PSNR 25.9 dB at 1:00 (same ingest picture,
+   overlays only), same-moment/different crop at 2:00, split angles
+   by 8:00; right-half pixel match at 14:00 is 28.4 dB against the
+   drift-predicted source frame vs 15.3 dB for the constant-shift
+   frame — the drift following is real, frame by frame.
 
 ## Capture layout (reusable)
 
@@ -191,6 +195,18 @@ RESULTS (first three pairs analyzed; full six-channel run pending):
   readers and the 30 s ring; acquisition reuses segment PDTs. The
   player side needs variable-delay + resample on the audio lane and
   the same offset(t) applied to video PTS — warp is the offline proof.
+  Latency budget: **no future audio is needed** — acquisition waits
+  for the 30 s ring to fill (startup latency only), each tracking
+  measurement is an 8 s window timestamped at its centre (~4 s old
+  when complete, refreshed every hop), and the Kalman state predicts
+  forward to the live edge. A slightly stale (seconds-old) estimate
+  is fine: at 80 ppm drift, 30 s of unextrapolated staleness is
+  2.4 ms, and with skew prediction it is microseconds. The only real
+  exposure is a feed-switch jump going undetected for one
+  window+hop (~12 s) — acceptable near the live edge, and the gate +
+  re-acquisition bounds it. (The offline-only stages — full-file
+  envelope fallback and the global line fit used for the proof
+  renders — do not exist in the live path.)
 - Drift is modelled linear (offset + skew). Buffer underruns or
   ingest restarts appear as lag steps: the tracker gates them out and
   re-acquires after six rejects (envelope re-acquisition still TODO —
