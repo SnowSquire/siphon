@@ -224,14 +224,17 @@ RESULTS:
   SIMD note: the project baseline is now x86-64-v3 in every build
   path (Nix defaults + repo `.cargo/config.toml`), worth ~28% on the
   FFT (14.4 ms vs ~20 ms per 262144-point transform, FMA contraction
-  in the butterflies). Packed-SIMD attempts measured and reverted:
-  a split-re/im (SoA) rewrite (strided twiddles, sequential stage
-  tables, zip loops) never got LLVM to pack the butterfly loop, and
-  a hand-written AVX2+FMA kernel (deinterleaving loads/stores per
-  4 butterflies) was correct but *slower* (26 ms) on the Gracemont
-  N97 — shuffle-bound. A Stockham autosort formulation (ping-pong
-  transposes, fully sequential access, no bit-reversal) is the
-  remaining route to packed FFT speed; not needed at 23× realtime.
+  in the butterflies). Packed-SIMD attempts measured: a split-re/im
+  (SoA) rewrite (strided twiddles, sequential stage tables, zip
+  loops) never got LLVM to pack the butterfly loop (scalar, slower),
+  and a hand-written AVX2+FMA kernel (deinterleaving loads/stores
+  per 4 butterflies) was correct but *slower* (26 ms) on the
+  Gracemont N97 — shuffle-bound; both reverted. What works is the
+  **Stockham autosort** formulation (ping-pong transposes, fully
+  sequential access, no bit-reversal): same-run bench 21 ms vs
+  36 ms for the in-place DIT kernel (~1.7×), packed ops in the inner
+  loops under x86-64-v3, and it is now the `fft` implementation
+  (naive-DFT oracle test guards the index mapping).
 - Bug found by the all-pairs run: `correlation_from_spectrum` had
   the lag range backwards for unequal-length signals
   (`[-(b_len-1), a_len-1]` instead of `[-(a_len-1), b_len-1]`), so
