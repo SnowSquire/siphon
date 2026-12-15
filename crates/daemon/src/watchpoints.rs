@@ -185,12 +185,16 @@ enum Settle {
     Keep,
 }
 
-const fn settle(attempt: &StreakAttempt, row: &StreakRow) -> Settle {
+fn settle(attempt: &StreakAttempt, row: &StreakRow) -> Settle {
     if row.suspended {
         Settle::Dead
     } else if row.value > attempt.last_value {
         Settle::Achieved
-    } else if row.achieved_at_ms > attempt.last_achieved_ms && row.achieved_at_ms > 0 {
+    } else if row.achieved_at_ms > 0
+        && attempt
+            .last_achieved_ms
+            .is_none_or(|last| row.achieved_at_ms > last)
+    {
         Settle::Restarted
     } else {
         Settle::Keep
@@ -209,23 +213,25 @@ fn record_event(attempt: &mut StreakAttempt, broadcast_id: u64, now_ms: i64) -> 
         attempt.broadcast_id = Some(broadcast_id);
         attempt.events_in_round = 0;
         attempt.round = 0;
-        attempt.rest_until_ms = 0;
+        attempt.rest_until_ms = None;
     }
-    if now_ms < attempt.rest_until_ms {
+    if attempt.rest_until_ms.is_some_and(|until| now_ms < until) {
         return false;
     }
     attempt.broadcast_id = Some(broadcast_id);
     attempt.events_in_round += 1;
-    attempt.last_event_ms = now_ms;
+    attempt.last_event_ms = Some(now_ms);
     if attempt.events_in_round >= ROUND_EVENTS {
         attempt.events_in_round = 0;
         attempt.round += 1;
-        attempt.rest_until_ms = now_ms
-            + if attempt.round >= MAX_ROUNDS {
-                EXHAUSTED_REST_MS
-            } else {
-                ROUND_REST_MS
-            };
+        attempt.rest_until_ms = Some(
+            now_ms
+                + if attempt.round >= MAX_ROUNDS {
+                    EXHAUSTED_REST_MS
+                } else {
+                    ROUND_REST_MS
+                },
+        );
     }
     true
 }
@@ -540,8 +546,9 @@ impl App {
         // awaiting confirmation (events sent, channel since gone quiet).
         let awaiting = self.config.watchpoints.attempts.iter().any(|attempt| {
             attempt.events_in_round > 0
-                && attempt.last_event_ms > 0
-                && now_ms.saturating_sub(attempt.last_event_ms) >= CONFIRM_AFTER_MS
+                && attempt
+                    .last_event_ms
+                    .is_some_and(|last| now_ms.saturating_sub(last) >= CONFIRM_AFTER_MS)
         });
         let read_interval = if awaiting {
             CONFIRM_READ_MS
@@ -741,7 +748,7 @@ impl App {
                 channel_id,
                 broadcast_id: Some(broadcast_id),
                 events_in_round: 1,
-                last_event_ms: now_ms,
+                last_event_ms: Some(now_ms),
                 ..StreakAttempt::default()
             });
             return true;
@@ -842,10 +849,10 @@ impl App {
                 Settle::Dead => settled.push(attempt.channel_id),
                 Settle::Restarted => {
                     attempt.last_value = row.value;
-                    attempt.last_achieved_ms = row.achieved_at_ms;
+                    attempt.last_achieved_ms = Some(row.achieved_at_ms);
                     attempt.events_in_round = 0;
                     attempt.round = 0;
-                    attempt.rest_until_ms = 0;
+                    attempt.rest_until_ms = None;
                     attempt.broadcast_id = None;
                     attempts_changed = true;
                 }
@@ -1265,28 +1272,28 @@ mod tests {
         assert!(record_event(&mut att, 99, 15 * 60_000));
         assert_eq!(att.events_in_round, 0);
         assert_eq!(att.round, 1);
-        assert_eq!(att.rest_until_ms, 15 * 60_000 + ROUND_REST_MS);
+        assert_eq!(att.rest_until_ms, Some(15 * 60_000 + ROUND_REST_MS));
         // Resting: events refused until the rest lapses.
-        let resting_until = att.rest_until_ms;
+        let resting_until = att.rest_until_ms.expect("resting");
         assert!(!record_event(&mut att, 99, resting_until - 1));
         // Three completed rounds exhaust the broadcast (24 h rest).
         att.events_in_round = ROUND_EVENTS - 1;
         att.round = 2;
-        att.rest_until_ms = 0;
+        att.rest_until_ms = None;
         assert!(record_event(&mut att, 99, 10_000_000));
         assert_eq!(att.round, MAX_ROUNDS);
-        assert_eq!(att.rest_until_ms, 10_000_000 + EXHAUSTED_REST_MS);
+        assert_eq!(att.rest_until_ms, Some(10_000_000 + EXHAUSTED_REST_MS));
     }
 
     #[test]
     fn a_new_broadcast_restarts_the_attempt() {
         let mut att = attempt(9, 1);
-        att.rest_until_ms = i64::MAX;
+        att.rest_until_ms = Some(i64::MAX);
         assert!(record_event(&mut att, 100, 5_000_000));
         assert_eq!(att.broadcast_id, Some(100));
         assert_eq!(att.events_in_round, 1);
         assert_eq!(att.round, 0);
-        assert_eq!(att.rest_until_ms, 0);
+        assert_eq!(att.rest_until_ms, None);
     }
 
     #[test]
@@ -1298,7 +1305,7 @@ mod tests {
         };
         let att = StreakAttempt {
             last_value: 3,
-            last_achieved_ms: 1_000,
+            last_achieved_ms: Some(1_000),
             ..attempt(4, 0)
         };
         assert_eq!(settle(&att, &row(4, 2_000, false)), Settle::Achieved);

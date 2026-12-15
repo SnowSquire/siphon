@@ -12,7 +12,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 9; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 10; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -337,6 +337,63 @@ where
     }
 }
 
+/// Reads an optional ms-epoch timestamp whose persisted legacy form
+/// used `0` for "none" (streak-attempt fields before they were
+/// `Option<i64>`): `0` and null both read as `None`, anything else as
+/// `Some`. The wire form is a plain `Option<i64>`.
+fn de_opt_i64_zero_none<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Timestamp;
+    impl serde::de::Visitor<'_> for Timestamp {
+        type Value = Option<i64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional ms epoch timestamp")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok((value != 0).then_some(value))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            i64::try_from(value)
+                .map(|v| (v != 0).then_some(v))
+                .map_err(|_| E::custom("timestamp out of i64 range"))
+        }
+    }
+
+    struct OptTimestamp;
+    impl<'de> serde::de::Visitor<'de> for OptTimestamp {
+        type Value = Option<i64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional ms epoch timestamp")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            if deserializer.is_human_readable() {
+                deserializer.deserialize_any(Timestamp)
+            } else {
+                deserializer.deserialize_i64(Timestamp)
+            }
+        }
+    }
+    deserializer.deserialize_option(OptTimestamp)
+}
+
 /// Who this daemon is acting as, cached from the token.
 ///
 /// Not a credential: the token itself is in `auth.json` and is authoritative.
@@ -417,14 +474,17 @@ pub struct StreakAttempt {
     pub events_in_round: u32,
     /// Rounds already completed on this broadcast (0-based count).
     pub round: u32,
-    /// Ms epoch until which this channel rests (0 = not resting).
-    pub rest_until_ms: i64,
+    /// Ms epoch until which this channel rests; `None` = not resting.
+    #[serde(default, deserialize_with = "de_opt_i64_zero_none")]
+    pub rest_until_ms: Option<i64>,
     /// Ms epoch of the last heartbeat sent for this attempt.
-    pub last_event_ms: i64,
+    #[serde(default, deserialize_with = "de_opt_i64_zero_none")]
+    pub last_event_ms: Option<i64>,
     /// The last streak value Twitch confirmed for this channel.
     pub last_value: u32,
-    /// Its `achievedAt`, ms epoch (0 = never confirmed).
-    pub last_achieved_ms: i64,
+    /// Its `achievedAt`, ms epoch; `None` = never confirmed.
+    #[serde(default, deserialize_with = "de_opt_i64_zero_none")]
+    pub last_achieved_ms: Option<i64>,
 }
 
 /// Persisted watchpoints state.
@@ -1133,6 +1193,21 @@ mod tests {
         let bytes = postcard::to_allocvec(&account).expect("encode");
         let back: Account = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(back, account);
+    }
+
+    #[test]
+    fn legacy_zero_streak_timestamps_read_as_none() {
+        let attempt: StreakAttempt = sonic_rs::from_slice(
+            br#"{"channelId":7,"restUntilMs":0,"lastEventMs":123,"lastAchievedMs":0}"#,
+        )
+        .expect("parse legacy attempt");
+        assert_eq!(attempt.rest_until_ms, None);
+        assert_eq!(attempt.last_event_ms, Some(123));
+        assert_eq!(attempt.last_achieved_ms, None);
+
+        let bytes = postcard::to_allocvec(&attempt).expect("encode");
+        let back: StreakAttempt = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(back, attempt);
     }
 
     #[test]
