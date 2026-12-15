@@ -298,11 +298,11 @@ impl LaneHandle {
         self.0.dropped_audio.get()
     }
 
-    /// Milliseconds since the last object of any class was dropped, or
-    /// [`ConnStats::last_drop_age_ms`]'s sentinel.
+    /// Milliseconds since the last object of any class was dropped,
+    /// or `None` when nothing has been dropped yet.
     #[must_use]
-    pub fn last_drop_age_ms(&self, now: Instant) -> u32 {
-        self.0.last_drop.get().map_or(u32::MAX, |at| {
+    pub fn last_drop_age_ms(&self, now: Instant) -> Option<u32> {
+        self.0.last_drop.get().map(|at| {
             let elapsed = now.saturating_duration_since(at).as_millis();
             u32::try_from(elapsed).unwrap_or(u32::MAX)
         })
@@ -420,7 +420,10 @@ impl Lane {
             // means: the picture smears for about that long and then heals at an
             // IDR (`notes/riffle.md`, "Video: unreliable ordered").
             recovering: self.handle.dropped_video() > 0
-                && self.handle.last_drop_age_ms(now) < u32::try_from(RECOVERY_MS).unwrap_or(0),
+                && self
+                    .handle
+                    .last_drop_age_ms(now)
+                    .is_some_and(|age| age < u32::try_from(RECOVERY_MS).unwrap_or(0)),
             started_ms: self.started_ms,
         }
     }
@@ -544,11 +547,7 @@ impl Lanes {
     /// failures are the carrier's, not a lane's, and the caller adds them.
     #[must_use]
     pub fn stats(&self, now: Instant) -> ConnStats {
-        let mut stats = ConnStats {
-            // Nothing has been dropped yet, which is what the sentinel means.
-            last_drop_age_ms: u32::MAX,
-            ..ConnStats::default()
-        };
+        let mut stats = ConnStats::default();
         for lane in self.lanes.values() {
             stats.dropped_video = stats
                 .dropped_video
@@ -556,9 +555,11 @@ impl Lanes {
             stats.dropped_audio = stats
                 .dropped_audio
                 .saturating_add(lane.handle.dropped_audio());
-            stats.last_drop_age_ms = stats
-                .last_drop_age_ms
-                .min(lane.handle.last_drop_age_ms(now));
+            stats.last_drop_age_ms =
+                match (stats.last_drop_age_ms, lane.handle.last_drop_age_ms(now)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
         }
         stats
     }
@@ -866,7 +867,7 @@ mod tests {
     fn the_connection_stats_sum_the_lanes() {
         let start = Instant::now();
         let mut lanes = Lanes::default();
-        assert_eq!(lanes.stats(start).last_drop_age_ms, u32::MAX);
+        assert_eq!(lanes.stats(start).last_drop_age_ms, None);
         assert!(!lanes.stats(start).recovering());
 
         lanes.open(
@@ -897,7 +898,7 @@ mod tests {
         let stats = lanes.stats(start);
         assert_eq!(stats.dropped_video, 1);
         assert_eq!(stats.dropped_audio, 1);
-        assert_eq!(stats.last_drop_age_ms, 0);
+        assert_eq!(stats.last_drop_age_ms, Some(0));
         assert!(stats.recovering(), "a video drop a moment ago");
     }
 

@@ -12,7 +12,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 8; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 9; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -532,9 +532,9 @@ pub struct ConnStats {
     pub lost: u32,
     pub dropped_video: u32,
     pub dropped_audio: u32,
-    /// Milliseconds since the last dropped object, saturating; `u32::MAX` when
-    /// nothing has been dropped.
-    pub last_drop_age_ms: u32,
+    /// Milliseconds since the last dropped object, saturating;
+    /// `None` when nothing has been dropped yet.
+    pub last_drop_age_ms: Option<u32>,
 }
 
 impl ConnStats {
@@ -542,7 +542,7 @@ impl ConnStats {
     /// enough that the reference chain has probably not healed at an IDR yet.
     #[must_use]
     pub const fn recovering(self) -> bool {
-        self.dropped_video > 0 && self.last_drop_age_ms < 4_000
+        self.dropped_video > 0 && matches!(self.last_drop_age_ms, Some(age) if age < 4_000)
     }
 }
 
@@ -1183,7 +1183,7 @@ mod tests {
                 stats.dropped_audio,
                 stats.last_drop_age_ms
             ),
-            (0, 0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0, None)
         );
         assert!(!stats.recovering());
     }
@@ -1192,7 +1192,7 @@ mod tests {
     fn a_drop_a_hundred_milliseconds_ago_is_recovering() {
         let stats = ConnStats {
             dropped_video: 1,
-            last_drop_age_ms: 100,
+            last_drop_age_ms: Some(100),
             ..ConnStats::default()
         };
         assert!(stats.recovering());
@@ -1202,7 +1202,7 @@ mod tests {
     fn a_drop_four_seconds_ago_is_healed() {
         let stats = ConnStats {
             dropped_video: 1,
-            last_drop_age_ms: 4_000,
+            last_drop_age_ms: Some(4_000),
             ..ConnStats::default()
         };
         assert!(!stats.recovering());
@@ -1212,7 +1212,7 @@ mod tests {
     fn a_fresh_drop_with_no_video_dropped_is_not_recovering() {
         let stats = ConnStats {
             dropped_audio: 3,
-            last_drop_age_ms: 10,
+            last_drop_age_ms: Some(10),
             ..ConnStats::default()
         };
         assert!(!stats.recovering());
