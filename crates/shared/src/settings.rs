@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use sonic_rs::Deserialize;
 use sonic_rs::Serialize;
 
+use crate::riffle::protocol::QualityRef;
 use crate::riffle::quic::Pin;
 use crate::store;
 
@@ -84,17 +85,15 @@ impl PreferredQuality {
         }
     }
 
-    /// The quality token sent on a record-once request: the height token
-    /// the daemon resolves, or `None` for source (its own default).
+    /// The quality a record-once request asks for: the height cap, or
+    /// `None` for source (the daemon's own default).
     #[must_use]
-    pub const fn quality_token(self) -> Option<&'static str> {
-        match self {
-            Self::Source => None,
-            Self::P1440 => Some("1440p"),
-            Self::P1080 => Some("1080p"),
-            Self::P720 => Some("720p"),
-            Self::P480 => Some("480p"),
-        }
+    pub fn quality_ref(self) -> Option<QualityRef> {
+        self.height().map(|height| {
+            QualityRef::Height(
+                std::num::NonZeroU16::new(height).unwrap_or(std::num::NonZeroU16::MIN),
+            )
+        })
     }
 }
 

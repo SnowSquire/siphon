@@ -1797,7 +1797,7 @@ impl App {
     fn apply_record_once(
         &self,
         login: &str,
-        quality: Option<String>,
+        quality: Option<siphon_shared::riffle::QualityRef>,
     ) -> Result<Response, RpcError> {
         if !self.registry.can_record() {
             return Err(RpcError::Failed(

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroU64;
 
+use siphon_shared::riffle::QualityRef;
 use sonic_rs::JsonContainerTrait;
 use sonic_rs::JsonValueTrait;
 use sonic_rs::PointerTree;
@@ -434,22 +435,25 @@ fn height_token(quality: &str) -> Option<u16> {
 }
 
 /// The variant an explicit quality names, or the first one when `None`.
-/// A quality is an exact variant id, or a height token (`"1440p"`), which
-/// resolves through [`choose_variant_by_height`].
+/// A height cap resolves through [`choose_variant_by_height`]; an exact
+/// id wins by name, and only an exact miss falls back to treating the
+/// text as a height token (`"1440p"`), preserving the old stringly
+/// behavior for user-typed ids.
 #[must_use]
-pub fn choose_variant<'a>(variants: &'a [Variant], quality: Option<&str>) -> Option<&'a Variant> {
-    quality.map_or_else(
-        || variants.first(),
-        |quality| {
-            variants
-                .iter()
-                .find(|variant| variant.id.as_ref() == quality)
-                .or_else(|| {
-                    height_token(quality)
-                        .and_then(|height| choose_variant_by_height(variants, height))
-                })
-        },
-    )
+pub fn choose_variant<'a>(
+    variants: &'a [Variant],
+    quality: Option<&QualityRef>,
+) -> Option<&'a Variant> {
+    match quality {
+        None => variants.first(),
+        Some(QualityRef::Height(height)) => choose_variant_by_height(variants, height.get()),
+        Some(QualityRef::Exact(text)) => variants
+            .iter()
+            .find(|variant| variant.id.as_ref() == text.as_ref())
+            .or_else(|| {
+                height_token(text).and_then(|height| choose_variant_by_height(variants, height))
+            }),
+    }
 }
 
 /// The landscape variant debug mode pretends the mock server offers, on `base`.
@@ -784,14 +788,14 @@ mod tests {
         // Through `choose_variant`: a height token resolves, an exact id
         // still wins by name, and a non-token id keeps its old meaning.
         assert_eq!(
-            choose_variant(&variants, Some("1080p")).map(|v| v.id.as_ref()),
+            choose_variant(&variants, Some(&QualityRef::exact("1080p"))).map(|v| v.id.as_ref()),
             Some("1080p60")
         );
         assert_eq!(
-            choose_variant(&variants, Some("720p60")).map(|v| v.id.as_ref()),
+            choose_variant(&variants, Some(&QualityRef::exact("720p60"))).map(|v| v.id.as_ref()),
             Some("720p60")
         );
-        assert!(choose_variant(&variants, Some("480p99")).is_none());
+        assert!(choose_variant(&variants, Some(&QualityRef::exact("480p99"))).is_none());
         assert_eq!(height_token("1440p"), Some(1440));
         assert_eq!(height_token("720p60"), None);
         assert_eq!(height_token("p"), None);

@@ -19,6 +19,7 @@ use std::task::Poll;
 
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::Update;
 
 use crate::constants::LOG_CAP;
@@ -157,7 +158,7 @@ enum Key {
     Conn,
     Pending,
     Channel(u64),
-    Pipeline(u64, Option<String>),
+    Pipeline(u64, Option<QualityRef>),
     Arena,
     Downloader,
     Error,

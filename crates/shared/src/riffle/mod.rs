@@ -67,6 +67,7 @@ pub use protocol::PipelineState;
 pub use protocol::PipelineView;
 pub use protocol::PlaybackPosition;
 pub use protocol::PointsChannelView;
+pub use protocol::QualityRef;
 pub use protocol::Request;
 pub use protocol::Response;
 pub use protocol::RpcError;

@@ -31,6 +31,7 @@ use siphon_shared::riffle::DownloaderSummary;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
+use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::StreamDetail;
 use siphon_shared::riffle::StreamKey;
@@ -880,7 +881,7 @@ impl Registry {
             login = %data.login,
             channel = key.channel,
             stream_id = key.stream_id,
-            quality = %key.quality.as_deref().unwrap_or("-"),
+            quality = key.quality.as_ref().map_or_else(|| "-".to_owned(), ToString::to_string),
         );
         // A test can serve this pipeline's consumers from fixture segments
         // instead of the playlist, so the media lane is exercised end to end
@@ -929,7 +930,7 @@ impl Registry {
 
         info!(
             login = %data.login,
-            quality = key.quality.as_deref().unwrap_or("<first>"),
+            quality = key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
             variant = %variant.id,
             recording = record,
             "daemon: stream started"
@@ -987,7 +988,7 @@ impl Registry {
             .set_recording(Recorder { disk, metrics });
         info!(
             login = %runtime.login,
-            quality = runtime.key.quality.as_deref().unwrap_or("<first>"),
+            quality = runtime.key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
             "daemon: recording started"
         );
         self.bus.log_channel(
@@ -995,7 +996,11 @@ impl Registry {
             "recording",
             format!(
                 "recording started ({})",
-                runtime.key.quality.as_deref().unwrap_or("best")
+                runtime
+                    .key
+                    .quality
+                    .as_ref()
+                    .map_or_else(|| "best".to_owned(), ToString::to_string)
             ),
             Some(runtime.login.clone()),
             Some(runtime.broadcast_id),
@@ -1026,19 +1031,19 @@ impl Registry {
         let Some(data) = self.channel_row(&runtime.login).and_then(|row| row.data) else {
             return;
         };
-        let id = PipelineId::new(data.id, Some(portrait.as_str()));
+        let id = PipelineId::new(data.id, Some(&QualityRef::exact(portrait.as_str())));
         if let Some(existing) = self.streams.borrow().get(&id).cloned() {
             // Already serving that quality for a viewer; record it as well.
             self.start_recording(&existing);
             return;
         }
-        let key = StreamKey::new(data.id, Some(portrait));
+        let key = StreamKey::new(data.id, Some(QualityRef::exact(&portrait)));
         let sibling = self.spawn_runtime(&key, &data, &variant, true);
         self.streams.borrow_mut().insert(id, Rc::clone(&sibling));
         self.publish_pipeline(&sibling);
         info!(
             login = %runtime.login,
-            quality = %key.quality.as_deref().unwrap_or("<first>"),
+            quality = %key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
             "daemon: second orientation started"
         );
     }
@@ -1080,7 +1085,7 @@ impl Registry {
         let Some((portrait, _)) = self.orientation_variant(&runtime.login, &other_kind) else {
             return;
         };
-        let key = StreamKey::new(runtime.key.channel, Some(portrait));
+        let key = StreamKey::new(runtime.key.channel, Some(QualityRef::exact(&portrait)));
         if let Some(sibling) = self.runtime(&key) {
             self.stop_recording(&sibling);
             // The primary recording is the only owner of that quality, but a
@@ -1181,7 +1186,7 @@ impl Registry {
         };
         let _guard = self
             .gate
-            .acquire(gate_key(&login, key.quality.as_deref()))
+            .acquire(gate_key(&login, key.quality.as_ref()))
             .await;
         if !self.wanted(&login) {
             return;
@@ -1192,7 +1197,7 @@ impl Registry {
             ))));
             return;
         };
-        let id = PipelineId::new(data.id, key.quality.as_deref());
+        let id = PipelineId::new(data.id, key.quality.as_ref());
         if self.streams.borrow().contains_key(&id) {
             return;
         }
@@ -1220,7 +1225,7 @@ impl Registry {
         };
         let _guard = self
             .gate
-            .acquire(gate_key(&login, key.quality.as_deref()))
+            .acquire(gate_key(&login, key.quality.as_ref()))
             .await;
         let Ok(data) = self.channel_data(&login).await else {
             self.bus.publish(Update::Error(Some(format!(
@@ -1228,12 +1233,12 @@ impl Registry {
             ))));
             return;
         };
-        let id = PipelineId::new(data.id, key.quality.as_deref());
+        let id = PipelineId::new(data.id, key.quality.as_ref());
         if let Some(runtime) = self.streams.borrow().get(&id).cloned() {
             self.start_recording(&runtime);
             return;
         }
-        let Some(variant) = choose_variant(&data.variants, key.quality.as_deref()) else {
+        let Some(variant) = choose_variant(&data.variants, key.quality.as_ref()) else {
             self.bus.publish(Update::Error(Some(format!(
                 "recording {login}: no such variant"
             ))));
@@ -1263,7 +1268,7 @@ impl Registry {
         };
         let _guard = self
             .gate
-            .acquire(gate_key(&login, key.quality.as_deref()))
+            .acquire(gate_key(&login, key.quality.as_ref()))
             .await;
         if let Some(runtime) = self.runtime(key) {
             runtime.consumers.borrow_mut().attach();
@@ -1275,20 +1280,22 @@ impl Registry {
             .channel_data(&login)
             .await
             .map_err(|_| RpcError::Failed(format!("{login} is offline")))?;
-        let Some(variant) = choose_variant(&data.variants, key.quality.as_deref()) else {
+        let Some(variant) = choose_variant(&data.variants, key.quality.as_ref()) else {
             return Err(RpcError::BadRequest(format!(
                 "{login} has no {} variant",
-                key.quality.as_deref().unwrap_or("default")
+                key.quality
+                    .as_ref()
+                    .map_or_else(|| "default".to_owned(), ToString::to_string)
             )));
         };
-        let id = PipelineId::new(data.id, key.quality.as_deref());
+        let id = PipelineId::new(data.id, key.quality.as_ref());
         let runtime = self.spawn_runtime(key, &data, variant, false);
         runtime.consumers.borrow_mut().set_viewers(1);
         self.streams.borrow_mut().insert(id, Rc::clone(&runtime));
         self.publish_pipeline(&runtime);
         info!(
             login = %runtime.login,
-            quality = key.quality.as_deref().unwrap_or("<first>"),
+            quality = key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
             "daemon: lane attached"
         );
         Ok(runtime)
@@ -1314,7 +1321,7 @@ impl Registry {
         }
         info!(
             login = %runtime.login,
-            quality = key.quality.as_deref().unwrap_or("<first>"),
+            quality = key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
             "daemon: lane detached, stream stopped"
         );
         self.remove_runtime(&runtime.key);
@@ -1431,7 +1438,7 @@ impl Registry {
         };
         info!(
             login = %runtime.login,
-            quality = key.quality.as_deref().unwrap_or("<first>"),
+            quality = key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
             viewers,
             "daemon: recording finished"
         );
@@ -1632,9 +1639,15 @@ const fn mock_dvr_url(_: &Variant) -> Option<String> {
 }
 
 /// `(login, quality)` collapsed to one gate key, so no string is allocated.
-fn gate_key(login: &str, quality: Option<&str>) -> u64 {
+fn gate_key(login: &str, quality: Option<&QualityRef>) -> u64 {
     let login = xxhash_rust::xxh3::xxh3_64(login.as_bytes());
-    let quality = quality.map_or(0, |quality| xxhash_rust::xxh3::xxh3_64(quality.as_bytes()));
+    let quality = match quality {
+        None => 0,
+        Some(QualityRef::Exact(text)) => xxhash_rust::xxh3::xxh3_64(text.as_bytes()),
+        Some(QualityRef::Height(height)) => {
+            xxhash_rust::xxh3::xxh3_64(&height.get().to_le_bytes()) ^ 0x517c_c1b7_2722_0a95
+        }
+    };
     login ^ quality.rotate_left(32)
 }
 
@@ -2067,13 +2080,14 @@ mod tests {
             },
         ];
         assert_eq!(
-            choose_variant(&variants, Some("audio_only")).map(|variant| variant.id.as_ref()),
+            choose_variant(&variants, Some(&QualityRef::exact("audio_only")))
+                .map(|variant| variant.id.as_ref()),
             Some("audio_only")
         );
         assert_eq!(
             choose_variant(&variants, None).map(|variant| variant.id.as_ref()),
             Some("1080p")
         );
-        assert!(choose_variant(&variants, Some("720p60")).is_none());
+        assert!(choose_variant(&variants, Some(&QualityRef::exact("720p60"))).is_none());
     }
 }

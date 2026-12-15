@@ -1671,13 +1671,9 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             // whose height token the daemon resolves at or below its cap.
             let typed = quality_draft.get_untracked().trim().to_owned();
             let quality = if typed.is_empty() {
-                settings
-                    .get_untracked()
-                    .preferred_quality
-                    .quality_token()
-                    .map(str::to_owned)
+                settings.get_untracked().preferred_quality.quality_ref()
             } else {
-                Some(typed)
+                Some(siphon_shared::riffle::QualityRef::exact(&typed))
             };
             intents.send(Request::RecordOnce { login, quality });
             login_draft.set(String::new());
@@ -1845,7 +1841,8 @@ fn RecordingRow(
         let quality = pipeline
             .key
             .quality
-            .clone()
+            .as_ref()
+            .map(ToString::to_string)
             .or_else(|| pipeline.variant.clone())
             .unwrap_or_else(|| "best".to_owned());
         match &pipeline.disk {

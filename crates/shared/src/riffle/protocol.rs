@@ -5,6 +5,7 @@
 //! files, GQL, Hermes, pipelines) stays in the daemon; this crate only owns
 //! the shape and the frame codec.
 
+use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 
 use serde::Deserialize;
@@ -12,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 10; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 11; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -27,6 +28,36 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 /// picture has to fail as *that picture* rather than as a frame that takes the
 /// whole connection down. Twitch's profile pictures are tens of kilobytes.
 pub const MAX_AVATAR: usize = 512 * 1024;
+
+/// What quality a request asks for: an exact variant id, or a height cap.
+///
+/// Keeping them distinct matters: an exact id that happens to look like
+/// a height (`720p`) is still an exact id and wins by name, while a
+/// height cap resolves to the best rendition at or below it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QualityRef {
+    /// An exact Twitch `STABLE-VARIANT-ID`.
+    Exact(Box<str>),
+    /// A height cap in pixels (the preferred-quality setting).
+    Height(NonZeroU16),
+}
+
+impl QualityRef {
+    /// An exact variant id, from user-typed text.
+    #[must_use]
+    pub fn exact(text: &str) -> Self {
+        Self::Exact(text.into())
+    }
+}
+
+impl std::fmt::Display for QualityRef {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(id) => formatter.write_str(id),
+            Self::Height(height) => write!(formatter, "{height}p"),
+        }
+    }
+}
 
 /// Identity of one pipeline: a Twitch channel id and an optional
 /// `STABLE-VARIANT-ID`. `None` means the monitor's best variant.
@@ -44,14 +75,16 @@ pub struct StreamKey {
     /// restarts is a different stream, and a lane watching the old one must not
     /// silently inherit the new one. `None` means "not resolved yet".
     pub stream_id: Option<NonZeroU64>,
-    /// `STABLE-VARIANT-ID` (`chunked`, `720p60`, `audio_only`, ...).
-    pub quality: Option<String>,
+    /// What quality was asked for: an exact `STABLE-VARIANT-ID`
+    /// (`chunked`, `720p60`, `audio_only`, ...), a height cap, or the
+    /// default (best) rendition when `None`.
+    pub quality: Option<QualityRef>,
 }
 
 impl StreamKey {
     /// A key for a request that has not resolved its broadcast yet.
     #[must_use]
-    pub const fn new(channel: u64, quality: Option<String>) -> Self {
+    pub const fn new(channel: u64, quality: Option<QualityRef>) -> Self {
         Self {
             channel,
             stream_id: None,
@@ -78,22 +111,22 @@ impl StreamKey {
 #[serde(rename_all = "camelCase")]
 pub struct PipelineId {
     pub channel: u64,
-    pub quality: Option<String>,
+    pub quality: Option<QualityRef>,
 }
 
 impl PipelineId {
     #[must_use]
-    pub fn new(channel: u64, quality: Option<&str>) -> Self {
+    pub fn new(channel: u64, quality: Option<&QualityRef>) -> Self {
         Self {
             channel,
-            quality: quality.map(str::to_owned),
+            quality: quality.cloned(),
         }
     }
 }
 
 impl From<&StreamKey> for PipelineId {
     fn from(key: &StreamKey) -> Self {
-        Self::new(key.channel, key.quality.as_deref())
+        Self::new(key.channel, key.quality.as_ref())
     }
 }
 
@@ -996,7 +1029,7 @@ pub enum Request {
     /// `stream-down`.
     RecordOnce {
         login: String,
-        quality: Option<String>,
+        quality: Option<QualityRef>,
     },
     /// Attach a lane on this connection and set its initial position, rate and
     /// buffer. Re-opening a key already attached here is idempotent: it only

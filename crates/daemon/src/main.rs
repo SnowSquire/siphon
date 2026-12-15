@@ -864,10 +864,20 @@ mod tests {
             Some("1080p")
         );
         assert_eq!(
-            choose_variant(&variants, Some("audio_only")).map(|variant| variant.id.as_ref()),
+            choose_variant(
+                &variants,
+                Some(&siphon_shared::riffle::QualityRef::exact("audio_only"))
+            )
+            .map(|variant| variant.id.as_ref()),
             Some("audio_only")
         );
-        assert!(choose_variant(&variants, Some("720p60")).is_none());
+        assert!(
+            choose_variant(
+                &variants,
+                Some(&siphon_shared::riffle::QualityRef::exact("720p60"))
+            )
+            .is_none()
+        );
     }
 
     #[test]
