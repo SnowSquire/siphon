@@ -88,6 +88,27 @@ fn load_both() -> (Option<String>, Option<String>, Option<String>) {
             return (None, None, None);
         }
     };
+    unseal(stored)
+}
+
+/// The reactor's `load_both`: the file read goes through compio; the
+/// DPAPI unseal itself is a synchronous Win32 call with no async form,
+/// but it is microseconds on a few hundred bytes.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn load_both_async() -> (Option<String>, Option<String>, Option<String>) {
+    let path = path();
+    let stored: Stored = match siphon_shared::store::read_async(&path).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return (None, None, None),
+        Err(error) => {
+            tracing::info!(target: "auth", "no token: {error}");
+            return (None, None, None);
+        }
+    };
+    unseal(stored)
+}
+
+fn unseal(stored: Stored) -> (Option<String>, Option<String>, Option<String>) {
     if stored.version > VERSION {
         tracing::info!(target: "auth", "ignoring token file version {}", stored.version);
         return (None, None, None);
@@ -120,17 +141,12 @@ pub fn load() -> Option<String> {
     load_both().0
 }
 
-/// Reads the TV device-flow refresh token, or `None` when none is stored.
+/// Both TV credentials in one read (access first): the startup seed
+/// reads the file once and the app owns the pair from there.
 #[must_use]
-pub fn load_tv_refresh() -> Option<String> {
-    load_both().1
-}
-
-/// Reads the stored TV access token, or `None` when none is stored (every
-/// enrollment before access tokens were kept, or after a logout).
-#[must_use]
-pub fn load_tv_access() -> Option<String> {
-    load_both().2
+pub fn load_tv() -> (Option<String>, Option<String>) {
+    let (_, refresh, access) = load_both();
+    (access, refresh)
 }
 
 /// Writes both credentials, wrapping each with DPAPI where that exists.
@@ -139,7 +155,10 @@ pub fn load_tv_access() -> Option<String> {
 ///
 /// A failure is returned so the caller can say so; a daemon that cannot write
 /// a credential still runs with the one it was given.
-fn write(web: &str, tv_refresh: Option<&str>, tv_access: Option<&str>) -> Result<(), StoreError> {
+fn stored(web: &str, tv_refresh: Option<&str>, tv_access: Option<&str>) -> Stored {
+    // Sealing is DPAPI — a synchronous Win32 call with no async form.
+    // It runs inline wherever this is called; on a few hundred bytes it
+    // is far below a frame's budget, unlike the file IO around it.
     let seal = |value: &str| match protect(value.as_bytes()) {
         Ok(blob) => (Protection::Dpapi, encode(&blob)),
         Err(error) => {
@@ -148,18 +167,34 @@ fn write(web: &str, tv_refresh: Option<&str>, tv_access: Option<&str>) -> Result
         }
     };
     let (protection, token) = seal(web);
-    let stored = Stored {
+    Stored {
         version: VERSION,
         protection,
         token,
         tv_refresh: tv_refresh.map(|value| seal(value).1),
         tv_access: tv_access.map(|value| seal(value).1),
-    };
+    }
+}
+
+fn write(web: &str, tv_refresh: Option<&str>, tv_access: Option<&str>) -> Result<(), StoreError> {
+    let stored = stored(web, tv_refresh, tv_access);
     let path = path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(StoreError::Io)?;
     }
     siphon_shared::store::write(&path, &stored)?;
+    #[cfg(unix)]
+    restrict(&path).map_err(StoreError::Io)?;
+    tracing::info!(target: "auth", "stored credentials at {}", path.display());
+    Ok(())
+}
+
+/// The reactor's persist: sealing inline (see `stored`), the read-modify
+/// and the write through compio so the file IO never blocks the loop.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn write_stored_async(stored: &Stored) -> Result<(), StoreError> {
+    let path = path();
+    siphon_shared::store::write_async(&path, stored).await?;
     #[cfg(unix)]
     restrict(&path).map_err(StoreError::Io)?;
     tracing::info!(target: "auth", "stored credentials at {}", path.display());
@@ -174,31 +209,37 @@ pub fn save(token: &str) -> Result<(), StoreError> {
 
 /// Writes both halves of a TV enrollment at once, preserving the web
 /// session token. An empty refresh token stores no refresh credential.
-pub fn save_tv(access: &str, refresh: &str) -> Result<(), StoreError> {
-    let (web, _, _) = load_both();
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn save_tv_async(access: &str, refresh: &str) -> Result<(), StoreError> {
+    let (web, _, _) = load_both_async().await;
     let tv_refresh = (!refresh.trim().is_empty()).then_some(refresh);
     let tv_access = (!access.trim().is_empty()).then_some(access);
-    write(web.as_deref().unwrap_or(""), tv_refresh, tv_access)
+    let stored = stored(web.as_deref().unwrap_or(""), tv_refresh, tv_access);
+    write_stored_async(&stored).await
 }
 
 /// Writes the TV access token, preserving the refresh token.
-pub fn save_tv_access(access: &str) -> Result<(), StoreError> {
-    let (web, tv_refresh, _) = load_both();
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn save_tv_access_async(access: &str) -> Result<(), StoreError> {
+    let (web, tv_refresh, _) = load_both_async().await;
     let tv_access = (!access.trim().is_empty()).then_some(access);
-    write(
+    let stored = stored(
         web.as_deref().unwrap_or(""),
         tv_refresh.as_deref(),
         tv_access,
-    )
+    );
+    write_stored_async(&stored).await
 }
 
 /// Clears both TV credentials, preserving the web session token. Only for
 /// a credential Twitch itself definitively rejected — clearing on a
 /// transient or client-configuration failure would destroy a login a
 /// relaunch could still have reused.
-pub fn clear_tv() -> Result<(), StoreError> {
-    let (web, _, _) = load_both();
-    write(web.as_deref().unwrap_or(""), None, None)
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn clear_tv_async() -> Result<(), StoreError> {
+    let (web, _, _) = load_both_async().await;
+    let stored = stored(web.as_deref().unwrap_or(""), None, None);
+    write_stored_async(&stored).await
 }
 
 /// The token an ad-hoc run (`play`, `record`) should use: the flag wins and is
@@ -274,8 +315,10 @@ pub async fn validate(
 
 /// Clears both stored credentials: logout, or a TV refresh token Twitch
 /// has rejected for good. The file stays, holding two empty values.
-pub fn clear() -> Result<(), StoreError> {
-    write("", None, None)
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn clear_async() -> Result<(), StoreError> {
+    let stored = stored("", None, None);
+    write_stored_async(&stored).await
 }
 
 /// What the device endpoint answered: the code to poll with and the code

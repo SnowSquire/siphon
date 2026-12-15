@@ -184,13 +184,14 @@ impl App {
         self.login_epoch.bump();
         self.login = LoginFlow::Idle;
         self.tv_access = None;
+        self.tv_refresh = None;
         self.registry.set_playback_auth(None);
         self.tv_refreshing = false;
         self.auth.login_again = false;
         self.auth.account = None;
         self.config.account = None;
         self.drop_oauth_subs();
-        if let Err(error) = auth::clear() {
+        if let Err(error) = auth::clear_async().await {
             tracing::error!(target: "auth", "could not clear stored credentials: {error}");
         }
         self.publish_auth();
@@ -333,11 +334,14 @@ impl App {
         }
         match result {
             Ok(enrollment) => {
-                if let Err(error) = auth::save_tv(&enrollment.access, &enrollment.refresh) {
+                if let Err(error) =
+                    auth::save_tv_async(&enrollment.access, &enrollment.refresh).await
+                {
                     self.fail_login(format!("could not store the login credential: {error}"));
                     return;
                 }
                 self.tv_access = Some(enrollment.access.clone());
+                self.tv_refresh = Some(enrollment.refresh);
                 self.registry.set_playback_auth(Some(enrollment.access));
                 let login = enrollment.account.login.clone();
                 self.config.account = Some(enrollment.account.clone());
@@ -450,7 +454,7 @@ impl App {
         if self.tv_refreshing {
             return;
         }
-        if let Some(access) = auth::load_tv_access() {
+        if let Some(access) = self.tv_access.clone() {
             self.tv_refreshing = true;
             let client = Rc::clone(&self.client);
             self.spawn_job(async move {
@@ -505,7 +509,7 @@ impl App {
             }
             Err(error) => {
                 if error.contains("401") {
-                    if auth::load_tv_refresh().is_some() {
+                    if self.tv_refresh.is_some() {
                         self.request_tv_refresh();
                     } else {
                         self.mark_login_again("the stored TV access token was rejected", true)
@@ -538,7 +542,7 @@ impl App {
         if self.tv_refreshing {
             return;
         }
-        let Some(refresh) = auth::load_tv_refresh() else {
+        let Some(refresh) = self.tv_refresh.clone() else {
             return;
         };
         self.tv_refreshing = true;
@@ -567,14 +571,17 @@ impl App {
                 // what startup reuses, and a rotated refresh replaces the
                 // stored one when Twitch issues it.
                 let stored = match &grant.refresh_token {
-                    Some(rotated) => auth::save_tv(&grant.access_token, rotated),
-                    None => auth::save_tv_access(&grant.access_token),
+                    Some(rotated) => auth::save_tv_async(&grant.access_token, rotated).await,
+                    None => auth::save_tv_access_async(&grant.access_token).await,
                 };
                 if let Err(error) = stored {
                     tracing::error!(
                         target: "auth",
                         "could not store the refreshed TV token: {error}"
                     );
+                }
+                if let Some(rotated) = &grant.refresh_token {
+                    self.tv_refresh = Some(rotated.clone());
                 }
                 self.tv_access = Some(grant.access_token.clone());
                 self.registry.set_playback_auth(Some(grant.access_token));
@@ -609,7 +616,10 @@ impl App {
         self.auth.login_again = true;
         self.auth.account = None;
         self.drop_oauth_subs();
-        if clear_tokens && let Err(error) = auth::clear_tv() {
+        if clear_tokens {
+            self.tv_refresh = None;
+        }
+        if clear_tokens && let Err(error) = auth::clear_tv_async().await {
             tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
         }
         self.publish_auth();

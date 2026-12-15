@@ -328,9 +328,14 @@ pub struct App {
     /// Epoch source for login attempts: bumped per start/cancel so a
     /// superseded attempt's completions are ignored.
     pub(crate) login_epoch: Generation,
-    /// The current TV access token, runtime only (the refresh token is
-    /// what's stored). `None` until enrollment or a startup refresh.
+    /// The current TV access token, runtime only. Seeded once from the
+    /// stored credential at startup (the one synchronous file read);
+    /// enrollment and refresh replace it.
     pub(crate) tv_access: Option<String>,
+    /// The stored TV refresh token, runtime mirror of `auth.json`'s
+    /// half, seeded with `tv_access` at startup so no reactor path
+    /// re-reads the file to refresh.
+    pub(crate) tv_refresh: Option<String>,
     /// A TV refresh exchange is in flight.
     pub(crate) tv_refreshing: bool,
     /// A stored TV credential is owed its startup refresh; the loop
@@ -434,8 +439,12 @@ impl App {
         // no live credential behind it — no Hermes authentication, no
         // points crediting. The cached account stays in config as the
         // fallback name behind "log in again".
-        let has_tv_credential =
-            crate::auth::load_tv_access().is_some() || crate::auth::load_tv_refresh().is_some();
+        // The one synchronous credential read: startup, before the loop
+        // runs (tests construct App directly, outside a runtime). Both
+        // halves seed runtime fields from it; reactor paths never
+        // re-read the file afterward.
+        let (seed_access, seed_refresh) = crate::auth::load_tv();
+        let has_tv_credential = seed_access.is_some() || seed_refresh.is_some();
         let auth = AuthView {
             account: has_tv_credential.then(|| config.account.clone()).flatten(),
             phase: LoginPhase::Idle,
@@ -470,10 +479,10 @@ impl App {
             pending_epoch: Generation::default(),
             login: crate::login::LoginFlow::Idle,
             login_epoch: Generation::default(),
-            tv_access: None,
+            tv_access: seed_access,
+            tv_refresh: seed_refresh,
             tv_refreshing: false,
-            tv_refresh_due: crate::auth::load_tv_access().is_some()
-                || crate::auth::load_tv_refresh().is_some(),
+            tv_refresh_due: has_tv_credential,
             account_avatar_due,
             watchpoints: crate::watchpoints::Watchpoints::default(),
             hermes_authenticated: false,
