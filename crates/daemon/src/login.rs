@@ -358,12 +358,20 @@ impl App {
 
     /// Accounts stored before enrollment resolved a picture (or whose
     /// enrollment-time fetch failed) have no avatar id for the UI to ask
-    /// for: resolve one in the background, once at startup.
+    /// for, and accounts whose cached picture file has gone have an id
+    /// the UI can only fail on: resolve (or re-resolve) one in the
+    /// background, once at startup. `resolve_account_avatar` re-downloads
+    /// when the marker's picture is missing, landing on the same
+    /// content id.
     pub(crate) fn request_account_avatar_backfill(&self) {
         let Some(account) = &self.config.account else {
             return;
         };
-        if account.avatar.is_some() {
+        if account
+            .avatar
+            .as_ref()
+            .is_some_and(|id| crate::avatar::cached(id))
+        {
             return;
         }
         let user_id = account.user_id;
@@ -383,17 +391,35 @@ impl App {
     /// and publish, so a connected UI fetches it through the usual avatar
     /// path instead of showing the initial.
     pub(crate) fn on_account_avatar_resolved(&mut self, user_id: u64, avatar: Option<String>) {
-        let Some(avatar) = avatar else {
-            return;
-        };
         if self
             .config
             .account
             .as_ref()
-            .is_none_or(|account| account.user_id != user_id || account.avatar.is_some())
+            .is_none_or(|account| account.user_id != user_id)
         {
             return;
         }
+        let Some(avatar) = avatar else {
+            // Still no picture: drop a stored id whose file is gone so
+            // the account stops advertising a picture that cannot be
+            // served. The next startup retries the resolution.
+            let stale = self.config.account.as_ref().is_some_and(|account| {
+                account
+                    .avatar
+                    .as_ref()
+                    .is_some_and(|id| !crate::avatar::cached(id))
+            });
+            if stale {
+                if let Some(account) = self.config.account.as_mut() {
+                    account.avatar = None;
+                }
+                self.auth.account = self.config.account.clone();
+                self.publish_auth();
+                self.publish_config();
+                self.queue_save();
+            }
+            return;
+        };
         if let Some(account) = self.config.account.as_mut() {
             account.avatar = Some(avatar.clone());
         }

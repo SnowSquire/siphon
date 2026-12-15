@@ -417,10 +417,15 @@ impl App {
         } else {
             ConnHealth::Connecting
         };
-        let account_avatar_due = config
-            .account
-            .as_ref()
-            .is_some_and(|account| account.avatar.is_none());
+        // Due when no picture was ever resolved, or when the resolved
+        // picture file is no longer in the cache: the stored id alone
+        // cannot be re-downloaded, but the account's user id can.
+        let account_avatar_due = config.account.as_ref().is_some_and(|account| {
+            account
+                .avatar
+                .as_ref()
+                .is_none_or(|id| !crate::avatar::cached(id))
+        });
         let channels: HashMap<u64, ChannelDetail> = HashMap::new();
         let auth = AuthView {
             account: config.account.clone(),

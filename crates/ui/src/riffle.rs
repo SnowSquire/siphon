@@ -1245,6 +1245,13 @@ impl UiState {
             UiEvent::Avatar { id, path } => {
                 if let Some(path) = path {
                     self.set_avatar(&id, path);
+                } else {
+                    // The daemon could not serve this id (its cache lost
+                    // the file). Forget the attempt so the next publish
+                    // carrying the id — e.g. the daemon's backfill after
+                    // re-caching it — asks again instead of the row
+                    // keeping its initials for the whole session.
+                    self.avatar_requests.borrow_mut().remove(&id);
                 }
             }
             UiEvent::Started { key, started } => self.started.set(Some((key, started))),

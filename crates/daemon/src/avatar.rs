@@ -71,6 +71,15 @@ pub fn path_for(id: &str) -> Option<PathBuf> {
     Some(dir()?.join(id))
 }
 
+/// Whether the picture named by `id` is actually in the cache. A stored
+/// id whose file has gone (cache cleared, install moved) is useless to
+/// the client — `GetAvatar` answers `NotFound` — so callers that hold an
+/// id from persisted state check this before trusting it.
+#[must_use]
+pub fn cached(id: &str) -> bool {
+    path_for(id).is_some_and(|path| path.exists())
+}
+
 /// The marker recording which id a profile URL produced.
 fn url_marker(url: &str) -> Option<PathBuf> {
     let key = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(url.as_bytes()));
@@ -163,6 +172,12 @@ mod tests {
         assert!(path_for(&"g".repeat(ID_LEN)).is_none());
         assert!(path_for(&"a".repeat(ID_LEN - 1)).is_none());
         assert!(path_for(&format!("{}.url", "a".repeat(ID_LEN))).is_none());
+    }
+
+    #[test]
+    fn an_unnameable_id_is_never_cached() {
+        assert!(!cached("not-a-hash"));
+        assert!(!cached("../avatar"));
     }
 
     /// What `id` produces has to be what `path_for` accepts, or a picture would
