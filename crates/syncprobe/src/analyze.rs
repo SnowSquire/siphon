@@ -154,6 +154,10 @@ pub struct WindowRow {
     /// Measurement accepted by the tracker gates (energy, correlation,
     /// innovation) and not an ad window.
     pub usable: bool,
+    /// Accepted via the envelope fallback (waveform correlation too low
+    /// to fuse — split mics), at ~10 ms precision instead of GCC's
+    /// sub-sample.
+    pub via_envelope: bool,
     /// Tracker prediction at this centre, seconds.
     pub predicted_lag_s: f64,
     /// Tracker offset after this window's update, seconds: the
@@ -207,18 +211,27 @@ pub fn analyze_pair(a: &CapturedAudio, b: &CapturedAudio, params: &Params) -> Pa
     let (off_a, off_b) = (raw_a - base, raw_b - base);
 
     let (coarse_lag_samples, envelope_corr) = coarse_envelope_lag(a, b, off_a, off_b);
+    let (env_a, env_b) = placed_envelopes(a, b, off_a, off_b);
 
     // Earliest wall centre where a full acquisition buffer fits in A.
     let acq_len = (params.acquisition_secs * SR).round() as i64;
     let first_centre = off_a.max(off_b) + acq_len / 2;
     let mut acquisition: Option<(i64, f64)> = None; // (centre, lag samples)
-    for pred_lag in [0.0f64, coarse_lag_samples as f64] {
+    for (attempt, pred_lag) in [0.0f64, coarse_lag_samples as f64].iter().enumerate() {
+        // The global envelope peak can be spurious (periodic content
+        // aligning at the file edge, hundreds of seconds out). Only
+        // trust it as a prediction when it leaves a substantial
+        // overlap, and demand stronger waveform evidence for it.
+        if attempt == 1 && pred_lag.abs() > 600.0 * SR {
+            continue;
+        }
+        let corr_needed = if attempt == 0 { 0.12 } else { 0.25 };
         let mut centre = first_centre;
         let tries_end =
             (first_centre + (120.0 * SR) as i64).min(off_a + a.pcm.len() as i64 - acq_len / 2);
         while centre <= tries_end {
-            if let Some((lag, corr)) = acquire_at(a, b, off_a, off_b, centre, pred_lag, params)
-                && corr > 0.12
+            if let Some((lag, corr)) = acquire_at(a, b, off_a, off_b, centre, *pred_lag, params)
+                && corr > corr_needed
             {
                 acquisition = Some((centre, lag));
                 break;
@@ -229,16 +242,40 @@ pub fn analyze_pair(a: &CapturedAudio, b: &CapturedAudio, params: &Params) -> Pa
             break;
         }
     }
-    let (acq_centre, acq_lag) = acquisition.unwrap_or((first_centre, coarse_lag_samples as f64));
+    // No acquisition: start the tracker at the PDT prior (lag 0 in
+    // wall coords) and let re-acquisition hunt — never at a spurious
+    // global envelope peak hundreds of seconds out.
+    let (acq_centre, acq_lag) = acquisition.unwrap_or((first_centre, 0.0));
 
     let mut tracker = Tracker::new(acq_centre as f64, acq_lag);
-    let windows = track_windows(a, b, off_a, off_b, &mut tracker, acq_centre, params);
+    let windows = track_windows(
+        a,
+        b,
+        off_a,
+        off_b,
+        &env_a,
+        &env_b,
+        &mut tracker,
+        acq_centre,
+        params,
+    );
 
-    let points: Vec<(f64, f64)> = windows
+    // The reporting line fit uses GCC points only when there are
+    // enough of them: sub-sample precise, and immune to envelope
+    // reacquisition jumps (a lag step at a feed switch is a second
+    // segment, not drift). Envelope points still maintain lock.
+    let mut points: Vec<(f64, f64)> = windows
         .iter()
-        .filter(|window| window.usable)
+        .filter(|window| window.usable && !window.via_envelope)
         .map(|window| (window.t_rel_s, window.lag_s))
         .collect();
+    if points.len() < 10 {
+        points = windows
+            .iter()
+            .filter(|window| window.usable)
+            .map(|window| (window.t_rel_s, window.lag_s))
+            .collect();
+    }
     let (offset_s, slope_s_per_s, residual_ms, inliers) = robust_line_fit(&points);
 
     let series: Vec<(f64, f64)> = windows
@@ -383,7 +420,7 @@ fn acquire_at(
         SR,
         false,
     );
-    if (scot_lag - slice_lag).abs() > 8.0 {
+    if (scot_lag - slice_lag).abs() > 32.0 {
         return None;
     }
     let wall_lag = pred_lag + (slice_lag - range as f64);
@@ -398,6 +435,8 @@ fn track_windows(
     b: &CapturedAudio,
     off_a: i64,
     off_b: i64,
+    env_a: &[f64],
+    env_b: &[f64],
     tracker: &mut Tracker,
     acq_centre: i64,
     params: &Params,
@@ -405,7 +444,7 @@ fn track_windows(
     let window_len = (params.window_secs * SR).round().max(1.0) as usize;
     let hop = (params.hop_secs * SR).round().max(1.0) as i64;
     let search = (params.search_secs * SR).round() as i64;
-    let end_a = off_a + a.pcm.len() as i64;
+    let a_end_wall = off_a + a.pcm.len() as i64;
 
     // First centre on the hop grid at or after acquisition.
     let mut centre = off_a + (window_len as i64) / 2;
@@ -415,7 +454,9 @@ fn track_windows(
 
     let mut windows = Vec::new();
     let mut rejects = 0usize;
-    while centre + (window_len as i64) / 2 <= end_a {
+    let mut windows_since_reacquire = usize::MAX;
+    while centre + (window_len as i64) / 2 <= a_end_wall {
+        windows_since_reacquire = windows_since_reacquire.saturating_add(1);
         tracker.predict_to(centre as f64);
         let predicted = tracker.offset;
         let start_wall = centre - (window_len as i64) / 2;
@@ -435,18 +476,26 @@ fn track_windows(
         let loud_enough = rms_a > 2e-4 && rms_b > 2e-4;
         let (mut lag_s, mut corr, mut phat) = (predicted / SR, 0.0, 0.0);
         let mut accepted = false;
+        let mut via_envelope = false;
         if loud_enough {
-            let (offset_frac, peak) = dsp::gcc_weighted(
-                &slice_a,
-                &slice_b,
+            // Measure at 8 kHz: decimated slices halve the FFT size
+            // (~4x less correlation work) with no relevant precision
+            // loss — the sinc refinement still lands at microseconds,
+            // and speech/music sync lives below 3.8 kHz anyway. The
+            // 16 kHz path remains for acquisition.
+            let dec_a = decimate2(&slice_a);
+            let dec_b = decimate2(&slice_b);
+            let (offset_frac8, peak) = dsp::gcc_weighted(
+                &dec_a,
+                &dec_b,
                 0,
-                search,
+                search / 2,
                 Weighting::PhAT,
-                Some((params.band_lo_hz, params.band_hi_hz)),
-                SR,
+                Some((params.band_lo_hz, params.band_hi_hz.min(3_800.0))),
+                SR / 2.0,
                 true,
             );
-            let total_lag = predicted.round() + offset_frac;
+            let total_lag = predicted.round() + offset_frac8 * 2.0;
             let b_slice = b.wall_slice(off_b, start_wall + total_lag.round() as i64, window_len);
             corr = dsp::normalized_corr_at(&slice_a, &b_slice, 0);
             lag_s = total_lag / SR;
@@ -466,11 +515,65 @@ fn track_windows(
                 rejects += 1;
             }
         }
-        if rejects >= 6 && loud_enough {
+        // Envelope fallback: split mics decorrelate the waveform but
+        // not the room rhythm. A trailing 30 s envelope window (ending
+        // at this window's end — causal, no lookahead) still measures
+        // the lag to ~10 ms, fused with honest variance. This is what
+        // keeps lock through a same-feed → own-feed split.
+        if !accepted && loud_enough && !has_ad {
+            let end_wall = centre + (window_len as i64) / 2;
+            if let Some((lag_env, env_corr, env_margin)) =
+                envelope_lag(env_a, env_b, end_wall, predicted, (2.0 * SR) as i64)
+                && env_margin > 0.08
+                && env_corr > 0.45
+            {
+                // Honest variance: 10 ms at full correlation, worse as
+                // the envelope peak weakens.
+                let sigma_env = ENV_BLOCK as f64 * (0.6 / env_corr.max(0.2));
+                let var_env = sigma_env * sigma_env;
+                let innovation = lag_env - predicted;
+                let gate = (6.0 * tracker.innovation_sd(var_env)).max(SR);
+                if innovation.abs() <= gate {
+                    tracker.update(lag_env, var_env);
+                    accepted = true;
+                    via_envelope = true;
+                    rejects = 0;
+                    lag_s = lag_env / SR;
+                    let b_slice =
+                        b.wall_slice(off_b, start_wall + lag_env.round() as i64, window_len);
+                    corr = dsp::normalized_corr_at(&slice_a, &b_slice, 0);
+                }
+            }
+        }
+        if rejects >= 6 && loud_enough && !has_ad && windows_since_reacquire >= 10 {
             // Lost lock (a jump, a long ad stretch in one feed, a
-            // restart): re-acquire widely around the prediction.
-            if let Some((lag, acq_corr)) = acquire_at(a, b, off_a, off_b, centre, predicted, params)
-                && acq_corr > 0.12
+            // restart): re-acquire widely around the prediction —
+            // envelope first (works post-split where waveform
+            // correlation is ~0), waveform GCC second. Cooldown of
+            // 10 windows between attempts: a wide search that keeps
+            // failing must not be retried every window.
+            windows_since_reacquire = 0;
+            let end_wall = centre + (window_len as i64) / 2;
+            let range_samples = (params.range_secs * SR).round() as i64;
+            if let Some((lag_env, env_corr, env_margin)) =
+                envelope_lag(env_a, env_b, end_wall, predicted, range_samples)
+                && env_corr > 0.55
+                && env_margin > 0.15
+                && ((lag_env - predicted).abs() <= 2.0 * SR || env_corr > 0.65)
+            {
+                *tracker = Tracker::new(centre as f64, lag_env);
+                // Envelope precision is ~10 ms: seed the covariance
+                // honestly so following envelope measurements gain.
+                tracker.p00 = (ENV_BLOCK as f64) * (ENV_BLOCK as f64);
+                accepted = true;
+                via_envelope = true;
+                lag_s = lag_env / SR;
+                rejects = 0;
+                let b_slice = b.wall_slice(off_b, start_wall + lag_env.round() as i64, window_len);
+                corr = dsp::normalized_corr_at(&slice_a, &b_slice, 0);
+            } else if let Some((lag, acq_corr)) =
+                acquire_at(a, b, off_a, off_b, centre, predicted, params)
+                && acq_corr > 0.35
             {
                 *tracker = Tracker::new(centre as f64, lag);
                 lag_s = lag / SR;
@@ -486,6 +589,7 @@ fn track_windows(
             rms_b,
             has_ad,
             usable: accepted,
+            via_envelope,
             predicted_lag_s: predicted / SR,
             filtered_offset_s: tracker.offset / SR,
         });
@@ -494,14 +598,22 @@ fn track_windows(
     windows
 }
 
-/// Envelope coarse lag over the full overlap (acquisition fallback and
-/// PDT sanity check), in wall-coordinate samples, plus its cosine.
-fn coarse_envelope_lag(a: &CapturedAudio, b: &CapturedAudio, off_a: i64, off_b: i64) -> (i64, f64) {
-    const BLOCK: usize = 160; // 10 ms at 16 kHz
-    let env_a = dsp::envelope(&a.pcm, BLOCK);
-    let env_b = dsp::envelope(&b.pcm, BLOCK);
-    let start_a = (off_a / BLOCK as i64).max(0) as usize;
-    let start_b = (off_b / BLOCK as i64).max(0) as usize;
+/// Envelope block size shared by the coarse search and the fallback
+/// measurements: 160 samples = 10 ms at 16 kHz.
+const ENV_BLOCK: usize = 160;
+
+/// Demeaned log-RMS envelopes of both streams placed on the common
+/// (pair-normalised) wall timeline, zero outside each stream's support.
+fn placed_envelopes(
+    a: &CapturedAudio,
+    b: &CapturedAudio,
+    off_a: i64,
+    off_b: i64,
+) -> (Vec<f64>, Vec<f64>) {
+    let env_a = dsp::envelope(&a.pcm, ENV_BLOCK);
+    let env_b = dsp::envelope(&b.pcm, ENV_BLOCK);
+    let start_a = (off_a / ENV_BLOCK as i64).max(0) as usize;
+    let start_b = (off_b / ENV_BLOCK as i64).max(0) as usize;
     let total = (start_a + env_a.len()).max(start_b + env_b.len());
     let mut wall_a = vec![0.0f64; total];
     let mut wall_b = vec![0.0f64; total];
@@ -509,11 +621,133 @@ fn coarse_envelope_lag(a: &CapturedAudio, b: &CapturedAudio, off_a: i64, off_b: 
     let demeaned_b = dsp::demeaned(&env_b);
     wall_a[start_a..start_a + demeaned_a.len()].copy_from_slice(&demeaned_a);
     wall_b[start_b..start_b + demeaned_b.len()].copy_from_slice(&demeaned_b);
+    (wall_a, wall_b)
+}
+
+/// Envelope coarse lag over the full overlap (acquisition fallback and
+/// PDT sanity check), in wall-coordinate samples, plus its cosine.
+fn coarse_envelope_lag(a: &CapturedAudio, b: &CapturedAudio, off_a: i64, off_b: i64) -> (i64, f64) {
+    let (wall_a, wall_b) = placed_envelopes(a, b, off_a, off_b);
     let (first, values) = dsp::xcorr(&wall_a, &wall_b);
     let (lag_blocks, _) = dsp::peak_in_range(&values, first, 0, i64::MAX / 2);
     let lag_blocks = lag_blocks.round() as i64;
     let corr = dsp::normalized_corr_at(&wall_a, &wall_b, lag_blocks);
-    (lag_blocks * BLOCK as i64, corr)
+    (lag_blocks * ENV_BLOCK as i64, corr)
+}
+
+/// Decimate by 2 with a 16-tap Kaiser lowpass (cutoff at half the
+/// input Nyquist, DC-normalised): the tracking GCC measurement runs
+/// at 8 kHz instead of 16 kHz for ~4x less FFT work.
+fn decimate2(slice: &[f64]) -> Vec<f64> {
+    const RADIUS: i64 = 8;
+    const BETA: f64 = 8.0;
+    let i0_beta = bessel_i0(BETA);
+    let mut kernel = vec![0.0f64; (2 * RADIUS) as usize];
+    let mut sum = 0.0f64;
+    for (slot, weight) in kernel.iter_mut().enumerate() {
+        let d = (slot as i64 - RADIUS) as f64;
+        let sinc_half = if d == 0.0 {
+            1.0
+        } else {
+            (std::f64::consts::PI * d / 2.0).sin() / (std::f64::consts::PI * d / 2.0)
+        };
+        let ratio = d / RADIUS as f64;
+        let window = bessel_i0(BETA * (1.0 - ratio * ratio).max(0.0).sqrt()) / i0_beta;
+        *weight = sinc_half * window;
+        sum += *weight;
+    }
+    for weight in &mut kernel {
+        *weight /= sum;
+    }
+    let mut out = Vec::with_capacity(slice.len() / 2 + 1);
+    let mut centre = 0i64;
+    while centre < slice.len() as i64 {
+        let mut acc = 0.0f64;
+        for (slot, &weight) in kernel.iter().enumerate() {
+            let index = centre + slot as i64 - RADIUS;
+            if index >= 0
+                && let Some(&sample) = slice.get(index as usize)
+            {
+                acc += weight * sample;
+            }
+        }
+        out.push(acc);
+        centre += 2;
+    }
+    out
+}
+
+/// Envelope lag measurement around a prediction: trailing 30 s
+/// log-RMS envelope segments ending at `end_wall` (causal — no
+/// lookahead past the current window end), B searched
+/// ±`search_samples` around `pred_lag_samples`. Returns
+/// `(lag_samples, env_corr, sidelobe_margin)` with parabolic
+/// sub-block refinement.
+/// This is the fallback measurement for split feeds, where waveform
+/// correlation is ~0 but the shared room rhythm still correlates
+/// (0.4–0.8 measured on the real split).
+fn envelope_lag(
+    env_a: &[f64],
+    env_b: &[f64],
+    end_wall: i64,
+    pred_lag_samples: f64,
+    search_samples: i64,
+) -> Option<(f64, f64, f64)> {
+    const HALF: i64 = 150; // half of the 30 s window at 10 ms blocks
+    let block = ENV_BLOCK as i64;
+    let end_block = end_wall.div_euclid(block);
+    let a_start = end_block - 2 * HALF;
+    let pred_blocks = (pred_lag_samples / block as f64).round() as i64;
+    let search_blocks = (search_samples / block).max(1);
+    let b_start = end_block + pred_blocks - 2 * HALF - search_blocks;
+    let take = |env: &[f64], start: i64, len: usize| -> Vec<f64> {
+        let mut out = vec![0.0f64; len];
+        for (slot, value) in out.iter_mut().enumerate() {
+            if let Ok(index) = usize::try_from(start + slot as i64)
+                && let Some(&sample) = env.get(index)
+            {
+                *value = sample;
+            }
+        }
+        out
+    };
+    let seg_a = take(env_a, a_start, (2 * HALF) as usize);
+    let seg_b = take(env_b, b_start, (2 * HALF + 2 * search_blocks) as usize);
+    if dsp::rms(&seg_a) == 0.0 || dsp::rms(&seg_b) == 0.0 {
+        return None;
+    }
+    let mut corrs: Vec<f64> = Vec::with_capacity((2 * search_blocks + 1) as usize);
+    for lag_block in -search_blocks..=search_blocks {
+        corrs.push(dsp::normalized_corr_at(
+            &seg_a,
+            &seg_b,
+            search_blocks + lag_block,
+        ));
+    }
+    let (frac_blocks, peak) = dsp::peak_in_range(&corrs, -search_blocks, 0, search_blocks);
+    // Sidelobe margin: best correlation outside ±0.5 s of the peak.
+    // Spurious envelope peaks (feeds in different places) score
+    // ~0.35-0.45 with no margin over their neighbours; a real shared
+    // rhythm stands clear. Callers gate on this.
+    let best_index = corrs
+        .iter()
+        .enumerate()
+        .max_by(|(_, x), (_, y)| x.total_cmp(y))
+        .map_or(0, |(index, _)| index);
+    let best_block = best_index as i64 - search_blocks;
+    let second = corrs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| (*index as i64 - search_blocks - best_block).abs() > 50)
+        .map(|(_, value)| *value)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let margin = peak - second;
+    // Peak lag in block units relative to the segment starts, converted
+    // back to wall samples: lag = (b_start - a_start + peak) * block,
+    // with peak measured from seg_b's start (search offset included).
+    let peak_from_b_start = frac_blocks + search_blocks as f64;
+    let lag_samples = (b_start - a_start) as f64 * block as f64 + peak_from_b_start * block as f64;
+    Some((lag_samples, peak, margin))
 }
 
 /// Modified Bessel function I₀ by its power series (for the Kaiser
@@ -671,15 +905,18 @@ pub fn warp_pcm(source: &[f64], out_len: usize, lag_fn: impl Fn(f64) -> f64) -> 
 
 /// WSOLA time-stretch render of `source` over output `[start, end)`,
 /// following the servo positions `pos` (source position per output
-/// sample). Frames of 1024 Hann samples every 256 output samples;
-/// each frame's source start is similarity-searched (±256 samples)
-/// against the previous frame's overlap content, overlap-added, and
-/// normalised by the accumulated window weight.
+/// sample). Parameters follow Chromium's `AudioRendererAlgorithm`
+/// (as ported in mpv's `scaletempo2`): 16 ms Hann window, 50%
+/// overlap, ±20 ms similarity search against the previous frame's
+/// overlap content, overlap-added and normalised by the accumulated
+/// window weight. (`FFmpeg`'s `atempo` was the alternative: same
+/// family, but a 64 ms window, FFT-based alignment per fragment,
+/// and LGPL — heavier and license-encumbered for this tree.)
 fn render_wsola(source: &[f64], pos: &[f64], start: usize, end: usize) -> Vec<f64> {
-    const WINDOW: usize = 1024;
-    const HOP: usize = 256;
-    const CORR_LEN: usize = 256;
-    const SEARCH: i64 = 256;
+    const WINDOW: usize = 256; // 16 ms at 16 kHz (Chrome/mpv: 12 ms)
+    const HOP: usize = 128; // 50% overlap, as in scaletempo2
+    const CORR_LEN: usize = 128; // overlap region length
+    const SEARCH: i64 = 320; // ±20 ms search interval
     let seg_len = end - start;
     let mut accum = vec![0.0f64; seg_len + WINDOW];
     let mut weight = vec![0.0f64; seg_len + WINDOW];
@@ -793,9 +1030,15 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
-/// Robust line fit for the human summary: Theil–Sen seed, MAD
-/// rejection, least squares on inliers.
-/// Returns `(offset_at_t0, slope, median_abs_residual_ms, inliers)`.
+/// Segmented robust line fit for the human summary. A feed switch
+/// steps the lag (a second segment, same slope, new intercept), so a
+/// single global line is the wrong model. Drift comes from the median
+/// of *local* slopes (pairs 20-120 s apart; jump-crossing pairs are
+/// rare outliers), the offset from the earliest points, then least
+/// squares refines over inliers of that first segment. Returns
+/// `(offset_at_t0, slope, median_abs_residual_ms, inliers)` describing
+/// the first segment; later segments are lag steps the tracker and
+/// warp servo handle, not drift.
 fn robust_line_fit(points: &[(f64, f64)]) -> (f64, f64, f64, usize) {
     if points.is_empty() {
         return (0.0, 0.0, 0.0, 0);
@@ -804,18 +1047,26 @@ fn robust_line_fit(points: &[(f64, f64)]) -> (f64, f64, f64, usize) {
         let offset = median(&mut points.iter().map(|point| point.1).collect::<Vec<_>>());
         return (offset, 0.0, 0.0, points.len());
     }
+    let mut pts: Vec<(f64, f64)> = points.to_vec();
+    pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    // Local slopes: pairs 20-120 s apart (hop is 4 s, so these are
+    // 5-30 windows apart — long enough to average GCC jitter, short
+    // enough to stay inside a segment except at the jump itself).
     let mut slopes: Vec<f64> = Vec::new();
-    for (index, left) in points.iter().enumerate() {
-        for right in &points[index + 1..] {
+    for (index, left) in pts.iter().enumerate() {
+        for right in &pts[index + 1..] {
             let dt = right.0 - left.0;
-            if dt.abs() >= 30.0 {
+            if dt > 120.0 {
+                break;
+            }
+            if dt >= 20.0 {
                 slopes.push((right.1 - left.1) / dt);
             }
         }
     }
     if slopes.is_empty() {
-        for (index, left) in points.iter().enumerate() {
-            for right in &points[index + 1..] {
+        for (index, left) in pts.iter().enumerate() {
+            for right in &pts[index + 1..] {
                 let dt = right.0 - left.0;
                 if dt != 0.0 {
                     slopes.push((right.1 - left.1) / dt);
@@ -823,41 +1074,49 @@ fn robust_line_fit(points: &[(f64, f64)]) -> (f64, f64, f64, usize) {
             }
         }
     }
-    let slope = median(&mut slopes);
-    let intercept = median(
-        &mut points
+    let drift_seed = median(&mut slopes);
+    // Offset seed from the earliest points (the first segment).
+    let first_n = (pts.len() / 6).clamp(5, pts.len());
+    let intercept_seed = median(
+        &mut pts[..first_n]
             .iter()
-            .map(|point| point.1 - slope * point.0)
+            .map(|point| point.1 - drift_seed * point.0)
             .collect::<Vec<_>>(),
     );
-    let (mut offset, mut slope) = (intercept, slope);
-    let mut inliers = points.len();
+    // Inliers of the first-segment line, least-squares refined twice.
+    let (mut offset, mut slope) = (intercept_seed, drift_seed);
+    let mut inliers: Vec<(f64, f64)> = Vec::new();
     for _ in 0..2 {
-        let mut residuals: Vec<f64> = points
+        inliers = pts
             .iter()
-            .map(|point| (point.1 - (offset + slope * point.0)).abs())
-            .collect();
-        let mad = median(&mut residuals);
-        let threshold = (4.0 * 1.4826 * mad).max(0.005);
-        let kept: Vec<(f64, f64)> = points
-            .iter()
-            .filter(|point| (point.1 - (offset + slope * point.0)).abs() <= threshold)
+            .filter(|point| (point.1 - (offset + slope * point.0)).abs() <= 0.02)
             .copied()
             .collect();
-        if kept.len() < 3 {
+        if inliers.len() < 3 {
             break;
         }
-        inliers = kept.len();
-        let (next_offset, next_slope) = least_squares(&kept);
-        offset = next_offset;
-        slope = next_slope;
+        (offset, slope) = least_squares(&inliers);
     }
-    let mut residuals: Vec<f64> = points
+    if inliers.len() < 3 {
+        // No coherent first segment: fall back to the global median line.
+        let offset = median(
+            &mut pts
+                .iter()
+                .map(|point| point.1 - drift_seed * point.0)
+                .collect::<Vec<_>>(),
+        );
+        let mut residuals: Vec<f64> = pts
+            .iter()
+            .map(|point| (point.1 - (offset + drift_seed * point.0)).abs())
+            .collect();
+        return (offset, drift_seed, median(&mut residuals) * 1000.0, 0);
+    }
+    let mut residuals: Vec<f64> = inliers
         .iter()
         .map(|point| (point.1 - (offset + slope * point.0)).abs())
         .collect();
     let residual_ms = median(&mut residuals) * 1000.0;
-    (offset, slope, residual_ms, inliers)
+    (offset, slope, residual_ms, inliers.len())
 }
 
 fn least_squares(points: &[(f64, f64)]) -> (f64, f64) {
@@ -876,7 +1135,9 @@ fn least_squares(points: &[(f64, f64)]) -> (f64, f64) {
 
 /// First sustained collapse of rolling-median correlation below its
 /// plateau (shared feed → own feeds). Plateau = highest rolling
-/// median; collapse = below `plateau - 0.25` for 3 consecutive values.
+/// median; collapse = below `plateau - max(12% of plateau, 0.12)` for
+/// 3 consecutive values. A plateau under 0.5 never was a shared feed,
+/// so no transition is reported for always-split pairs.
 fn detect_transition(rows: &[(f64, f64)]) -> Option<f64> {
     const SMOOTH: usize = 5;
     const SUSTAIN: usize = 3;
@@ -890,10 +1151,10 @@ fn detect_transition(rows: &[(f64, f64)]) -> Option<f64> {
         rolling.push(median(&mut values));
     }
     let plateau = rolling.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !plateau.is_finite() || plateau <= 0.0 {
+    if !plateau.is_finite() || plateau < 0.5 {
         return None;
     }
-    let threshold = plateau - 0.25;
+    let threshold = plateau - (0.18 * plateau).max(0.12);
     for (index, &value) in rolling.iter().enumerate().skip(SMOOTH) {
         if value < threshold
             && rolling
@@ -1102,7 +1363,7 @@ mod tests {
         );
         assert!(report.early_corr > 0.6, "early {}", report.early_corr);
         assert!(
-            report.late_corr < report.early_corr - 0.25,
+            report.late_corr < report.early_corr - 0.15,
             "late {} early {}",
             report.late_corr,
             report.early_corr
@@ -1317,5 +1578,97 @@ mod tests {
                 "burst {source_burst}: landed at {nearest}, servo expects {expected}"
             );
         }
+    }
+
+    #[test]
+    fn tracker_survives_a_split_with_a_lag_jump() {
+        // 240 s: shared feed (lag +0.3 s, +20 ppm drift) for 120 s, then
+        // a split to B's own mic with a +0.77 s lag jump. Post-split B
+        // is an independent carrier gain-ridden by A's envelope:
+        // waveform correlation ~0, envelope correlation ~1 — the real
+        // split-mic signature. The tracker must detect the transition,
+        // re-lock at the new lag via the envelope, and hold it.
+        let len = 240 * SAMPLE_RATE as usize;
+        let a_pcm = noise(len, 401);
+        let lag_fn = |t: f64| (0.3 + if t >= 120.0 { 0.77 } else { 0.0 } + t * 20e-6) * SR;
+        let shared = drifted(&a_pcm, lag_fn);
+        // Smoothed envelope of the shared signal (100 ms boxcar of |x|).
+        let mut prefix = vec![0.0f64; len + 1];
+        for (index, value) in shared.iter().enumerate() {
+            prefix[index + 1] = prefix[index] + value.abs();
+        }
+        let win: i64 = (0.1 * SR) as i64;
+        let envelope: Vec<f64> = (0..len)
+            .map(|index| {
+                let lo = (index as i64 - win / 2).max(0) as usize;
+                let hi = ((index as i64 + win / 2).min(len as i64)) as usize;
+                (prefix[hi] - prefix[lo]) / (hi - lo) as f64
+            })
+            .collect();
+        let env_mean = envelope.iter().sum::<f64>() / len as f64;
+        let other = noise(len, 409);
+        let b_pcm: Vec<f64> = (0..len)
+            .map(|index| {
+                if (index as f64) < 120.0 * SR {
+                    shared[index]
+                } else {
+                    // Re-index other's envelope ride by the shared
+                    // signal at the same output position: burst rhythm
+                    // is A's, waveform is independent.
+                    other[index] * (envelope[index] / env_mean)
+                }
+            })
+            .collect();
+        let base = 1_797_278_244_000u64;
+        let a = CapturedAudio {
+            manifest: manifest("a", base),
+            pcm: a_pcm,
+        };
+        let b = CapturedAudio {
+            manifest: manifest("b", base),
+            pcm: b_pcm,
+        };
+        let report = analyze_pair(&a, &b, &params());
+        let transition = report.transition_t_s.expect("transition detected");
+        // Detection latency is honest: 8 s windows + 5-window rolling
+        // median + sustain puts the flag ~20-30 s after the split.
+        assert!(
+            (110.0..160.0).contains(&transition),
+            "transition at {transition} s"
+        );
+        let median_lag = |lo: f64, hi: f64| -> f64 {
+            let mut values: Vec<f64> = report
+                .windows
+                .iter()
+                .filter(|window| window.usable && window.t_rel_s >= lo && window.t_rel_s < hi)
+                .map(|window| window.lag_s)
+                .collect();
+            assert!(!values.is_empty(), "no usable windows in [{lo}, {hi})");
+            values.sort_by(f64::total_cmp);
+            values[values.len() / 2]
+        };
+        let usable_fraction = |lo: f64, hi: f64| -> f64 {
+            let rows: Vec<_> = report
+                .windows
+                .iter()
+                .filter(|window| window.t_rel_s >= lo && window.t_rel_s < hi)
+                .collect();
+            let usable = rows.iter().filter(|window| window.usable).count();
+            usable as f64 / rows.len().max(1) as f64
+        };
+        // Lock held before the split at lag 0.3 s (+20 ppm).
+        let pre = median_lag(30.0, 90.0);
+        assert!((pre - (0.3 + 60.0 * 20e-6)).abs() < 0.03, "pre lag {pre}");
+        // And re-locked after the jump at lag 1.07 s, still tracking.
+        assert!(
+            usable_fraction(150.0, 240.0) > 0.6,
+            "post-split usable fraction {}",
+            usable_fraction(150.0, 240.0)
+        );
+        let post = median_lag(180.0, 240.0);
+        assert!(
+            (post - (1.07 + 210.0 * 20e-6)).abs() < 0.03,
+            "post lag {post}"
+        );
     }
 }

@@ -56,21 +56,37 @@ measured lag in wall coordinates is then the residual to correct.
    iterative continuous-GCC maximization is the same idea), fuse with
    variance scaled by the plain correlation at the measured lag.
    Ad windows and silent windows never fuse; six consecutive rejects
-   trigger wide re-acquisition. Cost per window is a few FFTs of
-   ≤262144 points plus the refinement search: single-digit
-   milliseconds against multi-second hops, i.e. orders of magnitude
-   faster than real time (analyze prints the measured factor). On a
-   live 30 s ring the *prediction* carries the offset between hops,
-   extrapolated over at most the ring age — ppm drift over 30 s is
-   sub-millisecond, so the live edge never waits for a measurement.
+   trigger wide re-acquisition (10-window cooldown between attempts).
+   Two live-cost choices, measured: the GCC measurement runs on
+   **8 kHz decimated slices** (16-tap Kaiser decimation, band-limited
+   to 3.8 kHz — ~4× less FFT work, no relevant precision loss), and
+   the sinc refinement runs 10 golden-section iterations (~0.02
+   samples). On the real 900 s pairs this is 23× realtime in release
+   (baseline was 5×). On a live 30 s ring the *prediction* carries
+   the offset between hops, extrapolated over at most the ring age —
+   ppm drift over 30 s is sub-millisecond, so the live edge never
+   waits for a measurement.
+   - **Envelope fallback** (the split-feed case): when waveform
+     correlation collapses (own mics), a trailing 30 s log-RMS
+     envelope measurement (causal — window ends at the GCC window's
+     end, no lookahead) still tracks the lag to ~10 ms, gated on
+     correlation + sidelobe margin and fused with correlation-scaled
+     variance. Envelope re-acquisition (corr > 0.55, margin > 0.15,
+     jump-size-dependent evidence) re-locks after feed-switch lag
+     jumps where waveform re-acquisition can never fire. Without
+     shared acoustics (feeds in different places) the gates reject
+     and the tracker coasts on prediction — measured behaviour.
 3. **Report**: robust line fit (Theil–Sen + MAD rejection + least
-   squares) over accepted windows for the human summary
-   (offset@t=0, drift ppm, residual ms); per-window filtered state for
-   machines. The plain correlation at the tracked lag is the
-   same-feed detector: ~1.0 while both carry the identical feed,
-   collapsing when each switches to their own mic while the lag line
-   continues through the switch (`transition_t_s` = first sustained
-   collapse of the rolling median below plateau − 0.25).
+   squares) over **GCC-accepted points only** for the human summary
+   (offset@t=0, drift ppm, residual ms) — envelope points maintain
+   lock but would only add ~10 ms noise (and jump segments) to the
+   fit; per-window filtered state for machines. The plain
+   correlation at the tracked lag is the same-feed detector: ~1.0
+   while both carry the identical feed, collapsing when each
+   switches to their own mic while the lag line continues through
+   the switch (`transition_t_s` = first sustained collapse of the
+   rolling median below plateau − max(18% of plateau, 0.12); no
+   transition is reported when the plateau never reaches 0.5).
 4. **Warp**: `warp` resamples B onto A's timeline sample-by-sample,
    which is the continuous correction a player applies. Two regimes
    (the distinction matters):
@@ -153,7 +169,7 @@ stableronaldo 19:57:25Z, adapt 19:57:27Z. First 15 min captured
 Expectation to verify: jasontheween/adapt share one feed for roughly
 the first 10 min, then split to their own feeds side by side.
 
-RESULTS (first three pairs analyzed; full six-channel run pending):
+RESULTS:
 
 - Early shared feed (all three): the first ~3 minutes are one ingest
   on every channel (only overlays/chat/sub-alerts differ), measured
@@ -179,14 +195,46 @@ RESULTS (first three pairs analyzed; full six-channel run pending):
     Park City plaza at 8:00 and 9:00 while Jason/Adapt remain inside.
   - So: Jason next to Adapt through 7–9 min (data + frames agree);
     next to Stable at ~7:00, not at 8:00–9:00.
-- Tracker limitation found by this capture: after a feed switch the
-  plain correlation is ~0, so waveform-correlation re-acquisition
-  (threshold 0.12) can never re-lock, and Stable's +0.77 s post-switch
-  shift sits just outside the ±0.75 s tracking gate. Re-acquisition
-  needs an envelope-correlation stage (envelope above locks at
-  0.4–0.8 on split feeds). Jason↔Adapt's fitted −82 ppm drift is also
-  suspect — decoded PCM lengths differ by 1.8 s over 900 s; treat
-  large drifts as a decode/timestamp artifact until proven clock.
+- Tracker limitation found by this capture, since fixed: after a feed
+  switch the plain correlation is ~0, so waveform-correlation
+  re-acquisition can never re-lock, and Stable's +0.77 s post-switch
+  shift sits just outside the ±0.75 s tracking gate. The envelope
+  fallback + envelope re-acquisition (stage 2) now hold lock through
+  the split: Jason↔Stable re-locks at lag +0.90 s and holds it
+  400–700 s, Adapt↔Stable at +1.25 s through the end, Jason↔Adapt
+  tracks continuously (75 GCC inliers, drift −80.6 ppm vs the
+  PDT-free direct measurement −72 ppm; GCC-only line fits are
+  transitive to 5 ms across the three pairs). Where no shared
+  acoustics remain (Stable outside, others inside, ~8:00–9:00) the
+  gates reject and the tracker coasts on prediction, with only
+  sparse spurious windows accepted. Known wart: the final Kalman
+  skew state is meaningless after late envelope reacquisitions
+  (it is a diagnostic only; the filtered offset series and the
+  GCC line fit are the products). Jason↔Adapt's ~−80 ppm drift may
+  partly be a decode/timestamp artifact (decoded PCM lengths differ
+  by 1.8 s over 900 s) — the tracker corrects the decoded timelines
+  either way, which is what playback hears.
+- Speed (release, 900 s pairs): baseline 179 s/pair (5× realtime,
+  69/220 accepted) → **39 s/pair (23× realtime)** with lock retained,
+  via 8 kHz decimated GCC measurement, 10-iteration sinc refinement,
+  slice-concat correlation reorder, and iterator FFT butterflies.
+  Per-hop live cost is ~0.2 s against a 4 s hop — seamless with 20×
+  margin. Component baseline (262144-point FFT): ~20 ms/call, the
+  dominant cost; decimation quarters the number of such FFTs.
+- Bug found by the all-pairs run: `correlation_from_spectrum` had
+  the lag range backwards for unequal-length signals
+  (`[-(b_len-1), a_len-1]` instead of `[-(a_len-1), b_len-1]`), so
+  acquisition peaks beyond `a_len-1` were clipped — Jason↔Lacy and
+  Lacy↔Marlon acquired at spurious global envelope peaks (−841 s,
+  +558 s) instead of the true ±30 s-search lags. Equal-length
+  windows (the tracker) masked it. Fixed + regression test;
+  afterwards Jason↔Lacy acquires at +0.789 s and Lacy↔Marlon at
+  +0.345 s (transitivity via Adapt predicts +0.795/+0.340).
+  All-pairs first-segment offsets are transitive to ~5 ms, drifts
+  are single-digit ppm except Jason↔Adapt's −80 ppm (see above),
+  and every pair's GCC line-fit residual is ≤3 ms. Silky is on his
+  own feed from the start (early waveform corr ~0.1 vs everyone)
+  but still tracks by envelope when co-located.
 
 ## Open risks / next steps
 
@@ -209,8 +257,9 @@ RESULTS (first three pairs analyzed; full six-channel run pending):
   renders — do not exist in the live path.)
 - Drift is modelled linear (offset + skew). Buffer underruns or
   ingest restarts appear as lag steps: the tracker gates them out and
-  re-acquires after six rejects (envelope re-acquisition still TODO —
-  see the Stable +0.77 s case above); at render time the warp servo
+  re-acquires after six rejects (envelope re-acquisition if shared
+  acoustics remain — see the Stable +0.77 s case above); at render
+  time the warp servo
   absorbs steps by tempo catch-up, never by splicing.
 - If a pair's content is music-only or near-silent for long stretches,
   GCC-PHAT measurements thin out; skew prediction carries through

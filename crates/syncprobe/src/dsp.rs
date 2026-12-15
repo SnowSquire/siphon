@@ -21,24 +21,30 @@ pub struct C64 {
 }
 
 impl C64 {
+    #[inline]
     const fn new(re: f64, im: f64) -> Self {
         Self { re, im }
     }
+    #[inline]
     const fn mul(self, other: Self) -> Self {
         Self::new(
             self.re * other.re - self.im * other.im,
             self.re * other.im + self.im * other.re,
         )
     }
+    #[inline]
     const fn conj(self) -> Self {
         Self::new(self.re, -self.im)
     }
+    #[inline]
     fn abs(self) -> f64 {
         self.re.hypot(self.im)
     }
+    #[inline]
     const fn add(self, other: Self) -> Self {
         Self::new(self.re + other.re, self.im + other.im)
     }
+    #[inline]
     const fn sub(self, other: Self) -> Self {
         Self::new(self.re - other.re, self.im - other.im)
     }
@@ -72,17 +78,18 @@ pub fn fft(data: &mut [C64], inverse: bool) {
     while len <= n {
         let angle = 2.0 * std::f64::consts::PI / len as f64 * if inverse { 1.0 } else { -1.0 };
         let w_len = C64::new(angle.cos(), angle.sin());
-        let mut start = 0;
-        while start < n {
+        // Iterator inner loop over split halves: no bounds checks in
+        // the hot path (measured ~2x faster than indexed butterflies).
+        for chunk in data.chunks_exact_mut(len) {
+            let (left, right) = chunk.split_at_mut(len / 2);
             let mut w = C64::new(1.0, 0.0);
-            for k in 0..len / 2 {
-                let u = data[start + k];
-                let v = data[start + k + len / 2].mul(w);
-                data[start + k] = u.add(v);
-                data[start + k + len / 2] = u.sub(v);
+            for (l_value, r_value) in left.iter_mut().zip(right.iter_mut()) {
+                let u = *l_value;
+                let v = r_value.mul(w);
+                *l_value = u.add(v);
+                *r_value = u.sub(v);
                 w = w.mul(w_len);
             }
-            start += len;
         }
         len <<= 1;
     }
@@ -117,18 +124,23 @@ pub fn xcorr(a: &[f64], b: &[f64]) -> (i64, Vec<f64>) {
     correlation_from_spectrum(&circular, a.len(), b.len())
 }
 
-/// Reorder a circular correlation spectrum into ascending linear lags
-/// `-(b_len - 1) ..= a_len - 1`.
+/// Reorder a circular correlation spectrum into ascending linear lags.
+/// For `corr[lag] = sum_n a[n] * b[n + lag]`, lag runs
+/// `-(a_len - 1) ..= b_len - 1` (a's last sample against b's first at
+/// the low end, a's first against b's last at the high end) — note
+/// this is *not* symmetric when the signals differ in length, and
+/// getting it backwards clips true peaks for short-vs-long slices
+/// (acquisition). Negative lags live at the tail of the circular
+/// array, positive at the head: two slice copies, no per-element
+/// modular arithmetic.
 fn correlation_from_spectrum(circ: &[f64], a_len: usize, b_len: usize) -> (i64, Vec<f64>) {
     let n = circ.len();
-    let first = -(b_len as i64) + 1;
-    let count = a_len + b_len - 1;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let lag = first + i as i64;
-        let index = lag.rem_euclid(n as i64) as usize;
-        out.push(circ[index]);
+    let first = -(a_len as i64) + 1;
+    let mut out = Vec::with_capacity(a_len + b_len - 1);
+    if a_len > 1 {
+        out.extend_from_slice(&circ[n - (a_len - 1)..]);
     }
+    out.extend_from_slice(&circ[..b_len]);
     (first, out)
 }
 
@@ -235,7 +247,8 @@ fn continuous_corr(whitened: &[C64], n: usize, tau: f64) -> f64 {
 }
 
 /// Maximize `continuous_corr` over `lag ± 1` by golden-section search.
-/// ~28 iterations take the bracket from 2 samples to below 1e-4 samples.
+/// 10 iterations take the bracket from 2 samples to ~0.02 samples —
+/// far below audio-sync relevance and half the cost of 20.
 fn refine_subsample(whitened: &[C64], n: usize, lag: i64) -> f64 {
     let centre = lag as f64;
     let (mut lo, mut hi) = (centre - 1.0, centre + 1.0);
@@ -244,7 +257,7 @@ fn refine_subsample(whitened: &[C64], n: usize, lag: i64) -> f64 {
     let mut d = lo + inv_phi * (hi - lo);
     let mut fc = continuous_corr(whitened, n, c);
     let mut fd = continuous_corr(whitened, n, d);
-    for _ in 0..20 {
+    for _ in 0..10 {
         if fc > fd {
             hi = d;
             d = c;
@@ -481,6 +494,24 @@ mod tests {
     }
 
     #[test]
+    fn xcorr_finds_a_delay_beyond_a_len_for_unequal_lengths() {
+        // Regression: acquisition slices are short-vs-long (480k vs
+        // 1.44M); the true slice lag can exceed a_len - 1. Lag range
+        // is [-(a_len-1), b_len-1], and the peak must be found there.
+        let a = noise(512, 67);
+        // b = a embedded starting at offset 700 (> a_len), zeros elsewhere.
+        let mut b = vec![0.0f64; 2048];
+        b[700..700 + a.len()].copy_from_slice(&a);
+        let (first, values) = xcorr(&a, &b);
+        let (lag, _) = peak_in_range(&values, first, 700, 100);
+        assert!((lag - 700.0).abs() < 1.0, "unequal-length lag {lag}");
+        // And the mirror: short b against long a.
+        let (first, values) = xcorr(&b, &a);
+        let (lag, _) = peak_in_range(&values, first, -700, 100);
+        assert!((lag + 700.0).abs() < 1.0, "mirror lag {lag}");
+    }
+
+    #[test]
     fn xcorr_finds_a_negative_delay() {
         let a = noise(512, 13);
         // b leads a by 41: b[n] = a[n + 41] truncated, i.e. lag -41.
@@ -619,6 +650,37 @@ mod tests {
         let b = delayed(&a, 100, 0.0, 37);
         assert!(normalized_corr_at(&a, &b, 100) > 0.99);
         assert!(normalized_corr_at(&a, &b, 0).abs() < 0.2);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark, run explicitly"]
+    fn bench_gcc_components() {
+        use std::time::Instant;
+        let a = noise(128_000, 71);
+        let b = delayed(&a, 5000, 0.1, 73);
+        let reps = 30;
+        let t = Instant::now();
+        for _ in 0..reps {
+            let _ = gcc_phat(&a, &b, 0, 12_000);
+        }
+        eprintln!("gcc_phat(refine) x{reps}: {:?}", t.elapsed());
+        let t = Instant::now();
+        for _ in 0..reps {
+            let _ = gcc_weighted(&a, &b, 0, 12_000, Weighting::PhAT, None, 16_000.0, false);
+        }
+        eprintln!("gcc_weighted(parabolic) x{reps}: {:?}", t.elapsed());
+        let (whitened, n) = gcc_spectrum(&a, &b, Weighting::PhAT, None, 16_000.0);
+        let t = Instant::now();
+        for _ in 0..reps {
+            let _ = refine_subsample(&whitened, n, 5000);
+        }
+        eprintln!("refine_subsample x{reps}: {:?}", t.elapsed());
+        let mut buf = vec![C64::default(); 262_144];
+        let t = Instant::now();
+        for _ in 0..reps {
+            fft(&mut buf, false);
+        }
+        eprintln!("fft262k x{reps}: {:?}", t.elapsed());
     }
 
     #[test]
