@@ -30,35 +30,33 @@ no EventSub socket in v1.
 |---|---|---|
 | Chat messages, replies, deletions, room state | Twitch IRC over WebSocket (`irc-ws.chat.twitch.tv:443`), reusing `http/ws.rs` | One socket joins up to 100 rooms; `PRIVMSG` tags already carry badges, emote ranges, reply/thread parents, shared-chat source and bits. EventSub would mean a REST subscription lifecycle per channel (welcome-window subscribes, revocations, cost accounting) for the same data, and needs the `user:read:chat` scope the TV client may not issue (Phase 0 probe). The normalized message model below keeps an EventSub swap cheap later. |
 | Pinned-message and prediction/poll events | Hermes topics on the existing socket | `pinned-chat-updates-v1.<channel>`, `predictions-channel-v1.<channel>` and `polls.<channel>` are public Hermes topics carrying the full pin/prediction/poll objects — no broadcaster token needed to *watch* them. Hermes owns the socket and subscription registry; chat owns interpretation (the established split). |
-| Sending (maybe), pin/unpin/re-time, prediction management | Helix REST (`api.twitch.tv/helix/...`) | Pinning has no IRC form: `GET/PUT/PATCH/DELETE /helix/chat/pins` (GA since 2026-05). Helix send (`POST /helix/chat/messages`) returns the sent message id and a structured drop reason, which IRC cannot; whether v1 sends over IRC or Helix is the Phase 0 decision below. |
+| Pin/prediction/poll actions and join snapshots | Twitch GQL (`gql.twitch.tv/gql`), the web client's own surface, on the existing `post_authed` shape | Everything viewer/moderator-side in the web client is GQL: `makePrediction`, the pin mutations, poll voting, and the `GetPinnedChat` / `activePredictionEvents` snapshot queries (all verified live 2026-12-15, below). Helix is not used anywhere in this design: its pin/prediction endpoints are broadcaster-token-shaped and the web client never calls them for these features. |
 
-### Sending: Helix if the probe allows, IRC otherwise
+### Sending: IRC `PRIVMSG` (the web client's own path)
 
-- Helix send needs `user:write:chat` on a user token issued to the client id
-  presented; it returns `data[0].message_id` (so own messages can be replied
-  to and deduplicated) and `drop_reason` on refusal. It also has the
-  send-and-pin form for `/pin <text>`.
-- IRC `PRIVMSG` needs `chat:edit`. Twitch never echoes your own `PRIVMSG`
-  back (you get `USERSTATE` instead), so an IRC-sent own message has no real
-  id: the daemon would publish it under a synthetic `local:<nonce>` id and
-  the UI must not offer Reply on it.
-- Phase 0 probes both with the TV token and picks. The daemon code path is
-  one `send_chat` function either way; the composer and protocol do not
-  change.
+- IRC is how twitch.tv itself sends chat. It needs `chat:edit` on the token.
+- Twitch never echoes your own `PRIVMSG` back (you get `USERSTATE`
+  instead), so an IRC-sent own message has no real id: the daemon publishes
+  it under a synthetic `local:<nonce>` id and the UI must not offer Reply on
+  it. (If a Phase 0 probe shows `USERSTATE` carries our `client-nonce` back
+  with a server id attached, revisit; the docs say it does not.)
+- Send-and-pin for `/pin <text>` is the GQL `sendPinnedChatMessage`
+  mutation (below), not an IRC form.
 
 ### Auth and scopes
 
-- `TV_SCOPES` (`constants.rs`) gains `chat:edit` and
-  `moderator:manage:chat_messages`. `user:write:chat` joins the list only if
-  the Phase 0 probe shows the Switch device endpoint will issue it.
+- `TV_SCOPES` (`constants.rs`) gains `chat:edit` only. The GQL actions need
+  no Helix-style scopes at all — GQL checks account + role server-side,
+  exactly like the points mutations that already work on this identity
+  (live-probed 2026-12-15: `makePrediction` and the pin mutations pass the
+  authenticated TV identity; see Predictions/Pins).
 - `auth::validate` currently returns only the `Account`; it must also return
-  the granted scopes into `LoginState` (runtime-only, never persisted).
-  Feature gates read it: read needs `chat:read` (already granted), send needs
-  the send scope, pin actions need `moderator:manage:chat_messages` *and*
-  moderator/broadcaster role in that room (from `USERSTATE`).
-- Existing stored tokens predate the new scopes. When scopes are missing the
-  dock says chat sending/pinning needs a fresh sign-in (the existing
-  login-again surfacing), never a silent no-op.
+  the granted scopes into `LoginState` (runtime-only, never persisted) so
+  the send gate can tell a pre-`chat:edit` token from a live one.
+- Existing stored tokens predate `chat:edit`. When it is missing the dock
+  says chat sending needs a fresh sign-in (the existing login-again
+  surfacing), never a silent no-op. Reading needs `chat:read`, which the
+  current token already has.
 - Signed out, chat does not connect in v1: the dock shows the sign-in prompt.
   (Anonymous `justinf` reads are a possible later stretch, not v1.)
 
@@ -209,16 +207,11 @@ tests pin it.
   (`/me …` text passes through as the action form). Synchronous failures are
   `RpcError::BadRequest`; rate-limit queueing is internal (the send gate
   spaces or briefly queues, then sends; it never blocks the loop waiting).
-- Helix path (if chosen): `POST /helix/chat/messages` with
-  `broadcaster_id`, `sender_id` = account id, `message`,
-  `reply_parent_message_id`. On success the returned message id builds the
-  `ChatMsg` (sender = own account from `USERSTATE`) and publishes it like
-  any other. On refusal, `drop_reason` becomes the composer notice.
-- IRC path: `@client-nonce=<nonce>` + `reply-parent-msg-id=<id>` when
+- IRC send: `@client-nonce=<nonce>` + `reply-parent-msg-id=<id>` when
   replying, then `PRIVMSG #login :text`. The own message is published under
-  id `local:<nonce>` with `own = true`; if a later `USERSTATE` carries the
-  nonce (probe), swap in nothing — the id stays local and Reply stays
-  disabled on it.
+  id `local:<nonce>` with `own = true`; Reply stays disabled on it (no
+  server id exists to reply to). `NOTICE` `msg-id`s for refused sends become
+  the composer notice.
 - Replies render from the tag snapshot, enriched from the ring when the
   parent is present: protocol carries both `parent_id` and the resolved
   parent summary (sender + body), so a quote renders even when the parent
@@ -239,24 +232,37 @@ Display comes from Hermes `pinned-chat-updates-v1.<channel>` (public):
   tags; v1 renders them as messages with a bits chip (the Hermes topic is
   for moderator pins). Whether the topic also carries cheer pins is a probe.
 
-Actions (Helix, job-run, result lands as `JobDone::ChatPinDone`):
+Snapshot on join (solved — probed live 2026-12-15): the web client's
+persisted GQL query `GetPinnedChat`
+(`sha256 2d099d4c…08d5`, variables `{channelID, count}`) answered
+**unauthenticated** with a real moderator pin, so every joiner seeds the
+card from `data.channel.pinnedChatMessages.edges[].node { id, type,
+startsAt, updatedAt, endsAt, pinnedMessage { id, sentAt, content { text,
+fragments }, parentMessage, threadParentMessage, sender { id, displayName,
+chatColor, displayBadges } }, pinnedBy { id, displayName } }`. No
+moderator rights needed. Hermes then carries live changes.
 
-- `PUT /helix/chat/pins?broadcaster_id&moderator_id&message_id
-  [&duration_seconds=30..1800]` — pin (replaces any current pin).
-- `PATCH …/pins` — re-time the current pin from now.
-- `DELETE …/pins` — unpin.
-- `GET …/pins` — current pin; only usable when the account is the
-  broadcaster or a moderator with `moderator:read/manage:chat_messages`.
-  Used on room join when `USERSTATE` says we can, so a pin made before we
-  joined still shows for moderators. For ordinary viewers there is no
-  snapshot source in v1 — the card appears on the next pin/update event.
-  (A GQL snapshot probe is listed under Open questions.)
-- `/pin <text>` in the composer sends-and-pins in one Helix call
-  (send with the pin option, duration from `/pin --for 5m` style args or
-  the pin-menu default); without the Helix send path it degrades to
-  send-then-pin-by-returned-id, which needs Helix send anyway — so `/pin`
-  is gated on the same Phase 0 decision. Hide-for-yourself is client-local
-  UI state (below), never a daemon request.
+Actions are GQL mutations on the `post_authed` shape (job-run, result lands
+as `JobDone::ChatPinDone`); names/shapes recovered from the live schema by
+validation probing, 2026-12-15:
+
+- `pinChatMessage(input: {channelID!, messageID!, type: MOD,
+  durationSeconds?})` — pin (replaces any current pin; 30..1800 or omit
+  for until-stream-end server-side rules apply as on web).
+- `updatePinnedChatMessage(input: {id!, durationSeconds?})` — re-time the
+  pinned message (id is the pin's, from the snapshot/Hermes payload).
+- `unpinChatMessage(input: {id!, reason: UNPIN})`.
+- `sendPinnedChatMessage(input: {channelID!, messageText!, …})` — the
+  `/pin <text>` send-and-pin form. Unauthenticated it fails an integrity
+  check before anything else; under the TV identity that gate was not hit
+  (bogus channel still only earned a generic service error), but a real
+  success proof needs a moderator/broadcaster channel — Phase 0 with user
+  consent (see Open questions). Server-side role checks (broadcaster, or
+  moderator where the channel allows mod pins) are the web client's
+  enforcement too; the UI mirrors eligibility from `USERSTATE` and surfaces
+  typed errors when the server refuses.
+
+Hide-for-yourself is client-local UI state (below), never a daemon request.
 
 ### Predictions and polls
 
@@ -271,23 +277,47 @@ exactly like a channel row:
   total_points, total_users, top_predictors[]}`. One active prediction per
   channel; the room keeps the latest, resolved/cancelled included until the
   next begins or the room parts.
-- Own bet: `predictions-user-v1.<account>` (OAuth topic) emits
+- Snapshot on join (solved — probed live 2026-12-15): a raw GQL query on
+  the `post_authed` shape (no persisted hash needed; watchpoints already
+  sends raw queries on this identity):
+  `channel(id) { activePredictionEvents { … } lockedPredictionEvents { … } }`
+  with `id, title, status, predictionWindowSeconds, createdAt, lockedAt,
+  endedAt, winningOutcome{id}, outcomes{id,title,color,totalPoints,
+  totalUsers,topPredictors{points,pointsWon,predictedAt,user{id,
+  displayName},outcome{id}}}, self { prediction { id, points, pointsWon,
+  result, predictedAt, outcome{id}, isResultAcknowledged } }`. Verified
+  populated against a real locked prediction (ludwig), unauthenticated and
+  with the TV token. `self.prediction` *is* the own-bet snapshot.
+- Own bet live: `predictions-user-v1.<account>` (OAuth topic) emits
   `prediction-made/updated/result` (payload unmodelled upstream — Phase 0
   capture). Merged into the room's prediction as `your_bet {outcome_id,
   points, points_won}` so the card can mark "your pick".
-- Placing a bet has **no Helix endpoint** (Helix predictions are
-  broadcaster-side create/get/end). The web client bets through a GQL
-  `makePrediction` mutation; Phase 0 probes whether that operation is
-  drivable with the TV token (persisted hash + headers), and betting ships
-  only if it is. A failed probe means display + own-bet-known-from-Hermes,
-  no bet button.
-- Management (create/lock/resolve/cancel via Helix `POST/PATCH
-  /helix/predictions`, scope `channel:manage:predictions`, token user must
-  be the broadcaster) is out of v1 scope unless Phase 0 shows the TV token
-  can carry it for the user's own channel; the card reserves the action
-  area but renders no create form in v1.
-- Polls: same card treatment, display-only in v1 (voting endpoint/probe
-  deferred with betting).
+- Placing a bet: the web client's GQL `makePrediction` mutation (persisted
+  `sha256 b44682ec…881d8`, input `{eventID!, outcomeID!, points!,
+  transactionID!}`). The reference points-miner drives it with the TV
+  client id by default — the same `ue6666…` identity and header shape as
+  `post_authed`, no `Client-Integrity` header (matches our claim-mutation
+  experience). Live probe 2026-12-15 with our TV token: the mutation
+  executes and answers typed domain errors — specifically
+  `MUST_ACCEPT_TOS` before any other validation. That is account-level
+  prediction-terms state (accepted once on twitch.tv), not an
+  auth/integrity rejection; every other outcome (`NOT_FOUND`,
+  `EVENT_NOT_ACTIVE`, `NOT_ENOUGH_POINTS`, `MULTIPLE_OUTCOMES`,
+  `REGION_LOCKED`, `RATE_LIMITED`, `DUPLICATE_TRANSACTION`, …) is behind
+  it in precedence, so the confirming probe — accept TOS on web, then one
+  small real bet on an ACTIVE prediction — is a Phase 0 item needing the
+  user's go-ahead. Until then the bet button ships behind that probe's
+  result; the protocol/error mapping is already determined.
+- Management (create/lock/resolve/cancel) exists as GQL mutations too
+  (`createPredictionEvent`, `lockPredictionEvent`, `resolvePredictionEvent`,
+  `cancelPredictionEvent`) and is broadcaster-gated server-side. Out of v1
+  scope; the card reserves the action area but renders no create form.
+- Polls: same card treatment from the Hermes `polls` topic. Snapshot is
+  the one gap: `Channel`/`Stream` expose no active-poll field (probed);
+  `Query.poll(id)` exists and requires auth (TV token accepted), so a poll
+  seen on Hermes can be refetched by id, but a poll already running at join
+  only surfaces on its next Hermes update. Voting is the GQL `voteInPoll`
+  mutation; display-only in v1, voting rides the same probe as betting.
 
 ### Emotes
 
@@ -347,8 +377,9 @@ change.
 
 Badges: v1 parses the `badges` tag into typed `{set, version}` pairs and the
 UI renders known sets as small text chips (broadcaster/moderator/vip/
-subscriber/…), unknown sets omitted. Badge *images* (Helix global/channel
-badge APIs cached like emote images) are phase 7 polish.
+subscriber/…), unknown sets omitted. Badge *images* (the web client's GQL
+badge queries — `ChatList_Badges`/`GlobalBadges` in the public persisted-query
+catalog — cached like emote images) are phase 7 polish.
 
 ## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 12)
 
@@ -401,7 +432,7 @@ reply_to: Option<String> }`, `ChatPin { channel, message_id,
 duration_secs: Option<u32> }`, `ChatUnpin { channel }`,
 `ChatPinSetDuration { channel, duration_secs: Option<u32> }`,
 `PredictionPlaceBet { channel, prediction_id, outcome_id, points }`
-(only if the Phase 0 bet probe passes), `GetEmoteImage { id: u128 }` →
+(ships once the TOS-confirmation probe passes), `GetEmoteImage { id: u128 }` →
 `Response::EmoteImage(Vec<u8>)`.
 
 Snapshot gains `chat_rooms: Vec<ChatRoomView>` with `#[serde(default)]`
@@ -453,7 +484,7 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   lock, outcome rows (name, % bar from points, users/points counts, your
   pick marked), top predictors after lock, winner highlight + points won
   when resolved. Resolved/cancelled cards stay until dismissed or the next
-  event. Bet placement (if probed viable): outcome click opens an inline
+  event. Bet placement (once the TOS probe passes): outcome click opens an inline
   amount field with quick amounts, validated against the channel points
   balance the daemon already tracks.
 - **Pills**: unread count dot when messages land in a non-active channel.
@@ -468,11 +499,14 @@ in the same panel.
 
 ## Phases (each lands as its own commit stack, pushed)
 
-0. **Probes** (no shipped code; outcomes appended to this note):
-   device-flow scope grant with the expanded list; IRC handshake + own-send
-   echo/`client-nonce` behaviour; emote-range indexing on astral text;
-   Hermes pin/prediction/poll payload captures; bet-mutation probe;
-   ZGUI inline-flow + scroll-stickiness probe. Decisions recorded here.
+0. **Probes** (no shipped code; outcomes appended to this note). Done
+   2026-12-15: GQL snapshot + mutation shapes above (pin snapshot, prediction
+   snapshot, `makePrediction` reachability). Still open: device-flow grant
+   with `chat:edit` added; IRC handshake + own-send echo behaviour;
+   emote-range indexing on astral text; Hermes pin/prediction/poll payload
+   captures; the two consent-gated live confirmations (one small real bet
+   after accepting prediction TOS on web; pin/unpin on a channel the user
+   moderates); ZGUI inline-flow + scroll-stickiness probe.
 1. **Protocol**: types above, `PROTOCOL_VERSION` 12, bus keys, snapshot
    field, codec round-trip tests. No behaviour change.
 2. **IRC read path**: `chat.rs` + `irc.rs` parser with recorded-line unit
@@ -485,14 +519,15 @@ in the same panel.
    in this phase if the refetch-on-dispatch path is as small as expected.
 4. **Sending + replies**: send path per Phase 0, send gate, `NOTICE`
    surfacing, composer, reply strip + thread view, highlights.
-5. **Pins**: Hermes topic → card, Helix GET-on-join when allowed,
+5. **Pins**: GQL snapshot on join + Hermes topic → card, GQL
    pin/unpin/re-time actions, `/pin`, hide-for-self.
-6. **Predictions**: Hermes topic → card, own-bet topic, countdowns;
-   betting if probed viable; polls display riding the same card code.
+6. **Predictions**: GQL snapshot on join + Hermes topic → card, own-bet
+   topic, countdowns; betting when the TOS probe passes; polls display
+   riding the same card code.
 7. **Polish**: badge images, cheermote rendering, BTTV live updates,
    emote picker, room-mode composer hints, shared-chat source labels in
-   the sender line. Whispers and moderation actions (delete/timeout via
-   Helix) are explicitly *not* in this plan — separate notes if wanted.
+   the sender line. Whispers and moderation actions (delete/timeout) are
+   explicitly *not* in this plan — separate notes if wanted.
 
 ## Testing
 
@@ -512,12 +547,20 @@ in the same panel.
 
 ## Open questions
 
-- Send transport (Helix vs IRC) and pin-set scope grantability — Phase 0.
-- Initial pin/prediction state for a late joiner without moderator rights:
-  Hermes topics don't snapshot. Options if it matters: a web GQL query for
-  the viewer card (probe), or accept "appears on next event".
-- Bet placement viability (GQL `makePrediction` with the TV token). If it
-  needs the web client's Kasada/integrity headers, betting stays out.
+- `makePrediction` end-to-end: the TV identity authenticates and reaches
+  domain logic (only `MUST_ACCEPT_TOS` seen, which precedes all other
+  validation). Confirming a real bet needs the account to accept prediction
+  TOS on twitch.tv once, then one small bet on an ACTIVE prediction —
+  Phase 0, with the user's go-ahead; it spends their points.
+- Pin actions end-to-end: shapes recovered and auth/integrity gates pass
+  under the TV identity, but bogus ids only earn generic service errors.
+  Confirming pin/unpin/re-time needs a channel the user moderates (or
+  their own) — same Phase 0 consent probe.
+- Poll snapshot for a late joiner: no `Channel`/`Stream` field exists;
+  `Query.poll(id)` (authed) refetches by id once Hermes has named one. A
+  poll already running at join surfaces on its next Hermes update
+  (votes drive `POLL_UPDATE`s, so usually soon; a voteless poll may not
+  surface until someone votes). Accepted for v1.
 - Animated emotes need renderer support ZGUI doesn't have (first frame
   only today); protocol already carries `animated` for when it lands.
 - EventSub migration trigger: if Twitch deprecates IRC login for
