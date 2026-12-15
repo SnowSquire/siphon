@@ -1198,11 +1198,20 @@ impl Registry {
         if !self.wanted(&login) {
             return;
         }
-        let Ok(data) = self.channel_data(&login).await else {
-            self.bus.publish(Update::Error(Some(format!(
-                "recording {login}: channel is offline"
-            ))));
-            return;
+        // `record` is persisted intent, not a request to record the broadcast
+        // that is live right now: an offline channel is the expected state
+        // the toggle sits in until Hermes reports stream-up (or the baseline
+        // finds it live) and calls `monitor_live` again. Only a resolve that
+        // failed for another reason is worth surfacing.
+        let data = match self.channel_data(&login).await {
+            Ok(data) => data,
+            Err(ResolveError::NOT_FOUND) => return,
+            Err(_) => {
+                self.bus.publish(Update::Error(Some(format!(
+                    "recording {login}: couldn't resolve channel"
+                ))));
+                return;
+            }
         };
         let id = PipelineId::new(data.id, key.quality.as_ref());
         if self.streams.borrow().contains_key(&id) {
@@ -1234,11 +1243,19 @@ impl Registry {
             .gate
             .acquire(gate_key(&login, key.quality.as_ref()))
             .await;
-        let Ok(data) = self.channel_data(&login).await else {
-            self.bus.publish(Update::Error(Some(format!(
-                "recording {login}: channel is offline"
-            ))));
-            return;
+        // A one-shot recording of the broadcast live right now: offline is a
+        // failure of this request, unlike the persisted `record` intent.
+        let data = match self.channel_data(&login).await {
+            Ok(data) => data,
+            Err(error) => {
+                let message = if error == ResolveError::NOT_FOUND {
+                    format!("recording {login}: channel is offline")
+                } else {
+                    format!("recording {login}: couldn't resolve channel")
+                };
+                self.bus.publish(Update::Error(Some(message)));
+                return;
+            }
         };
         let id = PipelineId::new(data.id, key.quality.as_ref());
         if let Some(runtime) = self.streams.borrow().get(&id).cloned() {
@@ -1968,6 +1985,46 @@ mod tests {
             compio::time::timeout(Duration::from_secs(30), Box::pin(registry.apply(job)))
                 .await
                 .expect("activation must not deadlock on the gate");
+        });
+    }
+
+    /// The `record` switch is persisted intent to record future broadcasts,
+    /// so arming it while the channel cannot be recorded now must not
+    /// surface "channel is offline" as an error. The resolve may fail as
+    /// offline (`NOT_FOUND`, silent) or transiently (`UNAVAILABLE`, an
+    /// honest "couldn't resolve channel") depending on the network this
+    /// test runs on; either way the intent stays on for the next stream-up.
+    #[test]
+    fn recording_an_offline_channel_is_intent_not_an_error() {
+        run(async {
+            let bus = Bus::new();
+            let (registry, jobs) = new_registry(&bus);
+            registry.ensure_row("sunnys");
+            registry.update_row("sunnys", |row| {
+                row.id = Some(7);
+                row.title = Some("sunnys".to_owned());
+                row.followed = true;
+            });
+            registry.set_record("sunnys", true);
+            let done = compio::time::timeout(Duration::from_secs(1), jobs.recv())
+                .await
+                .expect("activation queued")
+                .expect("queue open");
+            let JobDone::Registry(job) = *done else {
+                panic!("the registry queues its own work");
+            };
+            compio::time::timeout(Duration::from_secs(30), Box::pin(registry.apply(job)))
+                .await
+                .expect("activation must finish");
+            let pending = bus.take_pending();
+            assert!(
+                !pending.iter().any(|broadcast| matches!(
+                    &broadcast.update,
+                    Update::Error(Some(message)) if message.contains("offline")
+                )),
+                "offline is not an error for a persisted intent: {pending:?}"
+            );
+            assert!(registry.wanted("sunnys"), "the intent stays armed");
         });
     }
 

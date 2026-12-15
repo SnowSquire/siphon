@@ -1636,9 +1636,12 @@ impl App {
     }
 
     pub fn clear_error(&mut self) {
-        if self.error.take().is_some() {
-            self.bus.publish(Update::Error(None));
-        }
+        // Always publish the clear: the registry and other spawned tasks
+        // publish `Error` straight onto the bus without going through
+        // `set_error`, so `self.error` can be `None` while the banner is up
+        // — and a Dismiss that publishes nothing leaves it undismissible.
+        self.error = None;
+        self.bus.publish(Update::Error(None));
         // A channel's own resolve failure is not the global banner: a failed
         // refresh writes it on the row, and only the next success or this
         // explicit clear takes it off. Publishing the view without clearing
@@ -2215,6 +2218,27 @@ mod tests {
         // A failure does not discharge the owe: the retry must end in a
         // successful fetch, even while a Hermes socket is up.
         assert!(!matches!(app.channels_state.baseline, Baseline::Idle));
+    }
+
+    /// Spawned tasks publish `Error` straight onto the bus without setting
+    /// `App::error`, so Dismiss must publish a clear even when the tracked
+    /// field is already `None` — otherwise that banner can never be dismissed.
+    #[test]
+    fn clear_error_publishes_a_clear_for_a_bus_only_error() {
+        let mut app = app();
+        app.bus.publish(Update::Error(Some(
+            "recording sm1: channel is offline".to_owned(),
+        )));
+        let _ = app.bus.take_pending();
+        app.clear_error();
+        let pending = app.bus.take_pending();
+        assert!(
+            pending
+                .iter()
+                .any(|broadcast| matches!(&broadcast.update, Update::Error(None))),
+            "dismiss must publish Error(None): {pending:?}"
+        );
+        assert!(app.error.is_none());
     }
 
     /// Lanes are per connection, so the snapshot is built from the asking
