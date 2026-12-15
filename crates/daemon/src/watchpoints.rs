@@ -1160,8 +1160,8 @@ impl App {
             crate::hermes::Topic::CommunityPointsUser(user_id),
             crate::hermes::Topic::ViewerMilestones(user_id),
         ] {
-            if !self.sub_ids.contains_key(&topic) {
-                self.sub_ids.insert(
+            if !self.hermes_state.sub_ids.contains_key(&topic) {
+                self.hermes_state.sub_ids.insert(
                     topic,
                     crate::hermes::SubEntry {
                         sub_id: self.rng.nano_id(),
@@ -1180,6 +1180,7 @@ impl App {
             return;
         };
         let pairs: Vec<(crate::utils::NanoId, crate::hermes::Topic)> = self
+            .hermes_state
             .sub_ids
             .iter()
             .filter(|(topic, entry)| {
@@ -1200,7 +1201,7 @@ impl App {
     /// topics name that user, and keeping them would resubscribe
     /// another account's feeds after the next login.
     pub(crate) fn drop_oauth_subs(&mut self) {
-        self.sub_ids.retain(|topic, _| {
+        self.hermes_state.sub_ids.retain(|topic, _| {
             !matches!(
                 topic,
                 crate::hermes::Topic::CommunityPointsUser(_)

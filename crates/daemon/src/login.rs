@@ -230,7 +230,7 @@ impl App {
         self.publish_config();
         self.queue_save();
         self.bus.log(LogLevel::Info, "auth", "signed out");
-        if self.hermes.open().is_some() {
+        if self.hermes_state.socket.open().is_some() {
             self.on_disconnect("logout").await;
         }
     }
@@ -664,7 +664,7 @@ impl App {
         let message = format!("TV login no longer works ({reason}); log in again");
         tracing::error!(target: "auth", "{message}");
         self.bus.log(LogLevel::Error, "auth", message);
-        if self.hermes.open().is_some() {
+        if self.hermes_state.socket.open().is_some() {
             self.on_disconnect("tv-revoked").await;
         }
     }
@@ -677,7 +677,7 @@ impl App {
         let Some(token) = self.login_state.access.clone() else {
             return;
         };
-        if !self.hermes.welcomed() {
+        if !self.hermes_state.socket.welcomed() {
             return;
         }
         let message = json!({

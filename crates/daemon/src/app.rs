@@ -56,7 +56,6 @@ use crate::gql::ChannelDetail;
 use crate::gql::GqlError;
 use crate::hermes::BaselineOutcome;
 use crate::hermes::ConnectOutcome;
-use crate::hermes::SubEntry;
 use crate::hermes::SubState;
 use crate::hermes::Topic;
 use crate::http::Client;
@@ -233,15 +232,6 @@ impl Baseline {
     }
 }
 
-/// One channel's bounded GQL identity retry after a `stream-up` (see
-/// `HERMES_LIVE_RETRY_DELAYS`): how many re-asks have been scheduled, and
-/// the generation the pending one was armed with, so a superseded timer is
-/// ignored when it wakes.
-pub struct LiveRetry {
-    pub(crate) attempts: usize,
-    pub(crate) epoch: Generation,
-}
-
 /// One in-flight config save, or the want of one.
 ///
 /// `Running { dirty }` means the write is in flight and `dirty` says whether a
@@ -302,46 +292,17 @@ pub struct App {
     pub(crate) avatars_pending: HashSet<u64>,
     pub(crate) pending: Vec<String>,
     pub(crate) conn: ConnHealth,
-    /// Whether the Hermes socket should connect (off in debug unless a stand-in
-    /// endpoint is configured).
-    pub(crate) hermes_enabled: bool,
     pub(crate) error: Option<String>,
 
-    pub(crate) hermes: crate::hermes::Hermes,
-    /// The make-before-break replacement socket, while one is being brought
-    /// up alongside the current one.
-    pub(crate) pending_hermes: Option<crate::hermes::PendingConnection>,
-    /// Epoch source for pending sockets: bumped per attempt, carried by the
-    /// candidate and its jobs so a superseded one is recognizable.
-    pub(crate) pending_epoch: Generation,
+    /// The Hermes subsystem's state (socket lifecycle, session identity,
+    /// subscriptions); its handlers live in `hermes.rs`.
+    pub(crate) hermes_state: crate::hermes::HermesState,
     /// The login subsystem's state (flow, credentials, published view);
     /// its handlers live in `login.rs`.
     pub(crate) login_state: crate::login::LoginState,
     /// Runtime watchpoints state (slots, rows, balance); the persisted
     /// attempts/claims live in `config.watchpoints`.
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
-    /// The current Hermes session has answered `authenticate` ok, so
-    /// OAuth topics may be subscribed. Reset on every fresh session.
-    pub(crate) hermes_authenticated: bool,
-    /// The session the current socket welcomed into, once it has welcomed.
-    /// A replacement welcome reporting the same id resumes the session
-    /// (subscriptions carry over server-side); a different one resets them.
-    pub(crate) session_id: Option<String>,
-    /// The welcome's session-resume URL, used verbatim (plus
-    /// `lastMessageId`) when reconnecting inside the recovery window.
-    /// A credential — never logged.
-    pub(crate) recovery_url: Option<String>,
-    /// When the current socket last went away; bounds the recovery window.
-    pub(crate) socket_closed_at: Option<Instant>,
-    /// The last server envelope id seen on any socket, for `lastMessageId`.
-    pub(crate) last_message_id: Option<String>,
-    /// Cross-socket envelope dedupe for the make-before-break overlap.
-    pub(crate) envelopes: crate::hermes::EnvelopeCache,
-    /// Delayed GQL re-asks for channels announced live but not yet named by
-    /// GQL, keyed by channel id.
-    pub(crate) live_refresh_retries: HashMap<u64, LiveRetry>,
-    pub(crate) sub_ids: HashMap<Topic, SubEntry>,
-    pub(crate) sub_gen: Generation,
     pub(crate) rng: CheapRng,
 
     /// The update subsystem's state (offer, job in flight, next check);
@@ -438,14 +399,25 @@ impl App {
             avatars_pending: HashSet::new(),
             pending: Vec::new(),
             conn,
-            hermes_enabled,
             error: None,
-            hermes: crate::hermes::Hermes::Down {
-                retry_at: Instant::now(),
-                attempt: 0,
+            hermes_state: crate::hermes::HermesState {
+                socket: crate::hermes::Hermes::Down {
+                    retry_at: Instant::now(),
+                    attempt: 0,
+                },
+                pending: None,
+                pending_epoch: Generation::default(),
+                authenticated: false,
+                session_id: None,
+                recovery_url: None,
+                socket_closed_at: None,
+                last_message_id: None,
+                envelopes: crate::hermes::EnvelopeCache::new(),
+                retries: HashMap::new(),
+                sub_ids: HashMap::new(),
+                sub_gen: Generation::default(),
+                enabled: hermes_enabled,
             },
-            pending_hermes: None,
-            pending_epoch: Generation::default(),
             login_state: crate::login::LoginState {
                 flow: crate::login::LoginFlow::Idle,
                 epoch: Generation::default(),
@@ -457,15 +429,6 @@ impl App {
                 view: auth,
             },
             watchpoints: crate::watchpoints::Watchpoints::default(),
-            hermes_authenticated: false,
-            session_id: None,
-            recovery_url: None,
-            socket_closed_at: None,
-            last_message_id: None,
-            envelopes: crate::hermes::EnvelopeCache::new(),
-            live_refresh_retries: HashMap::new(),
-            sub_ids: HashMap::new(),
-            sub_gen: Generation::default(),
             rng: CheapRng::new(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -526,8 +489,8 @@ impl App {
                 // whole overlap — both are serviced every pass, so no frame
                 // waits for the swap. Its epoch rides along so a superseded
                 // candidate's late completion is recognizable in the handler.
-                let hermes = &mut self.hermes;
-                let pending_hermes = &mut self.pending_hermes;
+                let hermes = &mut self.hermes_state.socket;
+                let pending_hermes = &mut self.hermes_state.pending;
                 let pending_epoch = match &*pending_hermes {
                     Some(pending @ crate::hermes::PendingConnection::Connected(_)) => {
                         Some(pending.epoch())
@@ -636,10 +599,10 @@ impl App {
     fn maybe_reconnect(&mut self) {
         // A pending make-before-break candidate is already the reconnect in
         // flight; starting a plain one beside it would race its completion.
-        if self.hermes_enabled
-            && self.pending_hermes.is_none()
+        if self.hermes_state.enabled
+            && self.hermes_state.pending.is_none()
             && !self.config.channels.is_empty()
-            && let crate::hermes::Hermes::Down { retry_at, .. } = &self.hermes
+            && let crate::hermes::Hermes::Down { retry_at, .. } = &self.hermes_state.socket
             && Instant::now() >= *retry_at
         {
             self.start_connect();
@@ -650,13 +613,16 @@ impl App {
         let now = Instant::now();
         let mut at = now + Duration::from_mins(1);
         if let Baseline::Due { at: due } = self.baseline
-            && !matches!(self.hermes, crate::hermes::Hermes::Connecting { .. })
+            && !matches!(
+                self.hermes_state.socket,
+                crate::hermes::Hermes::Connecting { .. }
+            )
         {
             at = at.min(due);
         }
-        match &self.hermes {
+        match &self.hermes_state.socket {
             crate::hermes::Hermes::Down { retry_at, .. }
-                if self.hermes_enabled && !self.config.channels.is_empty() =>
+                if self.hermes_state.enabled && !self.config.channels.is_empty() =>
             {
                 at = at.min(*retry_at);
             }
@@ -679,7 +645,9 @@ impl App {
         }
         // A connected replacement waiting on its welcome gets the same
         // deadline the tick enforces for it.
-        if let Some(crate::hermes::PendingConnection::Connected(pending)) = &self.pending_hermes {
+        if let Some(crate::hermes::PendingConnection::Connected(pending)) =
+            &self.hermes_state.pending
+        {
             at = at.min(pending.last_message + crate::constants::HERMES_WELCOME_TIMEOUT);
         }
         at = at.min(self.updates.check_at);
@@ -1101,7 +1069,7 @@ impl App {
             JobDone::UpdateDownloadFinished(result) => self.finish_update_download(result),
             JobDone::SubscribeCheckDue(topic, sub_id, attempt) => {
                 let unconfirmed = matches!(
-                    self.sub_ids.get(&topic),
+                    self.hermes_state.sub_ids.get(&topic),
                     Some(entry)
                         if entry.sub_id == sub_id
                             && entry.attempt == attempt
@@ -1115,7 +1083,7 @@ impl App {
                         target: "hermes",
                         "subscription to {topic} not confirmed, reconnecting"
                     );
-                    if self.hermes.open().is_some() {
+                    if self.hermes_state.socket.open().is_some() {
                         self.on_disconnect("subscription-unconfirmed").await;
                     }
                 }
@@ -1642,7 +1610,7 @@ impl App {
     }
 
     pub fn publish_conn_health(&mut self) {
-        let conn = if self.hermes.welcomed() {
+        let conn = if self.hermes_state.socket.welcomed() {
             ConnHealth::Connected
         } else {
             ConnHealth::Connecting
@@ -1773,7 +1741,7 @@ impl App {
                     self.queue_save();
                     self.ensure_subs(id);
                     self.sync_channels();
-                    if self.hermes.welcomed() {
+                    if self.hermes_state.socket.welcomed() {
                         self.subscribe_channel(id).await;
                     }
                 } else {
@@ -2063,22 +2031,22 @@ mod tests {
 
             let mut app = app();
             app.channels.insert(1, channel(1, "one"));
-            assert!(matches!(app.hermes, Hermes::Down { .. }));
+            assert!(matches!(app.hermes_state.socket, Hermes::Down { .. }));
 
-            app.hermes = Hermes::Connecting { attempt: 2 };
+            app.hermes_state.socket = Hermes::Connecting { attempt: 2 };
             let (socket, _server) = crate::http::ws::test_loopback().await;
             app.complete_connect(ConnectOutcome {
                 socket: Some(socket),
             })
             .await;
-            let Hermes::Open(open) = &app.hermes else {
+            let Hermes::Open(open) = &app.hermes_state.socket else {
                 panic!("a live socket opens the phase");
             };
             assert_eq!(open.attempt, 2);
             assert!(!open.welcomed, "the welcome has not arrived yet");
 
             app.on_disconnect("test").await;
-            let Hermes::Down { attempt, .. } = app.hermes else {
+            let Hermes::Down { attempt, .. } = app.hermes_state.socket else {
                 panic!("a disconnect backs off");
             };
             assert_eq!(attempt, 3, "a short-lived socket advances the attempt");
