@@ -562,6 +562,7 @@ impl Player {
             discard_before_ms: i64::MIN,
             pending_anchor_ms: None,
             pending: VecDeque::new(),
+            deferred: VecDeque::new(),
         };
         let thread = std::thread::Builder::new()
             .name("siphon-decode".to_owned())
@@ -756,7 +757,24 @@ struct Runner {
     /// `flush_pending` on every packet into the slot queue, which
     /// the renderer pops at draw rate.
     pending: VecDeque<SlotFrame>,
+    /// Video packets held back because `pending` is at
+    /// [`DEFER_BOUND`]: compressed packets pin no decoder surfaces,
+    /// so deferring them (instead of sleeping this thread in a
+    /// bound-wait, or decoding ahead and evicting slot frames) lets
+    /// the audio packets behind them decode first — the thread is
+    /// the only audio decoder, and FIFO order starved the ring
+    /// whenever a segment burst arrived video-first (measured:
+    /// underrun spikes with the thread asleep in the wait or racing
+    /// video batches). Drained one per loop pass once `pending`
+    /// drops below the bound.
+    deferred: VecDeque<Packet>,
 }
+
+/// Held decoded frames at which new video packets stop decoding
+/// until `flush_pending` puts some. Sized with the slot queue (40)
+/// and the mapped frame against the 64-surface pool, leaving the
+/// decoder's reorder buffer its share.
+const DEFER_BOUND: usize = 16;
 
 impl Runner {
     fn run(mut self) {
@@ -775,42 +793,119 @@ impl Runner {
         // The stream starts on the first produced samples and pauses on a
         // seek: an empty ring before either is waiting, not an underrun.
         let mut stream_started = false;
-        while let Ok(msg) = self.inbox.recv() {
-            match msg {
-                InMsg::Cmd(PlayerCmd::Close) => break,
-                InMsg::Cmd(PlayerCmd::Seek {
-                    target_ms,
-                    start_pts_ms,
-                }) => {
-                    self.on_seek(target_ms, start_pts_ms);
-                    if stream_started {
-                        stream_started = false;
-                        if let Some(out) = &stream
-                            && let Err(failure) = out.pause()
-                        {
-                            self.note_error(format!("pause the audio stream: {failure}"));
+        // Audio has priority: inbox messages are drained without
+        // blocking first (audio decodes at once; video past
+        // `DEFER_BOUND` defers — see the field). Held-back video
+        // drains BEFORE the inbox whenever `pending` is below the
+        // bound: behind a never-empty inbox it would starve and its
+        // frames age past the late window (measured: late drops
+        // after the lane-open freeze). The inversion is bounded —
+        // at most one deferred decode ahead of the next audio
+        // packet, and only while below the bound. The blocking
+        // receive is the last resort; `try_recv` first also keeps
+        // Close prompt while video is deferred.
+        'outer: loop {
+            if self.pending.len() < DEFER_BOUND
+                && let Some(packet) = self.deferred.pop_front()
+            {
+                let produced_audio = self.on_packet(&packet);
+                if produced_audio && !stream_started {
+                    stream_started = true;
+                    if let Some(out) = &stream
+                        && let Err(failure) = out.play()
+                    {
+                        self.note_error(format!("start the audio stream: {failure}"));
+                    }
+                }
+                continue 'outer;
+            }
+            match self.inbox.try_recv() {
+                Ok(Some(msg)) => {
+                    if !self.handle(msg, stream.as_ref(), &mut stream_started) {
+                        break 'outer;
+                    }
+                }
+                Ok(None) => {
+                    if !self.pending.is_empty() {
+                        // Timed flush: puts are paced by the audio
+                        // clock, not by packet arrivals — audio
+                        // events alone cap puts near 47/s against
+                        // 60/s video, and the deferred backlog then
+                        // ages into late drops (measured). Polling
+                        // the clock every few ms while frames wait
+                        // keeps puts at frame cadence; the sleep is
+                        // the inbox-empty wait, not a busy loop.
+                        std::thread::sleep(Duration::from_millis(4));
+                        self.flush_pending();
+                        continue 'outer;
+                    }
+                    match self.inbox.recv() {
+                        Ok(msg) => {
+                            if !self.handle(msg, stream.as_ref(), &mut stream_started) {
+                                break 'outer;
+                            }
                         }
+                        Err(_) => break 'outer,
                     }
                 }
-                InMsg::Feed(FeedMsg::Config { lane, key, config }) => {
-                    if key == self.key {
-                        self.bound_lane = Some(lane);
-                        self.on_config(config);
-                    }
-                }
-                InMsg::Feed(FeedMsg::Packet(packet)) => {
-                    if self.on_packet(&packet) && !stream_started {
-                        stream_started = true;
-                        if let Some(out) = &stream
-                            && let Err(failure) = out.play()
-                        {
-                            self.note_error(format!("start the audio stream: {failure}"));
-                        }
-                    }
-                }
+                Err(_) => break 'outer,
             }
         }
         tracing::debug!(target: "media", channel = self.key.channel, "decode thread stopped");
+    }
+
+    /// One inbox message; `false` when the loop should stop (Close).
+    fn handle(
+        &mut self,
+        msg: InMsg,
+        stream: Option<&cpal::Stream>,
+        stream_started: &mut bool,
+    ) -> bool {
+        match msg {
+            InMsg::Cmd(PlayerCmd::Close) => false,
+            InMsg::Cmd(PlayerCmd::Seek {
+                target_ms,
+                start_pts_ms,
+            }) => {
+                self.on_seek(target_ms, start_pts_ms);
+                self.deferred.clear();
+                if *stream_started {
+                    *stream_started = false;
+                    if let Some(out) = stream
+                        && let Err(failure) = out.pause()
+                    {
+                        self.note_error(format!("pause the audio stream: {failure}"));
+                    }
+                }
+                true
+            }
+            InMsg::Feed(FeedMsg::Config { lane, key, config }) => {
+                if key == self.key {
+                    self.bound_lane = Some(lane);
+                    self.on_config(config);
+                }
+                true
+            }
+            InMsg::Feed(FeedMsg::Packet(packet)) => {
+                if packet.class == Class::Video
+                    && (self.pending.len() >= DEFER_BOUND || !self.deferred.is_empty())
+                {
+                    // FIFO within the video track: once one packet is
+                    // held, every later video packet queues behind it
+                    // (decoding a later packet first loses its
+                    // references — measured h264 POC errors).
+                    self.deferred.push_back(packet);
+                } else if self.on_packet(&packet) && !*stream_started {
+                    *stream_started = true;
+                    if let Some(out) = stream
+                        && let Err(failure) = out.play()
+                    {
+                        self.note_error(format!("start the audio stream: {failure}"));
+                    }
+                }
+                true
+            }
+        }
     }
 
     fn note_error(&self, message: String) {
@@ -829,6 +924,7 @@ impl Runner {
         self.ring.discard_all();
         self.slot.clear();
         self.pending.clear();
+        self.deferred.clear();
         self.reopen_video(false);
         self.reopen_audio(false);
     }
@@ -994,21 +1090,27 @@ impl Runner {
     /// audio the clock runs on: every packet flushes again after its
     /// anchor moves.
     ///
-    /// The queue is also the decoder's throttle: held frames pin
-    /// VA-API surfaces from the 64-surface pool, so past 16 frames the
-    /// flush waits for the clock instead of putting early — the audio
-    /// already decoded into the ring covers the wait (the callback
-    /// keeps consuming it, so the clock advances in realtime), and a
-    /// stalled clock escapes after 300 ms rather than deadlocking the
-    /// thread that has to decode the audio behind this frame.
+    /// The throttle lives at packet admission, not here: the run
+    /// loop defers video packets while `pending` is at
+    /// [`DEFER_BOUND`]. Earlier throttles slept this thread in a
+    /// bound-wait (measured: the wait starved the audio decoding it
+    /// waited for — underruns climbing past 100 at lane open, and a
+    /// ~10 s covered-wait freeze until the ring drained) or raced
+    /// the burst into the slot (measured: a ~1350-frame cumulative
+    /// presented gap against the 40-deep queue). Holding compressed
+    /// packets costs no surfaces; held frames here pin them, and the
+    /// admission bound keeps the total (pending + slot + mapped)
+    /// inside the pool. This flush only puts clock-due frames and
+    /// never sleeps.
     ///
-    /// One put per call on the audio path: when the clock jumps (an
-    /// audio burst re-anchors it after a supply gap), every pending
-    /// frame is suddenly due; putting them all at once would swamp
-    /// the slot queue's surface bound, so they trickle in one per
-    /// packet and the renderer pops them at draw rate.
+    /// Every due frame is put: due-ness accumulates at the clock's
+    /// realtime pace, so a call puts the frame or two that just came
+    /// due (measured: capping at one put per audio packet throttled
+    /// puts to ~47/s against 60/s video, and the deferred backlog
+    /// aged into late drops). After a supply gap the clock does not
+    /// jump (it froze with consumption), so the due backlog is
+    /// bounded by what `pending` held across the gap.
     fn flush_pending(&mut self) {
-        const BOUND: usize = 16;
         let force_all = self.audio.is_none();
         while let Some(front_pts) = self.pending.front().map(|frame| frame.pts_ms) {
             let due = force_all
@@ -1016,13 +1118,7 @@ impl Runner {
                     .clock_now_ms()
                     .is_some_and(|now_ms| front_pts <= now_ms.saturating_add(50));
             if !due {
-                if self.pending.len() < BOUND {
-                    break;
-                }
-                // At the bound: wait for the clock, or put early on a
-                // stalled clock — either way the queue makes progress
-                // and the surfaces it pins get freed.
-                let _ = self.wait_until_due(front_pts);
+                break;
             }
             let frame = self
                 .pending
@@ -1030,33 +1126,6 @@ impl Runner {
                 .expect("the front was just borrowed");
             self.slot.put(frame);
             self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
-            if !force_all {
-                break;
-            }
-        }
-    }
-
-    /// Waits until the audio clock reaches `pts_ms` (50 ms early).
-    /// `false` when the clock is absent or has not advanced for
-    /// 300 ms — the audio that would advance it is behind the frame
-    /// being waited on, so the caller puts it early and moves on.
-    fn wait_until_due(&self, pts_ms: i64) -> bool {
-        let mut last_ms = i64::MIN;
-        let mut progressed_at = Instant::now();
-        loop {
-            let Some(now_ms) = self.clock_now_ms() else {
-                return false;
-            };
-            if pts_ms <= now_ms.saturating_add(50) {
-                return true;
-            }
-            if now_ms > last_ms {
-                last_ms = now_ms;
-                progressed_at = Instant::now();
-            } else if progressed_at.elapsed() >= Duration::from_millis(300) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(4));
         }
     }
 

@@ -788,10 +788,10 @@ impl Drop for AudioDecoder {
 /// unseen whenever the decode thread outran the draw rate in bursts
 /// (measured: ~15–25 presented frames/s against 60 puts/s); the queue
 /// absorbs those bursts (bounded at 40 for the 64-surface pool: past
-/// that the oldest is dropped, which the put-side pending bound
-/// makes rare) and the renderer pops at draw rate, so presented
-/// tracks puts. The frame reference travels with the queue entry, so
-/// the GPU map in the renderer never races the decoder.
+/// that the oldest is dropped, which the player's pending-admission
+/// bound makes rare) and the renderer pops at draw rate, so
+/// presented tracks puts. The frame reference travels with the queue
+/// entry, so the GPU map in the renderer never races the decoder.
 pub struct VideoSlot {
     queue: Mutex<VecDeque<SlotFrame>>,
     /// Frames the renderer mapped for presenting (see `Stats`).
