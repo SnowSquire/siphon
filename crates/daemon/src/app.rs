@@ -85,6 +85,10 @@ enum Event {
     Socket(SocketRead),
     /// The chat (IRC) socket produced a frame, closed, or failed the read.
     Chat(Result<Option<String>, crate::http::Error>),
+    /// The 7TV `EventAPI` socket produced a frame, closed, or failed the read.
+    ChatEvents(Result<Option<String>, crate::http::Error>),
+    /// The BTTV live-updates socket did the same.
+    ChatBttv(Result<Option<String>, crate::http::Error>),
     /// A background job finished.
     Job(Option<Box<JobDone>>),
     /// Something published on the bus.
@@ -224,6 +228,19 @@ pub enum JobDone {
     ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
     /// A `makePrediction` bet finished.
     ChatPredictionBetDone(u64, Result<(), String>),
+    /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
+    ChatEventsConnectFinished(Generation, Box<crate::chat::events::EventsConnectOutcome>),
+    /// One 7TV emote-set refetch finished.
+    ChatSevenTvSetRefreshed(
+        String,
+        Option<HashMap<String, crate::chat::emote::EmoteDef>>,
+    ),
+    /// Our own account's 7TV personal set ids lookup finished.
+    ChatSevenTvOwnSetsDiscovered(u64, Option<Vec<String>>),
+    /// A BTTV live-updates connect attempt finished.
+    ChatBttvConnectFinished(Generation, Box<crate::chat::bttv::ConnectOutcome>),
+    /// One channel's BTTV set refetch finished.
+    ChatBttvSetRefreshed(u64, Option<HashMap<String, crate::chat::emote::EmoteDef>>),
 }
 
 /// One in-flight config save, or the want of one.
@@ -487,6 +504,8 @@ impl App {
                 // candidate's late completion is recognizable in the handler.
                 let hermes = &mut self.hermes_state.socket;
                 let chat_socket = &mut self.chat.socket;
+                let chat_events_socket = &mut self.chat.events.socket;
+                let chat_bttv_socket = &mut self.chat.bttv.socket;
                 let pending_hermes = &mut self.hermes_state.pending;
                 let pending_epoch = match &*pending_hermes {
                     Some(pending @ crate::hermes::PendingConnection::Connected(_)) => {
@@ -526,6 +545,20 @@ impl App {
                     }
                 }
                 .fuse();
+                let chat_events_fut = async {
+                    match chat_events_socket.socket_mut() {
+                        Some(socket) => socket.next_text().await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse();
+                let chat_bttv_fut = async {
+                    match chat_bttv_socket.socket_mut() {
+                        Some(socket) => socket.next_text().await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse();
                 let ops_fut = ops.next().fuse();
                 let jobs = self.jobs.clone();
                 let job_fut = jobs.recv().fuse();
@@ -536,6 +569,8 @@ impl App {
                     socket_fut,
                     pending_fut,
                     chat_fut,
+                    chat_events_fut,
+                    chat_bttv_fut,
                     ops_fut,
                     job_fut,
                     media_fut,
@@ -545,6 +580,8 @@ impl App {
                     message = socket_fut => Event::Socket(message),
                     message = pending_fut => Event::Socket(message),
                     message = chat_fut => Event::Chat(message),
+                    message = chat_events_fut => Event::ChatEvents(message),
+                    message = chat_bttv_fut => Event::ChatBttv(message),
                     some = ops_fut => match some {
                         Some(event) => event,
                         None => break,
@@ -598,6 +635,28 @@ impl App {
                     tracing::info!(target: "chat", "socket read failed: {error}");
                     self.chat_disconnect("chat-read-error").await;
                 }
+                Event::ChatEvents(Ok(Some(text))) => {
+                    self.handle_chat_events_text(&text).await;
+                }
+                Event::ChatEvents(Ok(None)) => {
+                    tracing::info!(target: "chat", "7TV EventAPI closed by peer");
+                    self.chat_events_disconnect("events-peer-closed").await;
+                }
+                Event::ChatEvents(Err(error)) => {
+                    tracing::info!(target: "chat", "7TV EventAPI read failed: {error}");
+                    self.chat_events_disconnect("events-read-error").await;
+                }
+                Event::ChatBttv(Ok(Some(text))) => {
+                    self.handle_chat_bttv_text(&text);
+                }
+                Event::ChatBttv(Ok(None)) => {
+                    tracing::info!(target: "chat", "BTTV live updates closed by peer");
+                    self.chat_bttv_disconnect("bttv-peer-closed").await;
+                }
+                Event::ChatBttv(Err(error)) => {
+                    tracing::info!(target: "chat", "BTTV live updates read failed: {error}");
+                    self.chat_bttv_disconnect("bttv-read-error").await;
+                }
                 Event::Job(None) => break,
                 Event::Job(Some(done)) => self.handle_job(*done).await,
                 Event::Bus => ops.push(bus_op(Rc::clone(&self.bus))),
@@ -614,6 +673,8 @@ impl App {
             }
 
             self.chat_maintain().await;
+            self.chat_events_maintain().await;
+            self.chat_bttv_maintain().await;
             self.flush_bus(&mut conns, &ops);
             self.flush_unsubscribes().await;
         }
@@ -685,6 +746,31 @@ impl App {
                 at = at.min(open.last_message + limit);
             }
             crate::chat::ChatSocket::Down { .. } | crate::chat::ChatSocket::Connecting { .. } => {}
+        }
+        // The 7TV EventAPI socket's reconnect, hello and idle deadlines.
+        match &self.chat.events.socket {
+            crate::chat::events::EventsSocket::Down { retry_at, .. }
+                if self.config.chat_third_party_emotes && !self.chat.rooms.is_empty() =>
+            {
+                at = at.min(*retry_at);
+            }
+            crate::chat::events::EventsSocket::Open(open) => {
+                let limit = if open.welcomed {
+                    open.heartbeat.saturating_mul(3)
+                } else {
+                    crate::chat::events::EVENTS_WELCOME_TIMEOUT
+                };
+                at = at.min(open.last_message + limit);
+            }
+            crate::chat::events::EventsSocket::Down { .. }
+            | crate::chat::events::EventsSocket::Connecting { .. } => {}
+        }
+        // The BTTV live-updates reconnect deadline.
+        if let crate::chat::bttv::Socket::Down { retry_at, .. } = &self.chat.bttv.socket
+            && self.config.chat_third_party_emotes
+            && !self.chat.rooms.is_empty()
+        {
+            at = at.min(*retry_at);
         }
         // Only a live socket can flush queued sends; on a down socket the
         // queue waits for the reconnect deadline instead of waking the
@@ -1208,6 +1294,21 @@ impl App {
                         message: error,
                     });
                 }
+            }
+            JobDone::ChatEventsConnectFinished(generation, outcome) => {
+                self.complete_chat_events_connect(generation, *outcome);
+            }
+            JobDone::ChatSevenTvSetRefreshed(set_id, map) => {
+                self.on_seven_tv_set_refreshed(set_id, map);
+            }
+            JobDone::ChatSevenTvOwnSetsDiscovered(owner, ids) => {
+                self.on_seven_tv_own_sets_discovered(owner, ids);
+            }
+            JobDone::ChatBttvConnectFinished(generation, outcome) => {
+                self.complete_chat_bttv_connect(generation, *outcome);
+            }
+            JobDone::ChatBttvSetRefreshed(channel, map) => {
+                self.on_bttv_set_refreshed(channel, map);
             }
         }
     }

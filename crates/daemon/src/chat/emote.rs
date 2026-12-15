@@ -11,6 +11,8 @@
 //! and one info log line says which.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -37,6 +39,9 @@ pub struct GlobalEmotes {
 #[derive(Debug, Default)]
 pub struct RoomEmotes {
     pub seven_tv_channel: HashMap<String, EmoteDef>,
+    /// The 7TV emote-set id behind `seven_tv_channel`, for `EventAPI`
+    /// subscriptions (`emote_set.update` by object id).
+    pub seven_tv_set_id: Option<String>,
     pub bttv_channel: HashMap<String, EmoteDef>,
     pub ffz_channel: HashMap<String, EmoteDef>,
     pub seven_tv_loaded: bool,
@@ -50,21 +55,25 @@ pub struct RoomEmotes {
 #[derive(Debug, Default)]
 pub struct LoadedSets {
     pub seven_tv: Option<HashMap<String, EmoteDef>>,
+    pub seven_tv_set_id: Option<String>,
     pub bttv: Option<HashMap<String, EmoteDef>>,
     pub ffz: Option<HashMap<String, EmoteDef>>,
 }
 
-/// Resolves one code against the room and global sets, in the fixed
-/// priority order: FFZ channel, BTTV channel, 7TV channel, FFZ global,
-/// BTTV global, 7TV global (7TV personal sets are skipped in v1).
+/// Resolves one code against the sender's 7TV personal emotes (only on that
+/// sender's messages), then the room and global sets, in the fixed priority
+/// order: 7TV personal, FFZ channel, BTTV channel, 7TV channel, FFZ global,
+/// BTTV global, 7TV global.
 #[must_use]
 pub fn resolve_third_party<'a>(
     code: &str,
     room: &'a RoomEmotes,
     global: &'a GlobalEmotes,
+    personal: Option<&'a HashMap<String, EmoteDef>>,
 ) -> Option<&'a EmoteDef> {
-    room.ffz_channel
-        .get(code)
+    personal
+        .and_then(|personal| personal.get(code))
+        .or_else(|| room.ffz_channel.get(code))
         .or_else(|| room.bttv_channel.get(code))
         .or_else(|| room.seven_tv_channel.get(code))
         .or_else(|| global.ffz.get(code))
@@ -79,6 +88,168 @@ pub struct EmoteDef {
     pub url: String,
     pub animated: bool,
     pub zero_width: bool,
+}
+
+/// Chatters' 7TV personal emote sets (public entitlements): each set is
+/// owned by one or more Twitch users and only resolves codes in those users'
+/// messages. Bounded FIFO so a busy wall cannot grow it without limit.
+#[derive(Debug, Default)]
+pub struct PersonalEmotes {
+    /// Twitch user id -> set ids entitled to that user.
+    pub by_owner: HashMap<u64, HashSet<String>>,
+    /// Set id -> owning Twitch user ids.
+    pub by_set: HashMap<String, HashSet<u64>>,
+    /// Loaded set id -> parsed emote codes.
+    pub sets: HashMap<String, HashMap<String, EmoteDef>>,
+    /// Owner -> merged personal map across their loaded sets.
+    pub merged: HashMap<u64, HashMap<String, EmoteDef>>,
+    /// Insertion order for FIFO eviction.
+    order: VecDeque<String>,
+}
+
+impl PersonalEmotes {
+    /// Cap on personal sets held at once (the `EventAPI` subscription limit
+    /// is 500; room channel sets and entitlement subscriptions share it).
+    pub const MAX_SETS: usize = 256;
+
+    /// Registers a set entitlement. Returns every owner whose messages need
+    /// republishing (the new owner and anyone evicted), plus whether the set
+    /// still needs its initial load.
+    pub fn add_entitlement(&mut self, owner: u64, set_id: String) -> (Vec<u64>, bool) {
+        let mut affected = Vec::new();
+        if let Some(owners) = self.by_set.get_mut(&set_id) {
+            if !owners.insert(owner) {
+                return (affected, false);
+            }
+            self.by_owner
+                .entry(owner)
+                .or_default()
+                .insert(set_id.clone());
+            affected.push(owner);
+            if self.sets.contains_key(&set_id) {
+                self.rebuild_owner(owner);
+                return (affected, false);
+            }
+            return (affected, false);
+        }
+        let needs_load = !self.sets.contains_key(&set_id);
+        let inserted_id = set_id.clone();
+        self.by_set.insert(set_id.clone(), HashSet::from([owner]));
+        self.by_owner
+            .entry(owner)
+            .or_default()
+            .insert(set_id.clone());
+        self.order.push_back(set_id);
+        affected.push(owner);
+        while self.by_set.len() > Self::MAX_SETS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            let Some(owners) = self.by_set.remove(&oldest) else {
+                continue;
+            };
+            self.sets.remove(&oldest);
+            for old_owner in owners {
+                if let Some(sets) = self.by_owner.get_mut(&old_owner) {
+                    sets.remove(&oldest);
+                    if sets.is_empty() {
+                        self.by_owner.remove(&old_owner);
+                    }
+                }
+                self.rebuild_owner(old_owner);
+                if !affected.contains(&old_owner) {
+                    affected.push(old_owner);
+                }
+            }
+        }
+        (
+            affected,
+            needs_load && self.by_set.contains_key(&inserted_id),
+        )
+    }
+
+    /// Removes one entitlement pair. Returns the affected owner when it
+    /// actually existed.
+    pub fn remove_entitlement(&mut self, owner: u64, set_id: &str) -> Option<u64> {
+        let removed = self.by_set.get_mut(set_id)?.remove(&owner);
+        if !removed {
+            return None;
+        }
+        if let Some(sets) = self.by_owner.get_mut(&owner) {
+            sets.remove(set_id);
+            if sets.is_empty() {
+                self.by_owner.remove(&owner);
+            }
+        }
+        if self.by_set.get(set_id).is_some_and(HashSet::is_empty) {
+            self.by_set.remove(set_id);
+            self.sets.remove(set_id);
+            self.order.retain(|id| id != set_id);
+        }
+        self.rebuild_owner(owner);
+        Some(owner)
+    }
+
+    pub fn has_set(&self, set_id: &str) -> bool {
+        self.by_set.contains_key(set_id)
+    }
+
+    /// Stores a freshly fetched set and rebuilds every owner's merged map.
+    /// Returns the affected owners.
+    pub fn set_loaded(&mut self, set_id: &str, map: HashMap<String, EmoteDef>) -> Vec<u64> {
+        let owners: Vec<u64> = match self.by_set.get(set_id) {
+            Some(owners) => owners.iter().copied().collect(),
+            None => return Vec::new(),
+        };
+        self.sets.insert(set_id.to_owned(), map);
+        for owner in &owners {
+            self.rebuild_owner(*owner);
+        }
+        owners
+    }
+
+    fn rebuild_owner(&mut self, owner: u64) {
+        let Some(set_ids) = self.by_owner.get(&owner) else {
+            self.merged.remove(&owner);
+            return;
+        };
+        let mut merged = HashMap::new();
+        for set_id in set_ids {
+            if let Some(map) = self.sets.get(set_id) {
+                merged.extend(map.iter().map(|(code, def)| (code.clone(), def.clone())));
+            }
+        }
+        if merged.is_empty() {
+            self.merged.remove(&owner);
+        } else {
+            self.merged.insert(owner, merged);
+        }
+    }
+
+    /// The merged personal map for one chatter, if any.
+    #[must_use]
+    pub fn for_owner(&self, owner: u64) -> Option<&HashMap<String, EmoteDef>> {
+        self.merged.get(&owner)
+    }
+
+    /// Drops every set owned by one user (their account signed out).
+    pub fn remove_owner(&mut self, owner: u64) {
+        let sets: Vec<String> = self
+            .by_owner
+            .remove(&owner)
+            .map_or_else(Vec::new, |sets| sets.into_iter().collect());
+        for set_id in sets {
+            if let Some(owners) = self.by_set.get_mut(&set_id) {
+                owners.remove(&owner);
+                if owners.is_empty() {
+                    self.by_set.remove(&set_id);
+                    self.sets.remove(&set_id);
+                    self.order.retain(|id| id != &set_id);
+                }
+            }
+        }
+        self.merged.remove(&owner);
+    }
 }
 
 /// The image URL for a Twitch emote id: the static (first-frame) rendition.
@@ -97,6 +268,7 @@ pub fn twitch_image_url(id: &str) -> String {
 /// landed yet falls back to its code as text, and the caller kicks the
 /// download (the enriched republish lands the image segment when it does).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn build_segments(
     text: &str,
     twitch: &[(usize, usize, String)],
@@ -104,6 +276,7 @@ pub fn build_segments(
     images: &HashMap<String, u128>,
     room: &RoomEmotes,
     global: &GlobalEmotes,
+    personal: Option<&HashMap<String, EmoteDef>>,
     third_party_on: bool,
 ) -> Vec<ChatSegment> {
     let mut segments: Vec<ChatSegment> = Vec::new();
@@ -122,6 +295,7 @@ pub fn build_segments(
                 images,
                 room,
                 global,
+                personal,
                 third_party_on,
             );
             first_run = false;
@@ -147,6 +321,7 @@ pub fn build_segments(
             images,
             room,
             global,
+            personal,
             third_party_on,
         );
     }
@@ -186,6 +361,7 @@ fn push_text(segments: &mut Vec<ChatSegment>, text: &str) {
 /// Splits one text run on whitespace, classifying each token: a third-party
 /// emote code when one resolves, else a mention or a link where it plainly
 /// is one; everything else stays text (coalesced).
+#[allow(clippy::too_many_arguments)]
 fn push_text_run(
     segments: &mut Vec<ChatSegment>,
     run: &str,
@@ -193,6 +369,7 @@ fn push_text_run(
     images: &HashMap<String, u128>,
     room: &RoomEmotes,
     global: &GlobalEmotes,
+    personal: Option<&HashMap<String, EmoteDef>>,
     third_party_on: bool,
 ) {
     let run = match strip_mention {
@@ -212,7 +389,7 @@ fn push_text_run(
         let token = &rest[..token_len];
         rest = &rest[token_len..];
         let third_party = third_party_on
-            .then(|| resolve_third_party(token, room, global))
+            .then(|| resolve_third_party(token, room, global, personal))
             .flatten();
         if let Some(def) = third_party {
             match images.get(&def.url) {
@@ -409,6 +586,7 @@ pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
     .map(|body| parse_ffz_global(&body));
     LoadedSets {
         seven_tv: seven,
+        seven_tv_set_id: None,
         bttv,
         ffz,
     }
@@ -421,13 +599,16 @@ pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
     reason = "a cold set-loading job; boxing every provider future would churn the loader for no hot-path gain"
 )]
 pub async fn load_room_sets(client: &Rc<Client>, channel_id: u64) -> LoadedSets {
-    let seven = load_provider_set(
+    let seven_body = load_provider_set(
         &format!("7tv-{channel_id}"),
         "7TV",
         fetch_seven_tv_channel_set(client, channel_id),
     )
-    .await
-    .map(|body| parse_seven_tv_set(&body));
+    .await;
+    let seven_tv_set_id = seven_body
+        .as_ref()
+        .and_then(|body| body["id"].as_str().map(str::to_owned));
+    let seven = seven_body.map(|body| parse_seven_tv_set(&body));
     let bttv = load_provider_set(
         &format!("bttv-{channel_id}"),
         "BTTV",
@@ -454,6 +635,7 @@ pub async fn load_room_sets(client: &Rc<Client>, channel_id: u64) -> LoadedSets 
     .map(|body| parse_ffz_room(&body));
     LoadedSets {
         seven_tv: seven,
+        seven_tv_set_id,
         bttv,
         ffz,
     }
@@ -465,7 +647,7 @@ fn absolute_url(url: &str) -> String {
         .map_or_else(|| url.to_owned(), |rest| format!("https://{rest}"))
 }
 
-/// Parses a 7TV emote-set object (`{emotes: [{name, data: {animated, flags,
+/// Parses one 7TV emote-set object (`{emotes: [{name, data: {animated, flags,
 /// tags, host: {url, files}}}]}`) keyed by code. The 2x WebP is the image.
 #[must_use]
 pub fn parse_seven_tv_set(value: &Value) -> HashMap<String, EmoteDef> {
@@ -474,51 +656,138 @@ pub fn parse_seven_tv_set(value: &Value) -> HashMap<String, EmoteDef> {
         return out;
     };
     for entry in emotes {
-        let data = &entry["data"];
-        let Some(code) = entry["name"].as_str().or_else(|| data["name"].as_str()) else {
-            continue;
-        };
-        let Some(host) = data["host"]["url"].as_str() else {
-            continue;
-        };
-        let files = data["host"]["files"].as_array();
-        let file = files.and_then(|list| {
-            list.iter()
-                .find(|f| f["name"].as_str() == Some("2x.webp"))
-                .or_else(|| {
-                    list.iter()
-                        .find(|f| f["name"].as_str().is_some_and(|n| n.ends_with("2x.webp")))
-                })
-                .or_else(|| list.iter().find(|f| f["format"].as_str() == Some("WEBP")))
-                .or_else(|| list.first())
-        });
-        let Some(file_name) = file.and_then(|f| f["name"].as_str()) else {
-            continue;
-        };
-        let flags = data["flags"]
-            .as_u64()
-            .or_else(|| entry["flags"].as_u64())
-            .unwrap_or(0);
-        let zero_width = flags & SEVEN_TV_ZERO_WIDTH != 0
-            || data["tags"].as_array().is_some_and(|tags| {
-                tags.iter().any(|tag| {
-                    tag.as_str().is_some_and(|t| {
-                        t.eq_ignore_ascii_case("zero-width") || t.eq_ignore_ascii_case("zerowidth")
-                    })
-                })
-            });
-        let url = absolute_url(&format!("{host}/{file_name}"));
-        out.insert(
-            code.to_owned(),
-            EmoteDef {
-                code: code.to_owned(),
-                url,
-                animated: data["animated"].as_bool().unwrap_or(false),
-                zero_width,
-            },
-        );
+        if let Some(def) = parse_seven_tv_emote(entry) {
+            out.insert(def.code.clone(), def);
+        }
     }
     out
+}
+
+/// Parses a 7TV personal emote set: only entries whose `data.state` marks
+/// them `PERSONAL` (mirrors the official client's filter; entries without a
+/// state list are kept so older payloads still resolve).
+#[must_use]
+pub fn parse_seven_tv_personal_set(value: &Value) -> HashMap<String, EmoteDef> {
+    let mut out = HashMap::new();
+    let Some(emotes) = value["emotes"].as_array() else {
+        return out;
+    };
+    for entry in emotes {
+        if let Some(state) = entry["data"]["state"].as_array()
+            && !state.iter().any(|s| s.as_str() == Some("PERSONAL"))
+        {
+            continue;
+        }
+        if let Some(def) = parse_seven_tv_emote(entry) {
+            out.insert(def.code.clone(), def);
+        }
+    }
+    out
+}
+
+/// Parses one `ActiveEmote` entry from a 7TV set (also used for `EventAPI`
+/// `pushed`/`updated` items).
+#[must_use]
+pub fn parse_seven_tv_emote(entry: &Value) -> Option<EmoteDef> {
+    let data = &entry["data"];
+    let code = entry["name"].as_str().or_else(|| data["name"].as_str())?;
+    let host = data["host"]["url"].as_str()?;
+    let files = data["host"]["files"].as_array();
+    let file = files.and_then(|list| {
+        list.iter()
+            .find(|f| f["name"].as_str() == Some("2x.webp"))
+            .or_else(|| {
+                list.iter()
+                    .find(|f| f["name"].as_str().is_some_and(|n| n.ends_with("2x.webp")))
+            })
+            .or_else(|| list.iter().find(|f| f["format"].as_str() == Some("WEBP")))
+            .or_else(|| list.first())
+    });
+    let file_name = file?.get("name")?.as_str()?;
+    let flags = data["flags"]
+        .as_u64()
+        .or_else(|| entry["flags"].as_u64())
+        .unwrap_or(0);
+    let zero_width = flags & SEVEN_TV_ZERO_WIDTH != 0
+        || data["tags"].as_array().is_some_and(|tags| {
+            tags.iter().any(|tag| {
+                tag.as_str().is_some_and(|t| {
+                    t.eq_ignore_ascii_case("zero-width") || t.eq_ignore_ascii_case("zerowidth")
+                })
+            })
+        });
+    Some(EmoteDef {
+        code: code.to_owned(),
+        url: absolute_url(&format!("{host}/{file_name}")),
+        animated: data["animated"].as_bool().unwrap_or(false),
+        zero_width,
+    })
+}
+
+/// Fetches and parses one non-global 7TV set by id (live refresh jobs and
+/// entitlement-discovered personal sets). `personal` applies the personal
+/// state filter; a channel-set refresh also updates that channel's disk
+/// cache so the next join sees it without a network round trip.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn refresh_seven_tv_set(
+    client: &Client,
+    set_id: &str,
+    channel_id: Option<u64>,
+) -> Option<HashMap<String, EmoteDef>> {
+    let body = fetch_json(client, &format!("https://7tv.io/v3/emote-sets/{set_id}")).await?;
+    if body["id"].as_str() != Some(set_id) {
+        return None;
+    }
+    if let Some(channel_id) = channel_id {
+        write_cached_set(&format!("7tv-{channel_id}"), &body).await;
+    }
+    Some(if channel_id.is_some() {
+        parse_seven_tv_set(&body)
+    } else {
+        parse_seven_tv_personal_set(&body)
+    })
+}
+
+/// Fetches and parses one channel's BTTV emote set (live-update refresh),
+/// updating the disk cache the next join reads.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn refresh_bttv_channel_set(
+    client: &Client,
+    channel_id: u64,
+) -> Option<HashMap<String, EmoteDef>> {
+    let body = fetch_json(
+        client,
+        &format!("https://api.betterttv.net/3/cached/users/twitch/{channel_id}"),
+    )
+    .await?;
+    if body["channelEmotes"].is_array() {
+        write_cached_set(&format!("bttv-{channel_id}"), &body).await;
+    }
+    let mut merged = parse_bttv_list(&body["channelEmotes"]);
+    merged.extend(parse_bttv_list(&body["sharedEmotes"]));
+    Some(merged)
+}
+
+/// Finds a Twitch account's 7TV personal emote-set ids (`flags & 4`). Used
+/// for our own account at login; other chatters arrive through `EventAPI`
+/// `entitlement.*` events. `None` when the account has no 7TV user at all.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn fetch_seven_tv_personal_set_ids(
+    client: &Client,
+    twitch_id: u64,
+) -> Option<Vec<String>> {
+    let body = fetch_json(
+        client,
+        &format!("https://7tv.io/v3/users/twitch/{twitch_id}"),
+    )
+    .await?;
+    let sets = body["user"]["emote_sets"].as_array()?;
+    Some(
+        sets.iter()
+            .filter(|set| set["flags"].as_u64().is_some_and(|flags| flags & 4 != 0))
+            .filter_map(|set| set["id"].as_str().map(str::to_owned))
+            .collect(),
+    )
 }
 
 /// Parses a BTTV emote list (`[{id, code, animated, …}]`) keyed by code.
@@ -664,6 +933,7 @@ mod tests {
             &HashMap::new(),
             &RoomEmotes::default(),
             &GlobalEmotes::default(),
+            None,
             true,
         );
         assert_eq!(text_of(&early), text);
@@ -677,6 +947,7 @@ mod tests {
             &images,
             &RoomEmotes::default(),
             &GlobalEmotes::default(),
+            None,
             true,
         );
         assert!(matches!(
@@ -694,6 +965,7 @@ mod tests {
             &HashMap::new(),
             &RoomEmotes::default(),
             &GlobalEmotes::default(),
+            None,
             true,
         );
         assert_eq!(text_of(&segments), "hello there");
@@ -708,6 +980,7 @@ mod tests {
             &HashMap::new(),
             &RoomEmotes::default(),
             &GlobalEmotes::default(),
+            None,
             true,
         );
         assert!(segments.iter().any(|segment| matches!(
@@ -745,25 +1018,132 @@ mod tests {
             .seven_tv
             .insert("X".to_owned(), def("X", "7tv-global"));
         assert_eq!(
-            resolve_third_party("X", &room, &global).expect("def").url,
+            resolve_third_party("X", &room, &global, None)
+                .expect("def")
+                .url,
             "ffz-channel"
         );
         room.ffz_channel.clear();
         assert_eq!(
-            resolve_third_party("X", &room, &global).expect("def").url,
+            resolve_third_party("X", &room, &global, None)
+                .expect("def")
+                .url,
             "bttv-channel"
         );
         room.bttv_channel.clear();
         assert_eq!(
-            resolve_third_party("X", &room, &global).expect("def").url,
+            resolve_third_party("X", &room, &global, None)
+                .expect("def")
+                .url,
             "7tv-channel"
         );
         room.seven_tv_channel.clear();
         assert_eq!(
-            resolve_third_party("X", &room, &global).expect("def").url,
+            resolve_third_party("X", &room, &global, None)
+                .expect("def")
+                .url,
             "ffz-global"
         );
-        assert_eq!(resolve_third_party("nope", &room, &global), None);
+        assert_eq!(resolve_third_party("nope", &room, &global, None), None);
+    }
+
+    #[test]
+    fn personal_emotes_win_only_for_their_owner() {
+        let mut room = RoomEmotes::default();
+        room.seven_tv_channel
+            .insert("X".to_owned(), def("X", "7tv-channel"));
+        let mut global = GlobalEmotes::default();
+        global.ffz.insert("X".to_owned(), def("X", "ffz-global"));
+        let mut personal = HashMap::new();
+        personal.insert("X".to_owned(), def("X", "7tv-personal"));
+        assert_eq!(
+            resolve_third_party("X", &room, &global, Some(&personal))
+                .expect("def")
+                .url,
+            "7tv-personal"
+        );
+        assert_eq!(
+            resolve_third_party("X", &room, &global, None)
+                .expect("def")
+                .url,
+            "7tv-channel"
+        );
+    }
+
+    #[test]
+    fn personal_rows_parse_and_keep_only_personal_state() {
+        let body: Value = sonic_rs::from_str(
+            r#"{
+                "id":"01SET","flags":4,"emotes":[
+                    {"id":"E1","name":"mine","flags":0,"data":{
+                        "name":"mine","flags":0,"state":["PERSONAL","LISTED"],
+                        "host":{"url":"//cdn.7tv.app/emote/E1","files":[
+                            {"name":"1x.webp","format":"WEBP"},
+                            {"name":"2x.webp","format":"WEBP"},
+                            {"name":"4x.webp","format":"WEBP"}]}}},
+                    {"id":"E2","name":"listed","flags":0,"data":{
+                        "name":"listed","flags":0,"state":["LISTED"],
+                        "host":{"url":"//cdn.7tv.app/emote/E2","files":[
+                            {"name":"2x.webp","format":"WEBP"}]}}}
+                ]}"#,
+        )
+        .expect("json");
+        let parsed = parse_seven_tv_personal_set(&body);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed["mine"].url, "https://cdn.7tv.app/emote/E1/2x.webp");
+        assert!(!parsed.contains_key("listed"));
+    }
+
+    #[test]
+    fn personal_entitlements_merge_across_owners_and_revoke_one() {
+        let mut personal = PersonalEmotes::default();
+        let (affected, needs_load) = personal.add_entitlement(10, "SET".to_owned());
+        assert_eq!(affected, vec![10]);
+        assert!(needs_load);
+        let (affected, needs_load) = personal.add_entitlement(20, "SET".to_owned());
+        assert_eq!(affected, vec![20]);
+        assert!(!needs_load);
+
+        let mut map = HashMap::new();
+        map.insert("X".to_owned(), def("X", "https://cdn/x.webp"));
+        let owners = personal.set_loaded("SET", map);
+        assert_eq!(owners.len(), 2);
+        assert_eq!(
+            personal.for_owner(10).expect("owner 10")["X"].url,
+            "https://cdn/x.webp"
+        );
+        assert_eq!(
+            personal.for_owner(20).expect("owner 20")["X"].url,
+            "https://cdn/x.webp"
+        );
+
+        assert_eq!(personal.remove_entitlement(10, "SET"), Some(10));
+        assert!(personal.for_owner(10).is_none());
+        assert!(personal.for_owner(20).is_some());
+        assert!(personal.has_set("SET"));
+
+        assert_eq!(personal.remove_entitlement(20, "SET"), Some(20));
+        assert!(!personal.has_set("SET"));
+        assert!(personal.for_owner(20).is_none());
+        assert!(!personal.has_set("SET"));
+    }
+
+    #[test]
+    fn personal_sets_evict_oldest_owner_when_over_cap() {
+        let mut personal = PersonalEmotes::default();
+        for i in 0..=PersonalEmotes::MAX_SETS {
+            let owner = u64::try_from(i + 1).unwrap_or(1);
+            let (affected, _) = personal.add_entitlement(owner, format!("SET-{i}"));
+            if i == PersonalEmotes::MAX_SETS {
+                // Adding one past the cap evicts the oldest owner's set.
+                assert!(affected.contains(&1));
+            }
+        }
+        assert_eq!(personal.by_set.len(), PersonalEmotes::MAX_SETS);
+        assert!(!personal.has_set("SET-0"));
+        assert!(!personal.by_owner.contains_key(&1));
+        let newest = format!("SET-{}", PersonalEmotes::MAX_SETS);
+        assert!(personal.has_set(&newest));
     }
 
     #[test]
@@ -787,6 +1167,7 @@ mod tests {
             &images,
             &room,
             &GlobalEmotes::default(),
+            None,
             true,
         );
         assert!(matches!(
@@ -816,6 +1197,7 @@ mod tests {
             &images,
             &room,
             &GlobalEmotes::default(),
+            None,
             false,
         );
         assert_eq!(text_of(&off), "wide zw done");

@@ -40,7 +40,9 @@ use crate::http::ws::WsStream;
 use crate::picture::PictureCache;
 use crate::utils::Generation;
 
+pub mod bttv;
 pub mod emote;
+pub mod events;
 pub mod irc;
 
 /// The emote image cache: downloaded once under `emotes/img/`, served by
@@ -78,6 +80,12 @@ pub struct ChatState {
     pub account_id: u64,
     /// Outbound spacing + queue for `PRIVMSG` sends.
     pub send_gate: SendGate,
+    /// Chatters' 7TV personal emote sets (sender-scoped resolution).
+    pub personal: emote::PersonalEmotes,
+    /// The 7TV `EventAPI` socket and set-refresh bookkeeping.
+    pub events: events::ChatEvents,
+    /// The BTTV live-updates socket and channel-refresh bookkeeping.
+    pub bttv: bttv::ChatBttv,
 }
 
 /// One queued outbound `PRIVMSG` line.
@@ -147,6 +155,9 @@ impl ChatState {
             account_login,
             account_id,
             send_gate: SendGate::default(),
+            personal: emote::PersonalEmotes::default(),
+            events: events::ChatEvents::new(),
+            bttv: bttv::ChatBttv::new(),
         }
     }
 
@@ -263,6 +274,7 @@ impl ChatMsg {
         images: &HashMap<String, u128>,
         room: &emote::RoomEmotes,
         global: &emote::GlobalEmotes,
+        personal: Option<&HashMap<String, emote::EmoteDef>>,
         third_party_on: bool,
     ) -> ChatMessageView {
         ChatMessageView {
@@ -281,6 +293,7 @@ impl ChatMsg {
                 images,
                 room,
                 global,
+                personal,
                 third_party_on,
             ),
             reply: self.reply.clone(),
@@ -353,6 +366,7 @@ impl App {
                         &self.chat.images,
                         &room.emotes,
                         &self.chat.globals,
+                        self.chat.personal.for_owner(msg.sender.id),
                         self.config.chat_third_party_emotes,
                     )
                 })
@@ -388,6 +402,7 @@ impl App {
             &self.chat.images,
             &room.emotes,
             &self.chat.globals,
+            self.chat.personal.for_owner(msg.sender.id),
             self.config.chat_third_party_emotes,
         );
         self.bus.publish(Update::ChatMessage(Box::new(view)));
@@ -736,6 +751,10 @@ impl App {
             self.register_topic(crate::hermes::Topic::PredictionsUser(account_id))
                 .await;
         }
+        // Our own 7TV personal emote set (if the account has one) is public:
+        // fetch it once rather than waiting for an entitlement event that
+        // only a 7TV extension presence would trigger.
+        self.discover_own_seven_tv_personal();
     }
 
     /// Sign-out teardown: the socket closes, rooms clear to `SignedOut`.
@@ -752,12 +771,18 @@ impl App {
             let account_id = self.chat.account_id;
             self.unregister_topic(crate::hermes::Topic::PredictionsUser(account_id));
         }
+        if self.chat.account_id != 0 {
+            let account_id = self.chat.account_id;
+            self.chat.personal.remove_owner(account_id);
+        }
         self.chat.account_login = None;
         self.chat.account_id = 0;
         self.chat.pending_parts.clear();
         // Queued sends belong to the signed-out session: drop them rather
         // than flush them on some later sign-in.
         self.chat.send_gate = SendGate::default();
+        self.chat.events.set_loading.clear();
+        self.chat.events.set_pending.clear();
         let rooms: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in rooms {
             let mut bet_cleared = false;
@@ -811,6 +836,7 @@ impl App {
         };
         self.chat.images.insert(image_url.to_owned(), id);
         let globals = &self.chat.globals;
+        let personal = &self.chat.personal;
         let third_party_on = self.config.chat_third_party_emotes;
         let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in channels {
@@ -819,12 +845,18 @@ impl App {
                     .iter()
                     .filter(|message_id| {
                         room.messages.get(*message_id).is_some_and(|msg| {
+                            let sender_personal = personal.for_owner(msg.sender.id);
                             msg.twitch.iter().any(|(_, _, emote_id)| {
                                 emote::twitch_image_url(emote_id) == image_url
                             }) || (third_party_on
                                 && msg.text.split_whitespace().any(|token| {
-                                    emote::resolve_third_party(token, &room.emotes, globals)
-                                        .is_some_and(|def| def.url == image_url)
+                                    emote::resolve_third_party(
+                                        token,
+                                        &room.emotes,
+                                        globals,
+                                        sender_personal,
+                                    )
+                                    .is_some_and(|def| def.url == image_url)
                                 }))
                         })
                     })
@@ -882,41 +914,64 @@ impl App {
     }
 
     /// Kicks image downloads for every emote a room's ring messages use
-    /// (third-party ones; Twitch ones were kicked at ingest), then
-    /// republishes the ring so landed sets become image segments.
-    fn republish_room_ring(&mut self, channel: u64) {
-        let urls: Vec<String> = {
+    /// (third-party and personal; Twitch ones were kicked at ingest), then
+    /// republishes those messages so landed sets/images become emote
+    /// segments. `only_sender` restricts to one chatter's messages (personal
+    /// set changes).
+    fn republish_room_messages(&mut self, channel: u64, only_sender: Option<u64>) {
+        let third_party_on = self.config.chat_third_party_emotes;
+        if !third_party_on && only_sender.is_some() {
+            return;
+        }
+        let mut urls: Vec<String> = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        {
             let Some(room) = self.chat.rooms.get(&channel) else {
                 return;
             };
-            if self.config.chat_third_party_emotes {
-                let mut urls = Vec::new();
-                for id in &room.ring {
-                    if let Some(msg) = room.messages.get(id) {
-                        for token in msg.text.split_whitespace() {
-                            if let Some(def) =
-                                emote::resolve_third_party(token, &room.emotes, &self.chat.globals)
-                            {
-                                urls.push(def.url.clone());
-                            }
+            for id in &room.ring {
+                let Some(msg) = room.messages.get(id) else {
+                    continue;
+                };
+                if let Some(owner) = only_sender
+                    && msg.sender.id != owner
+                {
+                    continue;
+                }
+                ids.push(id.clone());
+                if third_party_on {
+                    let sender_personal = self.chat.personal.for_owner(msg.sender.id);
+                    for token in msg.text.split_whitespace() {
+                        if let Some(def) = emote::resolve_third_party(
+                            token,
+                            &room.emotes,
+                            &self.chat.globals,
+                            sender_personal,
+                        ) {
+                            urls.push(def.url.clone());
                         }
                     }
                 }
-                urls
-            } else {
-                Vec::new()
             }
-        };
+        }
         for url in urls {
             self.kick_emote_image(&url);
         }
-        let ids: Vec<String> = self
-            .chat
-            .rooms
-            .get(&channel)
-            .map_or_else(Vec::new, |room| room.ring.iter().cloned().collect());
         for id in ids {
             self.publish_chat_message(channel, &id);
+        }
+    }
+
+    fn republish_room_ring(&mut self, channel: u64) {
+        self.republish_room_messages(channel, None);
+    }
+
+    /// Republishes one chatter's messages across every room (after their
+    /// personal emote set loaded, changed or was revoked).
+    fn republish_owner_messages(&mut self, owner: u64) {
+        let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
+        for channel in channels {
+            self.republish_room_messages(channel, Some(owner));
         }
     }
 
@@ -929,6 +984,7 @@ impl App {
     ) {
         let emote::LoadedSets {
             seven_tv,
+            seven_tv_set_id,
             bttv,
             ffz,
         } = sets;
@@ -942,6 +998,9 @@ impl App {
             if let Some(map) = seven_tv {
                 room.emotes.seven_tv_channel = map;
                 room.emotes.seven_tv_loaded = true;
+                if let Some(set_id) = seven_tv_set_id {
+                    room.emotes.seven_tv_set_id = Some(set_id);
+                }
             }
             if let Some(map) = bttv {
                 room.emotes.bttv_channel = map;
@@ -960,6 +1019,7 @@ impl App {
         self.chat.globals_loading = false;
         let emote::LoadedSets {
             seven_tv,
+            seven_tv_set_id: _,
             bttv,
             ffz,
         } = sets;
@@ -986,6 +1046,7 @@ impl App {
     pub(crate) fn chat_third_party_toggled(&mut self, on: bool) {
         if on {
             self.ensure_global_emotes();
+            self.discover_own_seven_tv_personal();
             let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
             for channel in channels {
                 self.start_room_emote_loads(channel);
@@ -1154,12 +1215,18 @@ impl App {
         // Kick third-party image downloads for the codes in this message so
         // the local echo can segment like any other.
         if self.config.chat_third_party_emotes {
+            let sender_personal = self.chat.personal.for_owner(self.chat.account_id);
             let urls: Vec<String> = self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
                 msg_text
                     .split_whitespace()
                     .filter_map(|token| {
-                        emote::resolve_third_party(token, &room.emotes, &self.chat.globals)
-                            .map(|def| def.url.clone())
+                        emote::resolve_third_party(
+                            token,
+                            &room.emotes,
+                            &self.chat.globals,
+                            sender_personal,
+                        )
+                        .map(|def| def.url.clone())
                     })
                     .collect()
             });
@@ -1254,6 +1321,7 @@ impl App {
                             &self.chat.images,
                             &room.emotes,
                             &self.chat.globals,
+                            self.chat.personal.for_owner(ring_msg.sender.id),
                             self.config.chat_third_party_emotes,
                         );
                     }
@@ -1352,6 +1420,7 @@ impl App {
                     &self.chat.images,
                     &room.emotes,
                     &self.chat.globals,
+                    self.chat.personal.for_owner(ring_msg.sender.id),
                     self.config.chat_third_party_emotes,
                 );
             }
@@ -1693,6 +1762,628 @@ impl App {
         Ok(Response::Ack)
     }
 
+    /// The rooms the BTTV socket should be joined to.
+    fn desired_bttv_channels(&self) -> HashSet<u64> {
+        if !self.config.chat_third_party_emotes {
+            return HashSet::new();
+        }
+        self.chat.rooms.keys().copied().collect()
+    }
+
+    /// Connects/reconnects the BTTV live-updates socket and keeps its joins
+    /// in step with the desired rooms.
+    pub(crate) async fn chat_bttv_maintain(&mut self) {
+        let desired = self.desired_bttv_channels();
+        if desired.is_empty() {
+            if matches!(
+                self.chat.bttv.socket,
+                bttv::Socket::Open(_) | bttv::Socket::Connecting { .. }
+            ) {
+                self.chat_bttv_shutdown().await;
+            }
+            return;
+        }
+        let now = Instant::now();
+        match &self.chat.bttv.socket {
+            bttv::Socket::Down { retry_at, attempt } if now >= *retry_at => {
+                let attempt = *attempt;
+                self.start_chat_bttv_connect(attempt);
+            }
+            bttv::Socket::Open(_) => self.chat_bttv_sync_joins().await,
+            _ => {}
+        }
+    }
+
+    fn start_chat_bttv_connect(&mut self, attempt: u32) {
+        let generation = self.chat.bttv.epoch.bump();
+        self.chat.bttv.socket = bttv::Socket::Connecting {
+            generation,
+            attempt,
+        };
+        let endpoint = bttv::url();
+        self.spawn_job(async move {
+            tracing::info!(target: "chat", "connecting to BTTV live updates at {endpoint}");
+            let socket = match WsStream::connect(&endpoint).await {
+                Ok(socket) => Some(socket),
+                Err(error) => {
+                    tracing::info!(target: "chat", "BTTV live updates connect failed: {error}");
+                    None
+                }
+            };
+            JobDone::ChatBttvConnectFinished(generation, Box::new(bttv::ConnectOutcome { socket }))
+        });
+    }
+
+    pub(crate) fn complete_chat_bttv_connect(
+        &mut self,
+        generation: Generation,
+        outcome: bttv::ConnectOutcome,
+    ) {
+        let current = matches!(
+            &self.chat.bttv.socket,
+            bttv::Socket::Connecting {
+                generation: live,
+                ..
+            } if *live == generation
+        );
+        if !current {
+            return;
+        }
+        let bttv::ConnectOutcome { socket } = outcome;
+        match socket {
+            Some(socket) => {
+                let attempt = self.chat.bttv.socket.attempt();
+                self.chat.bttv.socket = bttv::Socket::Open(Box::new(bttv::Open {
+                    socket,
+                    attempt,
+                    joined: HashSet::new(),
+                }));
+                tracing::info!(target: "chat", "BTTV live updates connected");
+                if attempt > 0 {
+                    // The docs advise a refetch after a reconnect because
+                    // events during the gap may have been missed.
+                    let channels: Vec<u64> = self.desired_bttv_channels().into_iter().collect();
+                    for channel in channels {
+                        self.schedule_bttv_refresh(channel);
+                    }
+                }
+            }
+            None => self.chat_bttv_schedule_reconnect(),
+        }
+    }
+
+    fn chat_bttv_schedule_reconnect(&mut self) {
+        let attempt = self.chat.bttv.socket.attempt().saturating_add(1);
+        let delay = Duration::from_millis(500)
+            .saturating_mul(1u32 << (attempt.min(10) - 1))
+            .min(Duration::from_secs(60));
+        self.chat.bttv.socket = bttv::Socket::Down {
+            retry_at: Instant::now() + delay,
+            attempt,
+        };
+    }
+
+    pub(crate) async fn chat_bttv_disconnect(&mut self, cause: &'static str) {
+        tracing::info!(target: "chat", cause, "BTTV live updates disconnect");
+        if let bttv::Socket::Open(open) = &mut self.chat.bttv.socket {
+            let _ = open.socket.close(1000, "").await;
+        }
+        self.chat_bttv_schedule_reconnect();
+    }
+
+    async fn chat_bttv_shutdown(&mut self) {
+        if let bttv::Socket::Open(open) = &mut self.chat.bttv.socket {
+            let _ = open.socket.close(1000, "inactive").await;
+        }
+        self.chat.bttv.socket = bttv::Socket::Down {
+            retry_at: Instant::now(),
+            attempt: 0,
+        };
+        self.chat.bttv.loading.clear();
+        self.chat.bttv.pending.clear();
+    }
+
+    async fn chat_bttv_sync_joins(&mut self) {
+        let desired = self.desired_bttv_channels();
+        let (to_join, to_part) = {
+            let bttv::Socket::Open(open) = &self.chat.bttv.socket else {
+                return;
+            };
+            let mut to_join: Vec<u64> = desired
+                .iter()
+                .filter(|channel| !open.joined.contains(channel))
+                .copied()
+                .collect();
+            let mut to_part: Vec<u64> = open
+                .joined
+                .iter()
+                .filter(|channel| !desired.contains(channel))
+                .copied()
+                .collect();
+            to_join.sort_unstable();
+            to_part.sort_unstable();
+            (to_join, to_part)
+        };
+        for channel in to_part {
+            let frame = bttv::part_frame(channel);
+            let Some(socket) = self.chat.bttv.socket.socket_mut() else {
+                return;
+            };
+            if let Err(error) = socket.send_text(&frame).await {
+                tracing::info!(target: "chat", "BTTV part send failed: {error}");
+                self.chat_bttv_disconnect("bttv-send-failed").await;
+                return;
+            }
+            if let bttv::Socket::Open(open) = &mut self.chat.bttv.socket {
+                open.joined.remove(&channel);
+            }
+        }
+        for channel in to_join {
+            let frame = bttv::join_frame(channel);
+            let Some(socket) = self.chat.bttv.socket.socket_mut() else {
+                return;
+            };
+            if let Err(error) = socket.send_text(&frame).await {
+                tracing::info!(target: "chat", "BTTV join send failed: {error}");
+                self.chat_bttv_disconnect("bttv-send-failed").await;
+                return;
+            }
+            if let bttv::Socket::Open(open) = &mut self.chat.bttv.socket {
+                open.joined.insert(channel);
+            }
+        }
+    }
+
+    pub(crate) fn handle_chat_bttv_text(&mut self, text: &str) {
+        match bttv::parse_frame(text) {
+            Some(bttv::Frame::ChannelChanged(channel)) => {
+                if self.chat.rooms.contains_key(&channel) {
+                    self.schedule_bttv_refresh(channel);
+                }
+            }
+            Some(bttv::Frame::Other) => {}
+            None => {
+                tracing::info!(target: "chat", "unparseable BTTV frame: {text}");
+            }
+        }
+    }
+
+    fn schedule_bttv_refresh(&mut self, channel: u64) {
+        if self.chat.bttv.loading.contains(&channel) {
+            self.chat.bttv.pending.insert(channel);
+            return;
+        }
+        self.chat.bttv.loading.insert(channel);
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let map = emote::refresh_bttv_channel_set(&client, channel).await;
+            JobDone::ChatBttvSetRefreshed(channel, map)
+        });
+    }
+
+    pub(crate) fn on_bttv_set_refreshed(
+        &mut self,
+        channel: u64,
+        map: Option<HashMap<String, emote::EmoteDef>>,
+    ) {
+        self.chat.bttv.loading.remove(&channel);
+        if let Some(map) = map {
+            if let Some(room) = self.chat.rooms.get_mut(&channel) {
+                room.emotes.bttv_channel = map;
+                room.emotes.bttv_loaded = true;
+            }
+            tracing::info!(target: "chat", "BTTV channel emote set {channel} refreshed");
+            self.republish_room_messages(channel, None);
+        }
+        if self.chat.bttv.pending.remove(&channel) {
+            self.schedule_bttv_refresh(channel);
+        }
+    }
+
+    /// The 7TV `EventAPI` socket's desired subscriptions: entitlement events
+    /// for each room plus `emote_set.update` for each known channel/personal
+    /// set.
+    fn desired_event_subs(&self) -> HashSet<events::EventSub> {
+        let mut subs = HashSet::new();
+        if !self.config.chat_third_party_emotes {
+            return subs;
+        }
+        for (&channel, room) in &self.chat.rooms {
+            subs.insert(events::EventSub::Entitlements(channel));
+            if let Some(set_id) = &room.emotes.seven_tv_set_id {
+                subs.insert(events::EventSub::Set(set_id.clone()));
+            }
+        }
+        for set_id in self.chat.personal.by_set.keys() {
+            subs.insert(events::EventSub::Set(set_id.clone()));
+        }
+        subs
+    }
+
+    /// Called on every loop pass: connect/reconnect the 7TV `EventAPI` socket,
+    /// enforce its deadlines, and sync subscriptions to the desired set.
+    pub(crate) async fn chat_events_maintain(&mut self) {
+        let active = self.config.chat_third_party_emotes && !self.chat.rooms.is_empty();
+        if !active {
+            if matches!(
+                self.chat.events.socket,
+                events::EventsSocket::Open(_) | events::EventsSocket::Connecting { .. }
+            ) {
+                self.chat_events_shutdown().await;
+            }
+            return;
+        }
+        let now = Instant::now();
+        match &self.chat.events.socket {
+            events::EventsSocket::Down { retry_at, attempt } if now >= *retry_at => {
+                let attempt = *attempt;
+                self.start_chat_events_connect(attempt);
+            }
+            events::EventsSocket::Open(open)
+                if !open.welcomed
+                    && open.last_message.elapsed() > events::EVENTS_WELCOME_TIMEOUT =>
+            {
+                self.chat_events_disconnect("events-no-hello").await;
+                return;
+            }
+            events::EventsSocket::Open(open)
+                if open.welcomed
+                    && open.last_message.elapsed() > open.heartbeat.saturating_mul(3) =>
+            {
+                self.chat_events_disconnect("events-idle").await;
+                return;
+            }
+            _ => {}
+        }
+        if self.chat.events.socket.welcomed() {
+            self.chat_events_sync_subs().await;
+        }
+    }
+
+    fn start_chat_events_connect(&mut self, attempt: u32) {
+        let generation = self.chat.events.epoch.bump();
+        self.chat.events.socket = events::EventsSocket::Connecting {
+            generation,
+            attempt,
+        };
+        let endpoint = events::url();
+        self.spawn_job(async move {
+            tracing::info!(target: "chat", "connecting to 7TV EventAPI at {endpoint}");
+            let socket = match WsStream::connect(&endpoint).await {
+                Ok(socket) => Some(socket),
+                Err(error) => {
+                    tracing::info!(target: "chat", "7TV EventAPI connect failed: {error}");
+                    None
+                }
+            };
+            JobDone::ChatEventsConnectFinished(
+                generation,
+                Box::new(events::EventsConnectOutcome { socket }),
+            )
+        });
+    }
+
+    pub(crate) fn complete_chat_events_connect(
+        &mut self,
+        generation: Generation,
+        outcome: events::EventsConnectOutcome,
+    ) {
+        let current = matches!(
+            &self.chat.events.socket,
+            events::EventsSocket::Connecting {
+                generation: live,
+                ..
+            } if *live == generation
+        );
+        if !current {
+            return;
+        }
+        let events::EventsConnectOutcome { socket } = outcome;
+        match socket {
+            Some(socket) => {
+                let attempt = self.chat.events.socket.attempt();
+                self.chat.events.socket =
+                    events::EventsSocket::Open(Box::new(events::EventsOpen {
+                        socket,
+                        welcomed: false,
+                        session_id: None,
+                        heartbeat: events::EVENTS_DEFAULT_HEARTBEAT,
+                        last_message: Instant::now(),
+                        attempt,
+                        subscribed: HashSet::new(),
+                    }));
+                tracing::info!(target: "chat", "7TV EventAPI connected, waiting for HELLO");
+            }
+            None => self.chat_events_schedule_reconnect(),
+        }
+    }
+
+    fn chat_events_schedule_reconnect(&mut self) {
+        let attempt = self.chat.events.socket.attempt().saturating_add(1);
+        let delay = Duration::from_millis(500)
+            .saturating_mul(1u32 << (attempt.min(10) - 1))
+            .min(Duration::from_secs(60));
+        self.chat.events.socket = events::EventsSocket::Down {
+            retry_at: Instant::now() + delay,
+            attempt,
+        };
+    }
+
+    pub(crate) async fn chat_events_disconnect(&mut self, cause: &'static str) {
+        tracing::info!(target: "chat", cause, "7TV EventAPI disconnect");
+        if let events::EventsSocket::Open(open) = &mut self.chat.events.socket {
+            let _ = open.socket.close(1000, "").await;
+        }
+        self.chat_events_schedule_reconnect();
+    }
+
+    async fn chat_events_shutdown(&mut self) {
+        if let events::EventsSocket::Open(open) = &mut self.chat.events.socket {
+            let _ = open.socket.close(1000, "inactive").await;
+        }
+        self.chat.events.socket = events::EventsSocket::Down {
+            retry_at: Instant::now(),
+            attempt: 0,
+        };
+        self.chat.events.set_loading.clear();
+        self.chat.events.set_pending.clear();
+    }
+
+    async fn chat_events_sync_subs(&mut self) {
+        let desired = self.desired_event_subs();
+        let (to_sub, to_unsub) = {
+            let events::EventsSocket::Open(open) = &self.chat.events.socket else {
+                return;
+            };
+            let mut to_sub: Vec<events::EventSub> = desired
+                .iter()
+                .filter(|sub| !open.subscribed.contains(*sub))
+                .cloned()
+                .collect();
+            let mut to_unsub: Vec<events::EventSub> = open
+                .subscribed
+                .iter()
+                .filter(|sub| !desired.contains(*sub))
+                .cloned()
+                .collect();
+            to_sub.sort();
+            to_unsub.sort();
+            (to_sub, to_unsub)
+        };
+        for sub in to_unsub {
+            let frame = sub.unsubscribe_frame();
+            let Some(socket) = self.chat.events.socket.socket_mut() else {
+                return;
+            };
+            if let Err(error) = socket.send_text(&frame).await {
+                tracing::info!(target: "chat", "7TV EventAPI unsubscribe send failed: {error}");
+                self.chat_events_disconnect("events-send-failed").await;
+                return;
+            }
+            if let events::EventsSocket::Open(open) = &mut self.chat.events.socket {
+                open.subscribed.remove(&sub);
+            }
+        }
+        for sub in to_sub {
+            let frame = sub.subscribe_frame();
+            let Some(socket) = self.chat.events.socket.socket_mut() else {
+                return;
+            };
+            if let Err(error) = socket.send_text(&frame).await {
+                tracing::info!(target: "chat", "7TV EventAPI subscribe send failed: {error}");
+                self.chat_events_disconnect("events-send-failed").await;
+                return;
+            }
+            if let events::EventsSocket::Open(open) = &mut self.chat.events.socket {
+                open.subscribed.insert(sub);
+            }
+        }
+    }
+
+    /// Handles one 7TV `EventAPI` text frame.
+    pub(crate) async fn handle_chat_events_text(&mut self, text: &str) {
+        if let events::EventsSocket::Open(open) = &mut self.chat.events.socket {
+            open.last_message = Instant::now();
+        }
+        let Some(frame) = events::parse_frame(text) else {
+            tracing::info!(target: "chat", "unparseable 7TV EventAPI frame: {text}");
+            return;
+        };
+        match frame {
+            events::Frame::Hello {
+                heartbeat,
+                session_id,
+            } => {
+                if let events::EventsSocket::Open(open) = &mut self.chat.events.socket {
+                    open.welcomed = true;
+                    open.heartbeat = heartbeat;
+                    open.session_id = Some(session_id);
+                    open.subscribed.clear();
+                }
+                tracing::info!(
+                    target: "chat",
+                    "7TV EventAPI welcomed (heartbeat {:?})",
+                    heartbeat
+                );
+                self.chat_events_sync_subs().await;
+                self.refresh_all_seven_tv_sets();
+            }
+            events::Frame::Heartbeat | events::Frame::Ack | events::Frame::Other => {}
+            events::Frame::Reconnect => self.chat_events_disconnect("events-reconnect").await,
+            events::Frame::Error(message) => {
+                tracing::info!(target: "chat", "7TV EventAPI error: {message}");
+            }
+            events::Frame::EndOfStream => self.chat_events_disconnect("events-eos").await,
+            events::Frame::Dispatch(dispatch) => self.handle_seven_tv_dispatch(dispatch),
+        }
+    }
+
+    /// Re-fetches every known 7TV channel and personal set (after a welcome:
+    /// a fresh session may have missed dispatches while disconnected).
+    fn refresh_all_seven_tv_sets(&mut self) {
+        let mut set_ids: Vec<String> = Vec::new();
+        for room in self.chat.rooms.values() {
+            if let Some(set_id) = &room.emotes.seven_tv_set_id {
+                set_ids.push(set_id.clone());
+            }
+        }
+        for set_id in self.chat.personal.by_set.keys() {
+            set_ids.push(set_id.clone());
+        }
+        set_ids.sort();
+        set_ids.dedup();
+        for set_id in set_ids {
+            self.schedule_seven_tv_refresh(set_id);
+        }
+    }
+
+    fn handle_seven_tv_dispatch(&mut self, dispatch: events::Dispatch) {
+        match dispatch {
+            events::Dispatch::EmoteSetUpdate { set_id } => {
+                let tracked_channel = self.chat.rooms.iter().any(|(_, room)| {
+                    room.emotes.seven_tv_set_id.as_deref() == Some(set_id.as_str())
+                });
+                if tracked_channel || self.chat.personal.has_set(&set_id) {
+                    self.schedule_seven_tv_refresh(set_id);
+                }
+            }
+            events::Dispatch::EntitlementCreated { set_id, twitch_ids } => {
+                let mut affected = Vec::new();
+                let mut needs_load = false;
+                for owner in twitch_ids {
+                    let (owners, load) = self.chat.personal.add_entitlement(owner, set_id.clone());
+                    affected.extend(owners);
+                    needs_load |= load;
+                }
+                affected.sort_unstable();
+                affected.dedup();
+                if !affected.is_empty() {
+                    tracing::info!(
+                        target: "chat",
+                        "7TV personal emote set {set_id} entitled to {affected:?}"
+                    );
+                    for owner in affected {
+                        self.republish_owner_messages(owner);
+                    }
+                }
+                if needs_load {
+                    self.schedule_seven_tv_refresh(set_id);
+                }
+            }
+            events::Dispatch::EntitlementDeleted { set_id, twitch_ids } => {
+                for owner in twitch_ids {
+                    if let Some(owner) = self.chat.personal.remove_entitlement(owner, &set_id) {
+                        tracing::info!(
+                            target: "chat",
+                            "7TV personal emote set {set_id} removed from {owner}"
+                        );
+                        self.republish_owner_messages(owner);
+                    }
+                }
+            }
+            events::Dispatch::Other(kind) => {
+                tracing::debug!(target: "chat", "7TV EventAPI ignored dispatch {kind}");
+            }
+        }
+    }
+
+    /// Fetches one 7TV set by id (channel set when it names a room's active
+    /// set, personal set when an entitlement owns it), deduped per set id.
+    fn schedule_seven_tv_refresh(&mut self, set_id: String) {
+        if set_id.is_empty() {
+            return;
+        }
+        if self.chat.events.set_loading.contains(&set_id) {
+            self.chat.events.set_pending.insert(set_id);
+            return;
+        }
+        self.chat.events.set_loading.insert(set_id.clone());
+        let channel = self
+            .chat
+            .rooms
+            .iter()
+            .find(|(_, room)| room.emotes.seven_tv_set_id.as_deref() == Some(set_id.as_str()))
+            .map(|(&channel, _)| channel);
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let map = emote::refresh_seven_tv_set(&client, &set_id, channel).await;
+            JobDone::ChatSevenTvSetRefreshed(set_id, map)
+        });
+    }
+
+    /// One live 7TV set refresh landed: apply to the room's channel set or
+    /// the personal owner's map and republish the affected messages.
+    pub(crate) fn on_seven_tv_set_refreshed(
+        &mut self,
+        set_id: String,
+        map: Option<HashMap<String, emote::EmoteDef>>,
+    ) {
+        self.chat.events.set_loading.remove(&set_id);
+        if let Some(map) = map {
+            let count = map.len();
+            let channel = self
+                .chat
+                .rooms
+                .iter()
+                .find(|(_, room)| room.emotes.seven_tv_set_id.as_deref() == Some(set_id.as_str()))
+                .map(|(&channel, _)| channel);
+            if let Some(channel) = channel {
+                if let Some(room) = self.chat.rooms.get_mut(&channel) {
+                    room.emotes.seven_tv_channel = map;
+                    room.emotes.seven_tv_loaded = true;
+                }
+                tracing::info!(
+                    target: "chat",
+                    "7TV channel emote set {set_id} refreshed ({count} emotes)"
+                );
+                self.republish_room_messages(channel, None);
+            } else {
+                let owners = self.chat.personal.set_loaded(&set_id, map);
+                if !owners.is_empty() {
+                    tracing::info!(
+                        target: "chat",
+                        "7TV personal emote set {set_id} for {owners:?} refreshed ({count} emotes)"
+                    );
+                    for owner in owners {
+                        self.republish_owner_messages(owner);
+                    }
+                }
+            }
+        }
+        if self.chat.events.set_pending.remove(&set_id) {
+            self.schedule_seven_tv_refresh(set_id);
+        }
+    }
+
+    /// Fetches our own 7TV account's personal emote set ids (if the account
+    /// has a 7TV user with `flags & 4`).
+    fn discover_own_seven_tv_personal(&self) {
+        if !self.config.chat_third_party_emotes || self.chat.account_id == 0 {
+            return;
+        }
+        let owner = self.chat.account_id;
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let ids = emote::fetch_seven_tv_personal_set_ids(&client, owner).await;
+            JobDone::ChatSevenTvOwnSetsDiscovered(owner, ids)
+        });
+    }
+
+    pub(crate) fn on_seven_tv_own_sets_discovered(&mut self, owner: u64, ids: Option<Vec<String>>) {
+        let Some(ids) = ids else {
+            return;
+        };
+        for set_id in ids {
+            let (affected, needs_load) = self.chat.personal.add_entitlement(owner, set_id.clone());
+            for affected_owner in affected {
+                self.republish_owner_messages(affected_owner);
+            }
+            if needs_load {
+                self.schedule_seven_tv_refresh(set_id);
+            }
+        }
+    }
+
     /// Handles one text frame: many CRLF lines, in order.
     pub(crate) async fn handle_chat_text(&mut self, text: &str) {
         if let ChatSocket::Open(open) = &mut self.chat.socket {
@@ -1918,13 +2609,19 @@ impl App {
             self.kick_emote_image(&image_url);
         }
         if self.config.chat_third_party_emotes {
+            let sender_personal = self.chat.personal.for_owner(msg.sender.id);
             let third_party_urls: Vec<String> =
                 self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
                     msg.text
                         .split_whitespace()
                         .filter_map(|token| {
-                            emote::resolve_third_party(token, &room.emotes, &self.chat.globals)
-                                .map(|def| def.url.clone())
+                            emote::resolve_third_party(
+                                token,
+                                &room.emotes,
+                                &self.chat.globals,
+                                sender_personal,
+                            )
+                            .map(|def| def.url.clone())
                         })
                         .collect()
                 });
@@ -1950,6 +2647,7 @@ impl App {
                         &self.chat.images,
                         &room.emotes,
                         &self.chat.globals,
+                        self.chat.personal.for_owner(ring_msg.sender.id),
                         self.config.chat_third_party_emotes,
                     )
                 })
@@ -2232,6 +2930,7 @@ fn pinned_from_hermes(data: &sonic_rs::Value, channel: u64) -> Option<PinnedChat
             &HashMap::new(),
             &emote::RoomEmotes::default(),
             &emote::GlobalEmotes::default(),
+            None,
             false,
         ),
         pinned_by_login: data["pinned_by"]["login"]
@@ -2363,6 +3062,7 @@ async fn fetch_pinned_snapshot(
             &HashMap::new(),
             &emote::RoomEmotes::default(),
             &emote::GlobalEmotes::default(),
+            None,
             false,
         ),
         pinned_by_login: node["pinnedBy"]["login"]

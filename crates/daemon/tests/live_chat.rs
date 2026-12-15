@@ -196,6 +196,8 @@ fn live_yugi2x_chat_flows() {
                     by_id.insert(message.id.clone(), *message);
                 }
             }
+            let daemon_log = std::fs::read_to_string(state_dir.join(APP_ID).join("daemon.log"))
+                .unwrap_or_default();
             drop(daemon);
 
             // The 7TV channel set the daemon cached for yugi2x: the emote
@@ -247,6 +249,20 @@ fn live_yugi2x_chat_flows() {
             println!(
                 "updates: {updates_seen} total, {room_states} room states; daemon logs kept at {}",
                 root.display()
+            );
+            assert!(
+                daemon_log.contains("7TV EventAPI welcomed"),
+                "7TV EventAPI never welcomed; log tail:\n{}",
+                daemon_log.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>()
+            );
+            assert!(
+                daemon_log.contains("BTTV live updates connected"),
+                "BTTV live updates never connected; log tail:\n{}",
+                daemon_log.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>()
+            );
+            println!(
+                "live emote updates connected: 7TV EventAPI + BTTV (personal entitlement events seen: {})",
+                daemon_log.matches("7TV personal emote set").count()
             );
             if messages > 0 {
                 let _ = std::fs::remove_dir_all(&root);

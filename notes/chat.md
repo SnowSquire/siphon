@@ -9,9 +9,14 @@ composer. Deviations from the plan as written:
 - Twitch emote ranges count UTF-16 code units (astral characters count
   two), the indexing Twitch's web client slices with; `chat/irc.rs` pins
   it with a unit test rather than a live astral probe.
-- 7TV EventAPI live set updates are **not** in v1: sets load on room
-  join (stale-while-revalidate against the disk cache, 1 h TTL) and
-  refetch on the next join. BTTV live updates were already phase 2.
+- Live emote updates are wired: the 7TV `EventAPI`
+  (`wss://events.7tv.io/v3`) subscribes to each room's channel set
+  (`emote_set.update` by object id) and to `entitlement.*` for chatters'
+  personal sets; BTTV's live-updates socket
+  (`wss://sockets.betterttv.net/ws`) joins every room and refetches its
+  BTTV set on channel events. Both refetch whole on dispatch and
+  republish the ring (incremental ChangeMap application is a later
+  optimization). Sets still load on join with the 1 h disk cache.
 - Badge images are not done: badges render as text chips (v1 as planned).
 - Animated emotes render their first frame (static renditions are what
   the providers are asked for where they offer one).
@@ -376,9 +381,9 @@ Message → segments (`ChatMsg::view`):
 
 1. Twitch emote ranges from the tag are authoritative and positional.
 2. Text runs between them are tokenized on whitespace for third-party
-   codes, resolved in priority order: 7TV personal (skipped in v1) → FFZ
-   channel → BTTV channel → 7TV channel → FFZ global → BTTV global → 7TV
-   global.
+   codes, resolved in priority order: the sender's 7TV personal emotes →
+   FFZ channel → BTTV channel → 7TV channel → FFZ global → BTTV global
+   → 7TV global.
 3. Zero-width/modifier emotes (7TV `ZeroWidth` flag, BTTV `modifier`, FFZ
    modifiers) stack onto the previous emote segment instead of standing
    alone.
@@ -392,15 +397,26 @@ Providers (concrete structs, no trait — the established chat design):
 - **7TV**: `GET 7tv.io/v3/emote-sets/global` once;
   `GET 7tv.io/v3/users/twitch/{channel_id}` for the channel (inline set or
   `emote_set_id` → `GET /v3/emote-sets/{id}`). Images: CDN host files,
-  2x WebP. Live updates: EventAPI `wss://events.7tv.io/v3`, subscribe
-  `emote_set.update` by `object_id`; on dispatch, refetch that set (REST
-  job) and republish the enriched ring tail — incremental ChangeMap
-  application is a later optimization.
+  2x WebP. Live updates: EventAPI `wss://events.7tv.io/v3` subscribes
+  `emote_set.update` by `object_id` for each room's active channel set and
+  for every known personal set, and `entitlement.*` with
+  `{ctx:"channel",platform:"TWITCH",id:<channel>}` for personal entitlements
+  (`entitlement.create/delete` with `object.kind == "EMOTE_SET"`, `ref_id`
+  the set id, user connections the owners). An entitlement fetch pulls
+  `/v3/emote-sets/{id}` and keeps only `data.state` entries containing
+  `PERSONAL`; sets are merged per owning Twitch id (many-to-many, FIFO cap
+  128 sets) and only resolve codes in that owner's messages. Our own
+  account's personal ids are fetched once at login from
+  `/v3/users/twitch/{id}` (`user.emote_sets` with `flags & 4`). On any
+  dispatch refetch that set and republish the affected ring messages.
 - **BTTV**: `GET api.betterttv.net/3/cached/emotes/global` and
   `…/cached/users/twitch/{id}` (channel + shared). Images
   `cdn.betterttv.net/emote/{id}/2x.webp` (animated) or `/static/2x.webp`.
-  Live updates via BTTV's WebSocket are phase 2; v1 refetches on join and
-  on reconnect-staleness.
+  Live updates: `wss://sockets.betterttv.net/ws` with `join_channel` /
+  `part_channel` per room (`twitch:<channel id>`); `emote_create` /
+  `emote_update` / `emote_delete` for a room refetch that channel's BTTV
+  set (the docs say events miss some edits) and republish; reconnect
+  refetches every joined room. WebSocket pings ride `WsStream`.
 - **FFZ**: `GET api.frankerfacez.com/v1/room/id/{channel_id}` (all sets for
   the room) and `/v1/set/global`. Images `cdn.frankerfacez.com/emote/{id}/2`.
   No live channel; refetch on join.
@@ -597,7 +613,7 @@ in the same panel.
 3. **Emotes**: picture-cache extraction, Twitch ranges + images, 7TV/BTTV/
    FFZ set loading with disk cache, priority resolution, zero-width,
    enrich-republish, `GetEmoteImage` end to end. 7TV EventAPI live updates
-   in this phase if the refetch-on-dispatch path is as small as expected.
+   and personal emotes landed after the phases.
 4. **Sending + replies**: send path per Phase 0, send gate, `NOTICE`
    surfacing, composer, reply strip + thread view, highlights.
 5. **Pins**: GQL snapshot on join + Hermes topic → card, GQL
@@ -605,9 +621,9 @@ in the same panel.
 6. **Predictions**: GQL snapshot on join + Hermes topic → card, own-bet
    topic, countdowns; betting when the TOS probe passes; polls display
    riding the same card code.
-7. **Polish**: badge images, cheermote rendering, BTTV live updates,
-   emote picker, room-mode composer hints, shared-chat source labels in
-   the sender line. Whispers and moderation actions (delete/timeout) are
+7. **Polish**: badge images, cheermote rendering, emote picker, room-mode
+   composer hints, shared-chat source labels in the sender line. (BTTV
+   live updates landed early with the emote-live-updates work.) Whispers and moderation actions (delete/timeout) are
    explicitly *not* in this plan — separate notes if wanted.
 
 ## Testing
