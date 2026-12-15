@@ -40,7 +40,6 @@ use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
 use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
-use siphon_shared::riffle::UpdateView;
 use siphon_shared::riffle::quic;
 use siphon_shared::riffle::quic::PairingWindow;
 use siphon_shared::riffle::quic::Peers;
@@ -243,14 +242,6 @@ pub struct LiveRetry {
     pub(crate) epoch: Generation,
 }
 
-/// The update work in flight. `update` is the offer; this is what is being done
-/// about it, so "busy" and "which job will finish" are one fact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UpdateJob {
-    Checking,
-    Downloading,
-}
-
 /// One in-flight config save, or the want of one.
 ///
 /// `Running { dirty }` means the write is in flight and `dirty` says whether a
@@ -374,10 +365,9 @@ pub struct App {
     pub(crate) sub_gen: Generation,
     pub(crate) rng: CheapRng,
 
-    pub(crate) update: Option<update::Release>,
-    /// The update job in flight, if any. The offer itself is `update`.
-    pub(crate) update_job: Option<UpdateJob>,
-    pub(crate) update_check_at: Instant,
+    /// The update subsystem's state (offer, job in flight, next check);
+    /// its handlers live in `update.rs`.
+    pub(crate) updates: update::Updates,
 
     last_arena: ArenaSummary,
     last_downloader: DownloaderSummary,
@@ -502,9 +492,7 @@ impl App {
                         u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
                     }),
             ),
-            update: None,
-            update_job: None,
-            update_check_at: Instant::now(),
+            updates: update::Updates::default(),
             last_arena: ArenaSummary::default(),
             last_downloader: DownloaderSummary::default(),
             last_pipelines: HashMap::new(),
@@ -539,7 +527,7 @@ impl App {
                 self.request_account_avatar_backfill();
             }
             self.maybe_reconnect();
-            if Instant::now() >= self.update_check_at {
+            if Instant::now() >= self.updates.check_at {
                 self.push_update_check();
             }
 
@@ -713,7 +701,7 @@ impl App {
         if let Some(crate::hermes::PendingConnection::Connected(pending)) = &self.pending_hermes {
             at = at.min(pending.last_message + crate::constants::HERMES_WELCOME_TIMEOUT);
         }
-        at = at.min(self.update_check_at);
+        at = at.min(self.updates.check_at);
         if conns.iter().flatten().any(riffle::Conn::is_ready) {
             at = at.min(self.telemetry_at);
         }
@@ -1128,24 +1116,7 @@ impl App {
                     self.queue_save();
                 }
             }
-            JobDone::UpdateCheckFinished(result) => {
-                self.update_job = None;
-                match result {
-                    Ok(release) => {
-                        if update::newer_than_current(&release) {
-                            tracing::info!(target: "update", "new release: {}", release.version);
-                            self.update = Some(release.clone());
-                            self.bus
-                                .publish(Update::Update(Some(update_view(&release))));
-                        } else if self.update.take().is_some() {
-                            self.bus.publish(Update::Update(None));
-                        }
-                    }
-                    Err(error) => {
-                        tracing::info!(target: "update", "check failed: {error}");
-                    }
-                }
-            }
+            JobDone::UpdateCheckFinished(result) => self.on_update_check_finished(result),
             JobDone::UpdateDownloadFinished(result) => self.finish_update_download(result),
             JobDone::SubscribeCheckDue(topic, sub_id, attempt) => {
                 let unconfirmed = matches!(
@@ -1571,7 +1542,7 @@ impl App {
             downloader: self.registry.downloader_summary(),
             logs: self.bus.logs(),
             error: self.error.clone(),
-            update: self.update.as_ref().map(update_view),
+            update: self.updates.offer.as_ref().map(update::update_view),
             auth: self.auth.clone(),
             points_balance: self.watchpoints.balance(),
         }
@@ -1967,71 +1938,6 @@ impl App {
             self.bus
                 .publish(Update::ChannelUpsert(Box::new(detail.view(Some(flags)))));
         }
-    }
-
-    fn handle_apply_update(&mut self) {
-        let Some(offer) = self.update.clone() else {
-            return;
-        };
-        if self.update_job.is_some() {
-            return;
-        }
-        let installer = matches!(update::install_mode(), update::InstallMode::Installed)
-            .then(|| offer.installer_url.clone())
-            .flatten();
-        if let Some(url) = installer {
-            self.update_job = Some(UpdateJob::Downloading);
-            let client = Rc::clone(&self.client);
-            let version = offer.version;
-            self.spawn_job(async move {
-                JobDone::UpdateDownloadFinished(
-                    update::download_installer(&client, &url, &version).await,
-                )
-            });
-        } else {
-            update::open_page(&offer.page_url);
-        }
-    }
-
-    fn finish_update_download(&mut self, result: Result<PathBuf, update::UpdateError>) {
-        match result {
-            Ok(path) => match update::install_and_relaunch(&path) {
-                Ok(()) => {
-                    tracing::info!(target: "update", "installer launched, stopping for upgrade");
-                    // The Riffle listener has no shutdown path; exiting
-                    // releases the binaries the installer replaces.
-                    std::process::exit(0);
-                }
-                Err(error) => {
-                    self.update_job = None;
-                    self.set_error(format!("couldn't launch installer: {error}"));
-                }
-            },
-            Err(error) => {
-                self.update_job = None;
-                self.set_error(format!("update download failed: {error}"));
-            }
-        }
-    }
-
-    pub fn push_update_check(&mut self) {
-        self.update_check_at = Instant::now() + update::CHECK_INTERVAL;
-        if self.update_job.is_some() {
-            return;
-        }
-        self.update_job = Some(UpdateJob::Checking);
-        let client = Rc::clone(&self.client);
-        self.spawn_job(
-            async move { JobDone::UpdateCheckFinished(update::fetch_latest(&client).await) },
-        );
-    }
-}
-
-fn update_view(release: &update::Release) -> UpdateView {
-    UpdateView {
-        version: release.version.to_string(),
-        page_url: release.page_url.clone(),
-        installer: release.installer_url.is_some(),
     }
 }
 

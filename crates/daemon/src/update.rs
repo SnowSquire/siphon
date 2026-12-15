@@ -7,16 +7,51 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
 
 use serde::Deserialize;
+use siphon_shared::riffle::Update;
+use siphon_shared::riffle::UpdateView;
 use thiserror::Error;
 
+use crate::app::App;
+use crate::app::JobDone;
 use crate::constants::MAX_JSON;
 use crate::constants::MAX_UPDATE;
 use crate::constants::RELEASES_URL;
 pub use crate::constants::UPDATE_CHECK_INTERVAL as CHECK_INTERVAL;
 use crate::constants::UPDATE_TIMEOUT;
 use crate::http::Client;
+
+/// The update work in flight. `Updates::offer` is the offer; this is what is
+/// being done about it, so "busy" and "which job will finish" are one fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateJob {
+    Checking,
+    Downloading,
+}
+
+/// The update subsystem's state, owned by `App` as one field: the offer
+/// on display, the job in flight, and when the next check is due. Its
+/// handlers are the `impl App` block at the bottom of this module,
+/// reached by direct same-turn calls from the loop and job dispatch.
+#[derive(Debug)]
+pub struct Updates {
+    pub offer: Option<Release>,
+    pub job: Option<UpdateJob>,
+    pub check_at: Instant,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self {
+            offer: None,
+            job: None,
+            check_at: Instant::now(),
+        }
+    }
+}
 #[cfg(windows)]
 const INSTALL_KEY: &str = "Software\\Ozeniken\\Siphon";
 
@@ -189,14 +224,102 @@ pub const fn install_and_relaunch(_installer: &Path) -> Result<(), UpdateError> 
 /// Opens the release page for builds with no installer hand-off.
 #[cfg(windows)]
 pub fn open_page(url: &str) {
+    use std::os::windows::process::CommandExt as _;
+
+    // CREATE_NO_WINDOW: cmd would otherwise allocate a console that
+    // flashes on screen before `start` hands the URL to the browser.
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", url])
+        .creation_flags(0x0800_0000)
         .spawn();
 }
 
 /// Opens the release page for builds with no installer hand-off.
 #[cfg(not(windows))]
 pub const fn open_page(_url: &str) {}
+
+/// The update offer as the UI renders it.
+pub fn update_view(release: &Release) -> UpdateView {
+    UpdateView {
+        version: release.version.to_string(),
+        page_url: release.page_url.clone(),
+        installer: release.installer_url.is_some(),
+    }
+}
+
+impl App {
+    pub(crate) fn handle_apply_update(&mut self) {
+        let Some(offer) = self.updates.offer.clone() else {
+            return;
+        };
+        if self.updates.job.is_some() {
+            return;
+        }
+        let installer = matches!(install_mode(), InstallMode::Installed)
+            .then(|| offer.installer_url.clone())
+            .flatten();
+        if let Some(url) = installer {
+            self.updates.job = Some(UpdateJob::Downloading);
+            let client = Rc::clone(&self.client);
+            let version = offer.version;
+            self.spawn_job(async move {
+                JobDone::UpdateDownloadFinished(download_installer(&client, &url, &version).await)
+            });
+        } else {
+            open_page(&offer.page_url);
+        }
+    }
+
+    pub(crate) fn finish_update_download(&mut self, result: Result<PathBuf, UpdateError>) {
+        match result {
+            Ok(path) => match install_and_relaunch(&path) {
+                Ok(()) => {
+                    tracing::info!(target: "update", "installer launched, stopping for upgrade");
+                    // The Riffle listener has no shutdown path; exiting
+                    // releases the binaries the installer replaces.
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    self.updates.job = None;
+                    self.set_error(format!("couldn't launch installer: {error}"));
+                }
+            },
+            Err(error) => {
+                self.updates.job = None;
+                self.set_error(format!("update download failed: {error}"));
+            }
+        }
+    }
+
+    pub fn push_update_check(&mut self) {
+        self.updates.check_at = Instant::now() + CHECK_INTERVAL;
+        if self.updates.job.is_some() {
+            return;
+        }
+        self.updates.job = Some(UpdateJob::Checking);
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move { JobDone::UpdateCheckFinished(fetch_latest(&client).await) });
+    }
+
+    pub(crate) fn on_update_check_finished(&mut self, result: Result<Release, UpdateError>) {
+        self.updates.job = None;
+        match result {
+            Ok(release) => {
+                if newer_than_current(&release) {
+                    tracing::info!(target: "update", "new release: {}", release.version);
+                    self.updates.offer = Some(release.clone());
+                    self.bus
+                        .publish(Update::Update(Some(update_view(&release))));
+                } else if self.updates.offer.take().is_some() {
+                    self.bus.publish(Update::Update(None));
+                }
+            }
+            Err(error) => {
+                tracing::info!(target: "update", "check failed: {error}");
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
