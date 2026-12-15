@@ -304,10 +304,12 @@ exactly like a channel row:
   auth/integrity rejection; every other outcome (`NOT_FOUND`,
   `EVENT_NOT_ACTIVE`, `NOT_ENOUGH_POINTS`, `MULTIPLE_OUTCOMES`,
   `REGION_LOCKED`, `RATE_LIMITED`, `DUPLICATE_TRANSACTION`, …) is behind
-  it in precedence, so the confirming probe — accept TOS on web, then one
-  small real bet on an ACTIVE prediction — is a Phase 0 item needing the
-  user's go-ahead. Until then the bet button ships behind that probe's
-  result; the protocol/error mapping is already determined.
+  it in precedence. **Confirmed 2026-12-15**: after the account accepted
+  the TOS on web, a 10-point bet on a live test prediction (`test 2` on
+  pooshy1k, outcome `yes`) returned `error: null`, and the snapshot query's
+  `self.prediction` showed the bet (10 points on the chosen outcome).
+  Betting on the TV identity works; the error mapping above is the
+  failure surface.
 - Management (create/lock/resolve/cancel) exists as GQL mutations too
   (`createPredictionEvent`, `lockPredictionEvent`, `resolvePredictionEvent`,
   `cancelPredictionEvent`) and is broadcaster-gated server-side. Out of v1
@@ -504,9 +506,9 @@ in the same panel.
    snapshot, `makePrediction` reachability). Still open: device-flow grant
    with `chat:edit` added; IRC handshake + own-send echo behaviour;
    emote-range indexing on astral text; Hermes pin/prediction/poll payload
-   captures; the two consent-gated live confirmations (one small real bet
-   after accepting prediction TOS on web; pin/unpin on a channel the user
-   moderates); ZGUI inline-flow + scroll-stickiness probe.
+   captures; the remaining consent-gated live confirmation (pin/unpin on
+   pooshy1k, where the user moderates — the bet probe completed
+   2026-12-15, see Predictions); ZGUI inline-flow + scroll-stickiness probe.
 1. **Protocol**: types above, `PROTOCOL_VERSION` 12, bus keys, snapshot
    field, codec round-trip tests. No behaviour change.
 2. **IRC read path**: `chat.rs` + `irc.rs` parser with recorded-line unit
@@ -547,11 +549,9 @@ in the same panel.
 
 ## Open questions
 
-- `makePrediction` end-to-end: the TV identity authenticates and reaches
-  domain logic (only `MUST_ACCEPT_TOS` seen, which precedes all other
-  validation). Confirming a real bet needs the account to accept prediction
-  TOS on twitch.tv once, then one small bet on an ACTIVE prediction —
-  Phase 0, with the user's go-ahead; it spends their points.
+- ~~`makePrediction` end-to-end~~ **Resolved 2026-12-15**: after TOS
+  acceptance on web, a 10-point TV-identity bet on a live test prediction
+  succeeded (`error: null`, verified in snapshot `self.prediction`).
 - Pin actions end-to-end: shapes recovered and auth/integrity gates pass
   under the TV identity, but bogus ids only earn generic service errors.
   Confirming pin/unpin/re-time needs a channel the user moderates (or
