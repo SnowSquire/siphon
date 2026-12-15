@@ -18,6 +18,7 @@ use zgui::atlas::TextureSink;
 use zgui::bits::DamageSet;
 use zgui::render::ExternalTexture;
 use zgui::render::FrameOutcome;
+use zgui::render::FrameStats;
 use zgui::render::MemoryReport;
 use zgui::render::RenderCapabilities;
 use zgui::render::RenderTarget;
@@ -923,8 +924,26 @@ impl UiRenderer {
         }
         if !chain.end(width, height, scale) {
             chain.present_failed();
+            return outcome;
         }
-        outcome
+        // The frame reached the screen through this chain, whatever the
+        // inner wgpu renderer's own present outcome was: it renders into
+        // a texture for the composite above and never presents to a
+        // surface itself, so it commonly reports `Skipped`. Passing that
+        // through asks the loop for an immediate retry frame
+        // (`wants_another_frame`), doubling every tick's draw+composite
+        // work on the shared iGPU (measured: ~123 draws/s against a
+        // 16 ms tick, presented frames capped near half the put rate).
+        match outcome {
+            FrameOutcome::Presented(_) => outcome,
+            _ => FrameOutcome::Presented(FrameStats {
+                draw_calls: 1,
+                vector_passes: 0,
+                damage_px: 0,
+                bytes_uploaded: 0,
+                memory: self.memory(),
+            }),
+        }
     }
 }
 
