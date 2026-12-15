@@ -2942,7 +2942,7 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             let mut changed = false;
             let mut seen = wall.seen_counts.borrow_mut();
             for row in rooms.get().iter() {
-                let room = row.get_untracked();
+                let room = row.get();
                 let len = room.recent.len();
                 let counted = seen.get(&room.channel).copied().unwrap_or(0);
                 if active == Some(room.channel) {
@@ -3627,7 +3627,16 @@ fn ChatPill(
         let wall = wall.clone();
         move || wall.unread.get().get(&id).copied().unwrap_or(0)
     });
-    let choose = move |_: &mut EventCx<'_, events::Click>| wall.active_chat.set(Some(id));
+    let choose = {
+        let wall = wall.clone();
+        move |_: &mut EventCx<'_, events::Click>| {
+            // A reply draft names one room's message; switching rooms drops it.
+            if wall.active_chat.get_untracked() != Some(id) {
+                wall.reply_draft.set(None);
+            }
+            wall.active_chat.set(Some(id));
+        }
+    };
     let number = index + 1;
 
     view! {
@@ -4147,12 +4156,21 @@ fn ChatPredictionCard(
     room: Signal<Option<ChatRoomView>, LocalStorage>,
 ) -> impl IntoView {
     let prediction = Signal::derive_local(move || room.get().and_then(|room| room.prediction));
+    let signed_in = Signal::derive_local({
+        let auth = state.auth;
+        move || auth.with(|auth| auth.account.is_some())
+    });
     let body_state = state.clone();
     let body_view = view.clone();
 
     view! {
         if move || prediction.get().is_some() {
-            ChatPredictionCardBody(state = body_state.clone(), view = body_view.clone(), room = room)
+            ChatPredictionCardBody(
+                state = body_state.clone(),
+                view = body_view.clone(),
+                room = room,
+                signed_in = signed_in
+            )
         }
     }
 }
@@ -4163,9 +4181,11 @@ fn ChatPredictionCardBody(
     state: UiState,
     view: ViewState,
     room: Signal<Option<ChatRoomView>, LocalStorage>,
+    signed_in: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
     let bet_outcome_sig = wall.bet_outcome;
+    let now = view.now;
     let prediction = Signal::derive_local(move || room.get().and_then(|room| room.prediction));
     let outcome_ids = Signal::derive_local({
         move || {
@@ -4191,7 +4211,7 @@ fn ChatPredictionCardBody(
                     use siphon_shared::riffle::PredictionStatus;
                     match prediction.status {
                         PredictionStatus::Active => prediction.locks_at_ms.map_or_else(|| "Live".to_owned(), |locks| {
-                            let remaining = locks - i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())).unwrap_or(0);
+                            let remaining = locks - now.get();
                             if remaining > 0 {
                                 format!("locks in {}", format_duration_ms(u64::try_from(remaining).unwrap_or(0)))
                             } else {
@@ -4206,11 +4226,19 @@ fn ChatPredictionCardBody(
                     }
                 })}}
             }
+            if move || !signed_in.get()
+                && prediction.get().is_some_and(|prediction| {
+                    prediction.status == siphon_shared::riffle::PredictionStatus::Active
+                })
+            {
+                text(class = "bet-balance") {"Sign in to bet"}
+            }
             for outcome_id in move || outcome_ids.get(), key = |id: &String| id.clone() {
                 ChatOutcomeRow(
                     view = row_view.clone(),
                     room = room,
-                    outcome_id = outcome_id.clone()
+                    outcome_id = outcome_id.clone(),
+                    signed_in = signed_in
                 )
             }
             if move || prediction.get().is_some_and(|prediction| prediction.your_bet.is_some()) {
@@ -4311,6 +4339,7 @@ fn ChatOutcomeRow(
     view: ViewState,
     room: Signal<Option<ChatRoomView>, LocalStorage>,
     outcome_id: String,
+    signed_in: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
     let outcome = Signal::derive_local({
@@ -4362,6 +4391,9 @@ fn ChatOutcomeRow(
         let outcome_id = outcome_id.clone();
         move |_: &mut EventCx<'_, events::Click>| {
             use siphon_shared::riffle::PredictionStatus;
+            if !signed_in.get_untracked() {
+                return;
+            }
             if let Some(prediction) = room.get_untracked().and_then(|room| room.prediction)
                 && prediction.status == PredictionStatus::Active
             {
@@ -4384,6 +4416,7 @@ fn ChatOutcomeRow(
                 control(
                     class = "outcome-btn",
                     class:picked = move || picked.get(),
+                    class:disabled = move || !signed_in.get(),
                     tabindex = Focus::Sequential,
                     a11y:label = move || outcome.get().map_or_else(String::new, |outcome| outcome.title),
                     on:click = pick

@@ -707,14 +707,28 @@ impl App {
                 attempt: 0,
             };
         }
-        let rooms: Vec<u64> = self.chat.rooms.keys().copied().collect();
-        for channel in rooms {
+        let rooms: Vec<u64> = self
+            .chat
+            .rooms
+            .iter()
+            .filter(|(_, room)| !matches!(room.status, ChatRoomStatus::Failed(_)))
+            .map(|(&channel, _)| channel)
+            .collect();
+        for &channel in &rooms {
             if let Some(room) = self.chat.rooms.get_mut(&channel)
                 && room.status == ChatRoomStatus::SignedOut
             {
                 room.status = ChatRoomStatus::Joining;
             }
             self.publish_room_state(channel);
+        }
+        // Rooms that existed while signed out had no token to fetch their
+        // pin/prediction snapshots with; fetch them now.
+        if self.login_state.access.is_some() {
+            for channel in rooms {
+                self.start_pin_snapshot(channel);
+                self.start_prediction_snapshot(channel);
+            }
         }
         // Own-bet live events ride the OAuth-gated user topic.
         if self.chat.account_id != 0 {
@@ -746,17 +760,27 @@ impl App {
         self.chat.send_gate = SendGate::default();
         let rooms: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in rooms {
+            let mut bet_cleared = false;
             if let Some(room) = self.chat.rooms.get_mut(&channel) {
                 room.status = ChatRoomStatus::SignedOut;
                 room.ring.clear();
                 room.messages.clear();
-                room.pinned = None;
-                room.prediction = None;
-                room.poll = None;
+                // Pins, predictions and polls come from public Hermes topics
+                // and unauthenticated snapshots, so they stay visible while
+                // signed out; only the own bet belongs to the signed-out
+                // session.
+                if let Some(prediction) = room.prediction.as_mut()
+                    && prediction.your_bet.take().is_some()
+                {
+                    bet_cleared = true;
+                }
                 room.own_mod = false;
                 room.own_vip = false;
             }
             self.publish_room_state(channel);
+            if bet_cleared {
+                self.publish_prediction(channel);
+            }
         }
     }
 
@@ -1279,17 +1303,26 @@ impl App {
         }
     }
 
-    /// Starts the `GetPinnedChat` snapshot fetch for a newly gained room.
-    fn start_pin_snapshot(&mut self, channel: u64) {
-        let Some(access) = self.login_state.access.clone() else {
-            return;
-        };
+    /// The signed-in TV identity for chat's GQL calls, when there is one.
+    /// Snapshot reads work without it (web client id, no Authorization);
+    /// only mutations and the own-bet snapshot need the TV token.
+    fn chat_gql_auth(&mut self) -> Option<ChatGqlAuth> {
+        let access = self.login_state.access.clone()?;
         let device_id = self.ensure_device_id();
         let session_id = self.ensure_session_id();
+        Some(ChatGqlAuth {
+            access,
+            device_id,
+            session_id,
+        })
+    }
+
+    /// Starts the `GetPinnedChat` snapshot fetch for a newly gained room.
+    fn start_pin_snapshot(&mut self, channel: u64) {
+        let auth = self.chat_gql_auth();
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let pinned =
-                fetch_pinned_snapshot(&client, &access, device_id, session_id, channel).await;
+            let pinned = fetch_pinned_snapshot(&client, auth.as_ref(), channel).await;
             JobDone::ChatPinSnapshot(channel, pinned)
         });
     }
@@ -1549,15 +1582,10 @@ impl App {
     /// Starts the prediction snapshot fetch for a newly gained room (or a
     /// post-bet refresh).
     pub(crate) fn start_prediction_snapshot(&mut self, channel: u64) {
-        let Some(access) = self.login_state.access.clone() else {
-            return;
-        };
-        let device_id = self.ensure_device_id();
-        let session_id = self.ensure_session_id();
+        let auth = self.chat_gql_auth();
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let prediction =
-                fetch_prediction_snapshot(&client, &access, device_id, session_id, channel).await;
+            let prediction = fetch_prediction_snapshot(&client, auth.as_ref(), channel).await;
             JobDone::ChatPredictionSnapshot(channel, prediction)
         });
     }
@@ -2222,13 +2250,73 @@ fn pinned_from_hermes(data: &sonic_rs::Value, channel: u64) -> Option<PinnedChat
     })
 }
 
+/// The TV identity chat's GQL calls use when signed in.
+struct ChatGqlAuth {
+    access: String,
+    device_id: u128,
+    session_id: u128,
+}
+
+/// One chat GQL POST: authed with the TV identity when there is one, else
+/// anonymous on the web client id (the snapshots work both ways; the pinned
+/// and prediction cards must show while signed out).
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn post_chat_gql(
+    client: &crate::http::Client,
+    auth: Option<&ChatGqlAuth>,
+    body: &sonic_rs::Value,
+) -> Result<(u16, sonic_rs::Value), String> {
+    if let Some(auth) = auth {
+        return crate::watchpoints::post_authed(
+            client,
+            &auth.access,
+            auth.device_id,
+            auth.session_id,
+            body,
+        )
+        .await;
+    }
+    let headers: [(&str, &str); 3] = [
+        ("Client-Id", crate::constants::DEFAULT_CLIENT_ID),
+        ("Content-Type", "application/json"),
+        (
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36",
+        ),
+    ];
+    let bytes = sonic_rs::to_vec(body).map_err(|error| error.to_string())?;
+    let timeout = Duration::from_secs(10);
+    let mut response = crate::http::timeout(
+        timeout,
+        client.post(
+            crate::constants::gql_endpoint(),
+            "application/json",
+            &bytes,
+            &headers,
+        ),
+    )
+    .await
+    .map_err(|_| "chat gql request timed out".to_owned())?
+    .map_err(|error| error.to_string())?;
+    let status = response.status.as_u16();
+    let raw = crate::http::timeout(
+        timeout,
+        response.body.read_to_end(crate::constants::MAX_JSON),
+    )
+    .await
+    .map_err(|_| "chat gql response timed out".to_owned())?
+    .map_err(|error| error.to_string())?;
+    Ok((
+        status,
+        sonic_rs::from_slice::<sonic_rs::Value>(&raw).unwrap_or_default(),
+    ))
+}
+
 /// Fetches the channel's current pin (the join snapshot).
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
 async fn fetch_pinned_snapshot(
     client: &crate::http::Client,
-    access: &str,
-    device_id: u128,
-    session_id: u128,
+    auth: Option<&ChatGqlAuth>,
     channel: u64,
 ) -> Option<Box<PinnedChatView>> {
     let body = sonic_rs::json!({
@@ -2236,10 +2324,7 @@ async fn fetch_pinned_snapshot(
         "variables": { "channelID": channel.to_string(), "count": 1 },
         "query": PIN_SNAPSHOT_QUERY,
     });
-    let (status, value) =
-        crate::watchpoints::post_authed(client, access, device_id, session_id, &body)
-            .await
-            .ok()?;
+    let (status, value) = post_chat_gql(client, auth, &body).await.ok()?;
     if status != 200 {
         tracing::info!(target: "chat", "pin snapshot for {channel} returned {status}");
         return None;
@@ -2579,9 +2664,7 @@ const PREDICTION_FIELDS: &str = "id title status predictionWindowSeconds created
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
 async fn fetch_prediction_snapshot(
     client: &crate::http::Client,
-    access: &str,
-    device_id: u128,
-    session_id: u128,
+    auth: Option<&ChatGqlAuth>,
     channel: u64,
 ) -> Option<Box<PredictionView>> {
     let query = format!(
@@ -2592,10 +2675,7 @@ async fn fetch_prediction_snapshot(
         "variables": { "id": channel.to_string() },
         "query": query,
     });
-    let (status, value) =
-        crate::watchpoints::post_authed(client, access, device_id, session_id, &body)
-            .await
-            .ok()?;
+    let (status, value) = post_chat_gql(client, auth, &body).await.ok()?;
     if status != 200 {
         tracing::info!(target: "chat", "prediction snapshot for {channel} returned {status}");
         return None;

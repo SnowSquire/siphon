@@ -18,7 +18,14 @@ composer. Deviations from the plan as written:
 - Polls are display-only and have no join snapshot (the accepted gap
   below); a running poll surfaces on its next Hermes update.
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
-  "needs a fresh sign-in" composer notice, never a silent no-op.
+  "needs a fresh sign-in" composer notice, never a silent no-op. The
+  composer is disabled when `AuthView.chat_edit` is false.
+- Signed out, IRC messages stay disconnected, but the visible public
+  surfaces work: pins/predictions/polls come from the public Hermes topics
+  and unauthenticated GQL snapshots (web client id), so the cards still
+  render while signed out; betting/sending are gated (UI shows "Sign in to
+  bet" and disables the actions; the daemon rejects the requests too).
+  Logout keeps the public cards and clears only the own bet.
 - Live smoke test: `crates/daemon/tests/live_chat.rs` (ignored) joins
   yugi2x's real chat through a spawned daemon and asserts messages with
   resolved emote segments.

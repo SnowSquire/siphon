@@ -2399,6 +2399,9 @@ pub const SHEET: &str = css!(
 .outcome-btn.picked {
     outline: 1px solid var(--ink-2);
 }
+.outcome-btn.disabled {
+    opacity: 0.55;
+}
 .outcome-stats {
     font-size: 11px;
     color: var(--ink-2);
