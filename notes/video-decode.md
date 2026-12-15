@@ -199,9 +199,14 @@ state at release speed — ~60 fps of puts, audio at the nominal packet rate,
 underruns frozen after the startup burst. Two residuals remain measured
 on this box: a startup stall (a ~10 s decode-thread block during the
 initial burst in some runs; underruns spike then freeze), and presented
-frames at ~14–16/s against 60 puts/s — full draws are the pacer (held
-frames bypass the renderer, and the fast tick + animation-frame chain
-only partly lift it), so most puts are overwritten in the slot unseen.
+frames below the put rate (14–60/s across runs — 60/s sustained for 30 s
+in the best run, typically ~15–25/s): full draws are the pacer (held
+frames bypass the renderer; the 16 ms tick lifts it only partly, and an
+animation-frame registration chain made it worse, engaging the present
+pacer's hold), so some puts are overwritten in the slot unseen. Puts are
+spaced by pts gap in wall time (interruptible by ring occupancy) so
+catch-up bursts spread at frame cadence instead of landing between
+draws.
 What it took, beyond the path
 above:
 
