@@ -12,7 +12,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 7; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 8; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -42,8 +42,8 @@ pub struct StreamKey {
     pub channel: u64,
     /// Twitch's `BROADCAST-ID`. This *is* the identity: a streamer who ends and
     /// restarts is a different stream, and a lane watching the old one must not
-    /// silently inherit the new one. Zero means "not resolved yet".
-    pub stream_id: u64,
+    /// silently inherit the new one. `None` means "not resolved yet".
+    pub stream_id: Option<NonZeroU64>,
     /// `STABLE-VARIANT-ID` (`chunked`, `720p60`, `audio_only`, ...).
     pub quality: Option<String>,
 }
@@ -54,15 +54,18 @@ impl StreamKey {
     pub const fn new(channel: u64, quality: Option<String>) -> Self {
         Self {
             channel,
-            stream_id: 0,
+            stream_id: None,
             quality,
         }
     }
 
     /// The same key, pinned to the broadcast it turned out to be.
     #[must_use]
-    pub fn with_stream(self, stream_id: u64) -> Self {
-        Self { stream_id, ..self }
+    pub fn with_stream(self, stream_id: NonZeroU64) -> Self {
+        Self {
+            stream_id: Some(stream_id),
+            ..self
+        }
     }
 }
 

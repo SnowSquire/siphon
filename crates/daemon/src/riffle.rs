@@ -840,7 +840,7 @@ mod tests {
                 7,
                 false,
                 vec![debug_variant("mock"), debug_portrait_variant("mock")],
-                42,
+                std::num::NonZeroU64::new(42).unwrap(),
             );
 
             let (accept_tx, accept_rx) = kanal::unbounded();
@@ -1050,7 +1050,7 @@ mod tests {
             7,
             false,
             vec![debug_variant("mock"), debug_portrait_variant("mock")],
-            42,
+            std::num::NonZeroU64::new(42).unwrap(),
         );
         // The pipeline this daemon spawns is fed from the test rather than the
         // playlist, which is what a `--debug` run does with the mock edge.

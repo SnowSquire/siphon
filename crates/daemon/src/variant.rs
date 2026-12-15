@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::num::NonZeroU64;
 
 use sonic_rs::JsonContainerTrait;
 use sonic_rs::JsonValueTrait;
@@ -490,7 +491,7 @@ pub fn debug_portrait_variant(base: &str) -> Variant {
     }
 }
 
-fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<u64>) {
+fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<NonZeroU64>) {
     log_unavailable_media(buffer, "live");
 
     let mut stream_inf: Option<&str> = None;
@@ -512,7 +513,7 @@ fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<u64>) {
             && attribute(attrs, "DATA-ID") == Some("BROADCAST-ID")
             && let Some(value) = attribute(attrs, "VALUE")
         {
-            stream_id = value.parse::<u64>().ok();
+            stream_id = value.parse::<NonZeroU64>().ok();
         }
     }
 
@@ -563,7 +564,7 @@ pub async fn resolve_variants(
     device_id: Option<u128>,
     channel: &str,
     low_latency: bool,
-) -> Result<(Vec<Variant>, u64, Vec<Unavailable>), VariantPlaylistError> {
+) -> Result<(Vec<Variant>, NonZeroU64, Vec<Unavailable>), VariantPlaylistError> {
     let client_id = choose_client_id(client, client_id, auth_token).await?;
 
     let variant_playlist = fetch_variant_playlist(
@@ -586,7 +587,11 @@ pub async fn resolve_variants(
         // The broadcast id keys the on-disk files; a one-off session can live
         // without it, it just cannot resume.
         tracing::warn!("master playlist has no BROADCAST-ID, using a random stream id");
-        return Ok((variants, rand::random::<u64>(), withheld));
+        return Ok((
+            variants,
+            NonZeroU64::new(rand::random::<u64>()).unwrap_or(NonZeroU64::MIN),
+            withheld,
+        ));
     };
 
     Ok((variants, stream_id, withheld))
@@ -804,6 +809,6 @@ https://example/720p60.m3u8
         let (variants, stream_id) = parse_variant_playlist(playlist);
 
         assert_eq!(variants.len(), 1);
-        assert_eq!(stream_id, Some(123_456_789));
+        assert_eq!(stream_id, NonZeroU64::new(123_456_789));
     }
 }

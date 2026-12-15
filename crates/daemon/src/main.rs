@@ -381,12 +381,16 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     // command serves): structurally bounded by the consumers, not by traffic.
     let (registration_tx, registration_rx) = kanal::unbounded();
     let dir = output
-        .join(if debug { 0 } else { broadcast_id }.to_string())
+        .join(if debug {
+            "0".to_owned()
+        } else {
+            broadcast_id.to_string()
+        })
         .join(&*variant.id);
     let disk = disk::spawn_disk_output(
         disk::DiskOptions {
             output: output.clone(),
-            broadcast_id: if debug { 0 } else { broadcast_id },
+            broadcast_id: if debug { 0 } else { broadcast_id.get() },
             variant: variant.id.clone(),
             keep_runs: args.keep_runs,
             notifier,
@@ -455,9 +459,12 @@ async fn resolve_record_variants(
     client: &Rc<Client>,
     login: &str,
     args: &Record,
-) -> Result<Option<(Vec<Variant>, u64, Vec<Unavailable>)>, Box<dyn std::error::Error>> {
+) -> Result<
+    Option<(Vec<Variant>, std::num::NonZeroU64, Vec<Unavailable>)>,
+    Box<dyn std::error::Error>,
+> {
     if let Some((_, variants)) = debug_channel(cfg) {
-        return Ok(Some((variants, 0, Vec::new())));
+        return Ok(Some((variants, std::num::NonZeroU64::MIN, Vec::new())));
     }
     match resolve_variants(
         client,

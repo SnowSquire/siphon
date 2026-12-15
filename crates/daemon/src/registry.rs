@@ -188,7 +188,7 @@ struct ChannelData {
     login: String,
     title: String,
     variants: Vec<Variant>,
-    broadcast_id: u64,
+    broadcast_id: NonZeroU64,
     /// Renditions the master withheld from this request (entitlement,
     /// dual-format filtering, …). Empty unless the master said otherwise.
     unavailable: Vec<Unavailable>,
@@ -239,7 +239,7 @@ pub struct StreamRuntime {
     /// What keeps this runtime alive: attached lanes and the disk recorder.
     consumers: RefCell<Consumers>,
     dvr_spawned: Cell<bool>,
-    broadcast_id: u64,
+    broadcast_id: NonZeroU64,
     /// `STABLE-VARIANT-ID` of the variant this runtime serves; names its
     /// recording directory.
     variant: Box<str>,
@@ -617,7 +617,7 @@ impl Registry {
         id: u64,
         record: bool,
         variants: Vec<Variant>,
-        broadcast_id: u64,
+        broadcast_id: NonZeroU64,
     ) {
         self.ensure_row(login);
         self.update_row(login, |row| {
@@ -955,7 +955,7 @@ impl Registry {
         let disk = Rc::new(crate::disk::spawn_disk_output(
             DiskOptions {
                 output,
-                broadcast_id: runtime.broadcast_id,
+                broadcast_id: runtime.broadcast_id.get(),
                 variant: runtime.variant.clone(),
                 keep_runs: self.keep_runs,
                 notifier: self.notify.clone(),
@@ -998,7 +998,7 @@ impl Registry {
                 runtime.key.quality.as_deref().unwrap_or("best")
             ),
             Some(runtime.login.clone()),
-            NonZeroU64::new(runtime.broadcast_id),
+            Some(runtime.broadcast_id),
         );
         self.publish_pipeline(runtime);
         self.maybe_record_second_orientation(runtime);
@@ -1062,7 +1062,7 @@ impl Registry {
             "recording",
             "recording stopped",
             Some(runtime.login.clone()),
-            NonZeroU64::new(runtime.broadcast_id),
+            Some(runtime.broadcast_id),
         );
         self.publish_pipeline(runtime);
         self.stop_second_orientation(runtime);
@@ -1168,7 +1168,7 @@ impl Registry {
             "variant",
             message.clone(),
             Some(login.to_owned()),
-            NonZeroU64::new(data.broadcast_id),
+            Some(data.broadcast_id),
         );
         if let Some(notify) = &self.notify {
             notify.notify(message);
@@ -1198,7 +1198,7 @@ impl Registry {
         }
         if self
             .channel_row(&login)
-            .is_some_and(|row| row.stopped == NonZeroU64::new(data.broadcast_id))
+            .is_some_and(|row| row.stopped == Some(data.broadcast_id))
         {
             return;
         }
@@ -1385,7 +1385,7 @@ impl Registry {
     pub fn stop_pipeline(&self, key: &StreamKey, force: bool) {
         let runtime = self.runtime(key);
         if let Some(runtime) = &runtime {
-            let stopped = NonZeroU64::new(runtime.broadcast_id);
+            let stopped = Some(runtime.broadcast_id);
             self.update_row_by_id(key.channel, |row| row.stopped = stopped);
         }
         let Some(runtime) = runtime else {
@@ -1893,7 +1893,13 @@ mod tests {
         run(async {
             let bus = Bus::new();
             let (registry, jobs) = new_registry(&bus);
-            registry.seed_channel("sunnys", 7, false, vec![debug_variant("mock")], 42);
+            registry.seed_channel(
+                "sunnys",
+                7,
+                false,
+                vec![debug_variant("mock")],
+                NonZeroU64::new(42).unwrap(),
+            );
             registry.set_record("sunnys", true);
             // The loop performs what the registry queues; here the test is it.
             let done = compio::time::timeout(Duration::from_secs(1), jobs.recv())
@@ -1954,7 +1960,13 @@ mod tests {
         run(async {
             let bus = Bus::new();
             let (registry, jobs) = new_registry(&bus);
-            registry.seed_channel("sunnys", 7, false, vec![debug_variant("mock")], 42);
+            registry.seed_channel(
+                "sunnys",
+                7,
+                false,
+                vec![debug_variant("mock")],
+                NonZeroU64::new(42).unwrap(),
+            );
             registry.update_row("sunnys", |row| {
                 if let Some(data) = &mut row.data {
                     Rc::get_mut(data).expect("seeded").unavailable = vec![Unavailable {
@@ -1991,7 +2003,13 @@ mod tests {
         run(async {
             let bus = Bus::new();
             let (registry, _jobs) = new_registry(&bus);
-            registry.seed_channel("sunnys", 7, false, vec![debug_variant("mock")], 42);
+            registry.seed_channel(
+                "sunnys",
+                7,
+                false,
+                vec![debug_variant("mock")],
+                NonZeroU64::new(42).unwrap(),
+            );
 
             let key = StreamKey::new(7, None);
             let first = registry.attach(&key).await.expect("attach");
