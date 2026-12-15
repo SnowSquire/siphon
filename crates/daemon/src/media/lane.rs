@@ -505,9 +505,10 @@ pub struct LaneConsumer {
 
 /// A lane's input: the segment messages the scheduler dispatches to it.
 ///
-/// Registering is not a one-off. A producer that the push rule stops throws its
-/// registration away so nothing queues up behind it, and registers again when
-/// the playhead has advanced — that is the "stop reading" half of the rule.
+/// Registering is not a one-off. A producer that the push rule stops keeps
+/// its registration and drops incoming segment messages while paused (see
+/// `Producer::pause`), then re-registers with backlog replay when the
+/// playhead has advanced — that is the "stop reading" half of the rule.
 struct SegmentStream {
     /// The pipeline's registration channel, for (re-)registering.
     slot: kanal::Sender<ConsumerRegistration>,
@@ -551,9 +552,19 @@ impl SegmentStream {
 
     /// Registers again after a pause. A paused lane is behind by construction,
     /// so it replays the window: that is where the segment it needs next is.
+    ///
+    /// The new registration is adopted before the old one closes, so the
+    /// scheduler never sees a moment with no readers: an empty reader set
+    /// is its cue to park and clear its window, which is exactly the
+    /// supply freeze this ordering avoids (the old assignment also
+    /// leaked the previous registration until the lane stopped, because
+    /// the handle's control clone kept its channel open).
     fn reregister(&mut self) {
         match Self::register(self.slot.clone(), true, &self.reader_wake) {
-            Some(next) => *self = next,
+            Some(next) => {
+                let old = std::mem::replace(self, next);
+                old.close_registration();
+            }
             // The pipeline is gone; nothing will ever be dispatched again. The
             // closed channel is what ends the producer.
             None => {
@@ -574,6 +585,16 @@ impl SegmentStream {
     /// The next message, or `None` once the lane has been closed under us.
     async fn next(&self) -> Option<SegmentMessage> {
         self.messages.recv().await.ok()
+    }
+
+    /// One queued message without waiting, or `None` when the queue is
+    /// empty or closed (the pause drain cannot tell the two apart and
+    /// does not need to: a closed lane ends the producer on resume).
+    fn try_next(&self) -> Option<SegmentMessage> {
+        match self.messages.try_recv() {
+            Ok(Some(message)) => Some(message),
+            _ => None,
+        }
     }
 
     fn is_closed(&self) -> bool {
@@ -1158,13 +1179,21 @@ impl<S: Sink + 'static> LaneProducer<S> {
         u64::try_from(media).unwrap_or(0)
     }
 
-    /// Stops reading until the push rule allows more, then registers again.
+    /// Stops demuxing until the push rule allows more, then registers again.
     ///
-    /// While paused the lane holds no registration, so the scheduler does not
-    /// queue segments for it and no spool slot is pinned by a lane that is not
-    /// reading.
+    /// The registration STAYS in place while paused: incoming segment
+    /// messages are drained and dropped (the scheduler's lossy queue
+    /// drops what the drain misses, and dropping a message frees its
+    /// spool reader). Closing the registration instead let the
+    /// scheduler park — an empty reader set with a paused producer is
+    /// indistinguishable from a pipeline nobody watches — and parking
+    /// clears its window, so each resume restarted from the edge with
+    /// a pts gap and seconds of fetch latency (measured: ~15–20 s
+    /// supply freezes at lane open, underruns in the hundreds,
+    /// `live_edge_ms` pinned at 0 while parked). Init and
+    /// discontinuity messages still apply, so the demux state is
+    /// current when the backlog replay on resume reaches the frontier.
     async fn pause(&mut self) {
-        self.stream.close_registration();
         // Resume only once the buffer has drained a margin below full.
         // Resuming at the exact threshold replays the retained window to
         // send a handful of units, pauses again, and repeats — measured
@@ -1176,6 +1205,20 @@ impl<S: Sink + 'static> LaneProducer<S> {
             let now = Instant::now();
             if self.handle.buffered_ahead_ms(now) < resume_below {
                 break;
+            }
+            while let Some(message) = self.stream.try_next() {
+                match message {
+                    SegmentMessage::Init { reader } => self.read_init(reader).await,
+                    SegmentMessage::Discontinuity() => {
+                        self.demux.reset();
+                        self.sent_config = None;
+                        self.sent_through = [None, None];
+                    }
+                    SegmentMessage::Segment(_)
+                    | SegmentMessage::Prefetch(..)
+                    | SegmentMessage::Seek(_)
+                    | SegmentMessage::Ad { .. } => {}
+                }
             }
             let sleep = compio::time::sleep(self.pause_for(now, resume_below)).fuse();
             let stop = self.stop.recv().fuse();
