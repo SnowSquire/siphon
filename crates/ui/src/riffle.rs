@@ -56,7 +56,7 @@ pub enum UiEvent {
     /// One avatar's bytes landed in this client's cache: the content id and the
     /// local file the image element can read.
     Avatar {
-        id: String,
+        id: u128,
         path: Option<String>,
     },
     /// The daemon's answer to a `StreamSeek`: where it will actually start,
@@ -180,8 +180,8 @@ impl IntentSender {
     /// A query rather than an intent, but it travels the same queue: the worker
     /// fetches it in the background and reports the local path as
     /// [`UiEvent::Avatar`], so the frame loop never waits on a picture.
-    pub fn fetch_avatar(&self, id: &str) {
-        let _ = self.send(Request::GetAvatar { id: id.to_owned() });
+    pub fn fetch_avatar(&self, id: u128) {
+        let _ = self.send(Request::GetAvatar { id });
     }
 }
 
@@ -462,7 +462,7 @@ async fn serve_connection(
                     let client = Rc::clone(&client);
                     let events = events.clone();
                     compio::runtime::spawn(async move {
-                        let path = crate::avatar::fetch(&client, &id).await;
+                        let path = crate::avatar::fetch(&client, id).await;
                         let _ = events.try_send(UiEvent::Avatar { id, path });
                     })
                     .detach();
@@ -718,7 +718,7 @@ pub struct UiState {
     pub logs: RwSignal<Rc<Vec<LogEntry>>, LocalStorage>,
     /// Where each avatar's bytes live in this client's cache, keyed by the
     /// content id a row carries. A row draws its initials until its id is here.
-    pub avatars: RwSignal<Rc<HashMap<String, String>>, LocalStorage>,
+    pub avatars: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
     /// The pairing panel's state: what its button does and what its status line
     /// says. Driven by the worker's pairing events.
     pub pair: RwSignal<PairPhase, LocalStorage>,
@@ -729,7 +729,7 @@ pub struct UiState {
     /// Avatar ids this session has already asked for, so a viewer-count tick
     /// does not ask again. A snapshot clears it: requests a dropped connection
     /// never answered have to be made again.
-    avatar_requests: Rc<RefCell<HashSet<String>>>,
+    avatar_requests: Rc<RefCell<HashSet<u128>>>,
     /// The queue to the RPC worker, so a row whose picture is not cached can ask
     /// for it without the frame loop waiting.
     intents: IntentSender,
@@ -946,13 +946,13 @@ impl UiState {
             .auth
             .account
             .as_ref()
-            .and_then(|account| account.avatar.clone())
+            .and_then(|account| account.avatar)
             .or_else(|| {
                 state
                     .config
                     .account
                     .as_ref()
-                    .and_then(|account| account.avatar.clone())
+                    .and_then(|account| account.avatar)
             });
         self.conn.set(state.conn);
         self.error.set(state.error);
@@ -966,7 +966,7 @@ impl UiState {
         // A reconnect is the one moment to re-ask: whatever a dropped connection
         // never answered is still unanswered.
         self.avatar_requests.borrow_mut().clear();
-        self.ensure_account_avatar(account_avatar.as_deref());
+        self.ensure_account_avatar(account_avatar);
         self.ensure_avatars(&state.channels);
         sync_rows(self.channels, state.channels, |channel| channel.id);
         self.reorder();
@@ -1030,7 +1030,7 @@ impl UiState {
     /// the top bar and the Settings account row draw from the same cache,
     /// and nothing else ever asked for this id, so the avatar circle kept
     /// its initial even though the daemon had the bytes.
-    fn ensure_account_avatar(&self, id: Option<&str>) {
+    fn ensure_account_avatar(&self, id: Option<u128>) {
         if let Some(id) = id {
             self.ensure_avatar(id);
         }
@@ -1040,17 +1040,17 @@ impl UiState {
     /// way, and does nothing for one that already is.
     fn ensure_avatars(&self, views: &[ChannelView]) {
         for view in views {
-            if let Some(id) = view.avatar.as_deref() {
+            if let Some(id) = view.avatar {
                 self.ensure_avatar(id);
             }
         }
     }
 
-    fn ensure_avatar(&self, id: &str) {
-        if self.avatars.get_untracked().contains_key(id) {
+    fn ensure_avatar(&self, id: u128) {
+        if self.avatars.get_untracked().contains_key(&id) {
             return;
         }
-        if !self.avatar_requests.borrow_mut().insert(id.to_owned()) {
+        if !self.avatar_requests.borrow_mut().insert(id) {
             return;
         }
         // A picture an earlier run cached needs no round trip at all.
@@ -1063,12 +1063,12 @@ impl UiState {
 
     /// Records where one avatar's bytes are: what the row's image element was
     /// waiting for, and the reason a row needs no republish to show a picture.
-    fn set_avatar(&self, id: &str, path: String) {
+    fn set_avatar(&self, id: u128, path: String) {
         let mut avatars = (*self.avatars.get_untracked()).clone();
-        if avatars.get(id) == Some(&path) {
+        if avatars.get(&id) == Some(&path) {
             return;
         }
-        avatars.insert(id.to_owned(), path);
+        avatars.insert(id, path);
         self.avatars.set(Rc::new(avatars));
     }
 
@@ -1156,11 +1156,8 @@ impl UiState {
             // preference for a channel that is no longer followed is left alone:
             // it is inert, and pruning it would lose the switches on a re-add.
             Update::Config(config) => {
-                let account_avatar = config
-                    .account
-                    .as_ref()
-                    .and_then(|account| account.avatar.clone());
-                self.ensure_account_avatar(account_avatar.as_deref());
+                let account_avatar = config.account.as_ref().and_then(|account| account.avatar);
+                self.ensure_account_avatar(account_avatar);
                 let ids: Vec<u64> = config.channels.iter().map(|channel| channel.id).collect();
                 retain_rows(self.channels, |channel| ids.contains(&channel.id));
                 self.config.set(config);
@@ -1224,11 +1221,8 @@ impl UiState {
             Update::Error(error) => self.error.set(error),
             Update::Update(update) => self.update.set(update),
             Update::Auth(auth) => {
-                let account_avatar = auth
-                    .account
-                    .as_ref()
-                    .and_then(|account| account.avatar.clone());
-                self.ensure_account_avatar(account_avatar.as_deref());
+                let account_avatar = auth.account.as_ref().and_then(|account| account.avatar);
+                self.ensure_account_avatar(account_avatar);
                 self.auth.set(auth);
             }
             Update::PointsBalance(balance) => self.points_balance.set(balance),
@@ -1244,7 +1238,7 @@ impl UiState {
             UiEvent::Update(update) => self.apply(*update),
             UiEvent::Avatar { id, path } => {
                 if let Some(path) = path {
-                    self.set_avatar(&id, path);
+                    self.set_avatar(id, path);
                 } else {
                     // The daemon could not serve this id (its cache lost
                     // the file). Forget the attempt so the next publish
@@ -1479,9 +1473,9 @@ mod tests {
         scope.with(|| {
             let (intents, intent_rx, _wake) = intent_channel();
             let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
-            let id = "0".repeat(32);
+            let id = 7u128;
             let mut row = view(1, 10);
-            row.avatar = Some(id.clone());
+            row.avatar = Some(id);
             state.reset(Snapshot {
                 channels: vec![row],
                 ..Snapshot::default()
@@ -1491,7 +1485,7 @@ mod tests {
             assert!(matches!(asked, Intent::Rpc(Request::GetAvatar { id: asked }) if asked == id));
 
             state.apply(Update::ChannelUpsert(Box::new(ChannelView {
-                avatar: Some(id.clone()),
+                avatar: Some(id),
                 ..view(1, 99)
             })));
             assert!(
@@ -1500,7 +1494,7 @@ mod tests {
             );
 
             state.apply_event(UiEvent::Avatar {
-                id: id.clone(),
+                id,
                 path: Some("/tmp/avatar.png".to_owned()),
             });
             assert_eq!(

@@ -561,7 +561,7 @@ impl App {
         // A refresh replaces the whole detail; the cached picture is still the
         // same person, so do not make the row fall back to initials for it.
         if user.avatar.is_none() {
-            user.avatar = old.and_then(|old| old.avatar.clone());
+            user.avatar = old.and_then(|old| old.avatar);
         }
         if should_log_stream(old, &user) {
             let started = user

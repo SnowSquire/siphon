@@ -372,7 +372,7 @@ mod tests {
             account: Some(Account {
                 login: "alice".to_owned(),
                 user_id: 7,
-                avatar: Some("alice-avatar".to_owned()),
+                avatar: Some(0x4d66_c2cf_3c53_83c8_341a_f79f_3052_9c3a),
             }),
             ..Config::default()
         };

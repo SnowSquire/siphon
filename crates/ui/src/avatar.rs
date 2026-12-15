@@ -29,28 +29,19 @@ use crate::service::APP_ID;
 /// may have put it there.
 const AVATAR_DIR: &str = "avatars";
 
-/// Length of an avatar id: 128 bits of hash as lowercase hex.
-const ID_LEN: usize = 32;
-
 fn dir() -> Option<PathBuf> {
     Some(dirs::data_local_dir()?.join(APP_ID).join(AVATAR_DIR))
 }
 
-/// The local file one avatar id is cached as, when `id` can name one.
+/// The local file one avatar id is cached as.
 ///
-/// The id arrives from the daemon and becomes a file name, so only the hash
-/// alphabet is accepted: no separator and no dot, hence no way out of the
-/// directory.
+/// The id arrives from the daemon and becomes a file name, but as a `u128`
+/// it only renders to hex digits: no separator, no dot, no way out of the
+/// directory. The name is the zero-padded hex the daemon uses, so on the
+/// daemon's own machine both sides share one file.
 #[must_use]
-pub fn path_for(id: &str) -> Option<PathBuf> {
-    if id.len() != ID_LEN
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    Some(dir()?.join(id))
+pub fn path_for(id: u128) -> Option<PathBuf> {
+    Some(dir()?.join(format!("{id:032x}")))
 }
 
 /// The local path of a picture this client already has, if any.
@@ -58,7 +49,7 @@ pub fn path_for(id: &str) -> Option<PathBuf> {
 /// One metadata check per id, not per frame: a row asks once when its id first
 /// appears, so a cached picture is drawn without a round trip.
 #[must_use]
-pub fn cached(id: &str) -> Option<String> {
+pub fn cached(id: u128) -> Option<String> {
     let path = path_for(id)?;
     std::fs::metadata(&path).ok()?;
     path.into_os_string().into_string().ok()
@@ -69,22 +60,19 @@ pub fn cached(id: &str) -> Option<String> {
 /// Runs on the RPC worker, so the frame loop never waits on a picture. `None` is
 /// a request that failed or a body that could not be written; the row keeps its
 /// initials.
-pub async fn fetch(client: &Client, id: &str) -> Option<String> {
+pub async fn fetch(client: &Client, id: u128) -> Option<String> {
     let path = path_for(id)?;
     if compio::fs::metadata(&path).await.is_ok() {
         return path.into_os_string().into_string().ok();
     }
-    let bytes = match client
-        .request(Request::GetAvatar { id: id.to_owned() })
-        .await
-    {
+    let bytes = match client.request(Request::GetAvatar { id }).await {
         Ok(Response::Avatar(bytes)) => bytes,
         Ok(_) => {
-            tracing::info!(target: "avatar", "backend answered {id} with the wrong response");
+            tracing::info!(target: "avatar", "backend answered {id:032x} with the wrong response");
             return None;
         }
         Err(error) => {
-            tracing::info!(target: "avatar", "could not fetch {id}: {error}");
+            tracing::info!(target: "avatar", "could not fetch {id:032x}: {error}");
             return None;
         }
     };
@@ -95,7 +83,7 @@ pub async fn fetch(client: &Client, id: &str) -> Option<String> {
         return None;
     }
     if let Err(error) = compio::fs::write(&path, bytes).await.0 {
-        tracing::info!(target: "avatar", "could not cache {id}: {error}");
+        tracing::info!(target: "avatar", "could not cache {id:032x}: {error}");
         return None;
     }
     path.into_os_string().into_string().ok()

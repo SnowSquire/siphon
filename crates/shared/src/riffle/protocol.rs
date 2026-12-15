@@ -230,12 +230,96 @@ pub struct Channel {
     pub record: bool,
 }
 
+/// Reads an optional avatar content id. The id is a `u128` (the xxh3-128
+/// of the picture bytes); config files written before it was typed carry
+/// it as the 32-char lowercase hex string it used to be, and those still
+/// read, so an upgrade keeps the account (and its picture id) instead of
+/// discarding the whole config over one field's shape.
+fn de_opt_avatar_id<'de, D>(deserializer: D) -> Result<Option<u128>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct AvatarIdValue;
+    impl serde::de::Visitor<'_> for AvatarIdValue {
+        type Value = u128;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an avatar content id as u128 or legacy hex string")
+        }
+
+        fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(u128::from(value))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            u128::try_from(value).map_err(|_| E::custom("avatar id is negative"))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            let trimmed = value.trim();
+            let hex = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+            u128::from_str_radix(hex, 16)
+                .map_err(|_| E::custom("avatar id is not a 128-bit hex string"))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+            self.visit_str(&value)
+        }
+    }
+
+    struct AvatarId;
+    impl<'de> serde::de::Visitor<'de> for AvatarId {
+        type Value = Option<u128>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an avatar content id as u128 or legacy hex string")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            // Human-readable formats (the JSON config) carry the id as a
+            // hex string (see Account's Serialize impl) and may also meet
+            // a plain number in a hand-edited file, so they get
+            // `deserialize_any`; the postcard wire carries the `u128`
+            // itself and is not self-describing.
+            if deserializer.is_human_readable() {
+                deserializer.deserialize_any(AvatarIdValue).map(Some)
+            } else {
+                deserializer.deserialize_u128(AvatarIdValue).map(Some)
+            }
+        }
+
+        fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            AvatarIdValue.visit_str(value).map(Some)
+        }
+    }
+    deserializer.deserialize_option(AvatarId)
+}
+
 /// Who this daemon is acting as, cached from the token.
 ///
 /// Not a credential: the token itself is in `auth.json` and is authoritative.
 /// The id is here because a few queries need the authenticated user's id, and
 /// reading it out of the token would be a request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub login: String,
@@ -243,8 +327,37 @@ pub struct Account {
     /// The avatar cache content id, resolved at enrollment; `None` until
     /// the account's picture has been fetched (or after an upgrade whose
     /// older files never recorded one).
-    #[serde(default)]
-    pub avatar: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_avatar_id")]
+    pub avatar: Option<u128>,
+}
+
+/// Manual because the avatar id's JSON form is a hex string while its
+/// wire form is the `u128` itself: human-readable serializers (the JSON
+/// config files) get the string existing files already carry, the
+/// postcard wire gets the integer.
+impl Serialize for Account {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+
+        let human_readable = serializer.is_human_readable();
+        let mut state = serializer.serialize_struct("Account", 3)?;
+        state.serialize_field("login", &self.login)?;
+        state.serialize_field("userId", &self.user_id)?;
+        match self.avatar {
+            Some(id) if human_readable => {
+                state.serialize_field("avatar", &format!("{id:032x}"))?;
+            }
+            // The wire form is the `Option<u128>` itself (discriminant
+            // included); the human-readable `None` is a plain null.
+            _ => {
+                state.serialize_field("avatar", &self.avatar)?;
+            }
+        }
+        state.end()
+    }
 }
 
 /// Where a TV device-flow login currently stands. This is state, not a
@@ -478,14 +591,14 @@ pub struct ChannelView {
     /// Twitch's chat color for the channel's switches, with a generated
     /// fallback when Twitch reports none.
     pub chat_color: ChatColor,
-    /// The avatar's content id: the lowercase hex of the 128-bit xxh3 hash of
-    /// the image bytes, never a path. `None` until the daemon has the picture.
+    /// The avatar's content id: the 128-bit xxh3 hash of the image bytes,
+    /// never a path. `None` until the daemon has the picture.
     ///
     /// A path would only work for a client on the daemon's own machine: the
     /// client fetches the bytes with [`Request::GetAvatar`] and caches them in
     /// its own directory, which is also what makes two channels with the same
     /// picture share one file.
-    pub avatar: Option<String>,
+    pub avatar: Option<u128>,
     pub live: bool,
     pub title: Option<String>,
     pub game: Option<String>,
@@ -859,7 +972,7 @@ pub enum Request {
     /// There is no size hint: the daemon has no image encoder, so it serves the
     /// picture exactly as Twitch did and the client scales it where it draws.
     GetAvatar {
-        id: String,
+        id: u128,
     },
 }
 
@@ -977,6 +1090,46 @@ mod tests {
     fn config_defaults_to_the_current_version() {
         assert_eq!(Config::default().version, Config::VERSION);
         assert_eq!(Config::VERSION, 7);
+    }
+
+    #[test]
+    fn an_legacy_hex_avatar_id_reads_as_u128() {
+        let legacy: Account = sonic_rs::from_slice(
+            br#"{"login":"alice","userId":7,"avatar":"4d66c2cf3c5383c8341af79f30529c3a"}"#,
+        )
+        .expect("parse legacy account");
+        assert_eq!(
+            legacy.avatar,
+            Some(0x4d66_c2cf_3c53_83c8_341a_f79f_3052_9c3a)
+        );
+        let numeric: Account =
+            sonic_rs::from_slice(br#"{"login":"alice","userId":7,"avatar":12345}"#)
+                .expect("parse numeric account");
+        assert_eq!(numeric.avatar, Some(12345));
+    }
+
+    #[test]
+    fn a_u128_avatar_id_round_trips_through_json() {
+        let account = Account {
+            login: "alice".to_owned(),
+            user_id: 7,
+            avatar: Some(u128::MAX),
+        };
+        let json = sonic_rs::to_string_pretty(&account).expect("serialize");
+        let back: Account = sonic_rs::from_slice(json.as_bytes()).expect("parse");
+        assert_eq!(back, account);
+    }
+
+    #[test]
+    fn a_u128_avatar_id_round_trips_over_postcard() {
+        let account = Account {
+            login: "alice".to_owned(),
+            user_id: 7,
+            avatar: Some(u128::MAX),
+        };
+        let bytes = postcard::to_allocvec(&account).expect("encode");
+        let back: Account = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(back, account);
     }
 
     #[test]

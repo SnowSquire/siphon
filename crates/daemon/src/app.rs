@@ -180,7 +180,7 @@ pub enum JobDone {
     TvAccessValidated(String, Result<siphon_shared::riffle::Account, String>),
     /// The startup account-avatar backfill finished: the user id it was
     /// for and the picture's content id, if one resolved.
-    AccountAvatarResolved(u64, Option<String>),
+    AccountAvatarResolved(u64, Option<u128>),
     /// A streak-list read finished.
     StreaksFetched(Result<crate::watchpoints::StreaksData, String>),
     /// One heartbeat attempt finished (transport only; credit reads
@@ -207,7 +207,7 @@ pub enum JobDone {
     BaselineRefreshed(Box<BaselineOutcome>),
     /// A picture finished caching: the channel id and the avatar's content id,
     /// or `None` when the download failed.
-    AvatarCached(u64, Option<String>),
+    AvatarCached(u64, Option<u128>),
     /// Work the registry queued for the loop: it owns no reactor handle, so an
     /// activation or a recorder that ended comes back here to be performed.
     Registry(Job),
@@ -424,7 +424,7 @@ impl App {
             account
                 .avatar
                 .as_ref()
-                .is_none_or(|id| !crate::avatar::cached(id))
+                .is_none_or(|id| !crate::avatar::cached(*id))
         });
         let channels: HashMap<u64, ChannelDetail> = HashMap::new();
         let auth = AuthView {
@@ -1270,7 +1270,7 @@ impl App {
                 .registry
                 .disk_view(&key)
                 .map_or(Err(RpcError::NotFound), |view| Ok(Response::Disk(view))),
-            Request::GetAvatar { id } => get_avatar(&id).await,
+            Request::GetAvatar { id } => get_avatar(id).await,
         }
     }
 
@@ -2265,7 +2265,7 @@ mod tests {
 ///
 /// Nothing is re-encoded or resized: the daemon has no image encoder, so the
 /// bytes are the ones it downloaded and the client scales them where it draws.
-async fn get_avatar(id: &str) -> Result<Response, RpcError> {
+async fn get_avatar(id: u128) -> Result<Response, RpcError> {
     let path = crate::avatar::path_for(id).ok_or(RpcError::NotFound)?;
     let metadata = compio::fs::metadata(&path)
         .await

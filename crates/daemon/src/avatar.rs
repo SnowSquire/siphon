@@ -23,9 +23,6 @@ const AVATAR_DIR: &str = "avatars";
 /// Suffix of the file recording which id a profile URL produced.
 const URL_MARKER: &str = ".url";
 
-/// Length of a content id: 128 bits of hash as lowercase hex.
-const ID_LEN: usize = 32;
-
 /// Delays before the retry attempts of one avatar whose first download failed.
 ///
 /// A connect can lose a race with a slow DNS answer or a CDN edge — a 5s
@@ -38,11 +35,13 @@ const AVATAR_RETRIES: [Duration; 2] = [Duration::from_secs(2), Duration::from_se
 /// The content id of a picture, from its bytes.
 ///
 /// xxh3-128, the hash the recorder already uses for the same job (noticing that
-/// bytes changed), as lowercase hex. It is an identity within this cache, not a
-/// signature: nothing trusts it enough for collision resistance to matter.
+/// bytes changed). It is an identity within this cache, not a signature:
+/// nothing trusts it enough for collision resistance to matter. The id is
+/// the `u128` itself everywhere except at the filename boundary, where it
+/// is rendered as zero-padded hex.
 #[must_use]
-pub fn id(bytes: &[u8]) -> String {
-    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes))
+pub fn id(bytes: &[u8]) -> u128 {
+    xxhash_rust::xxh3::xxh3_128(bytes)
 }
 
 /// The directory avatars are cached in.
@@ -54,21 +53,14 @@ fn dir() -> Option<PathBuf> {
     )
 }
 
-/// The file an avatar id is cached as, if `id` can be one.
+/// The file an avatar id is cached as.
 ///
-/// The id in a request comes from a client and becomes a path, so only the hash
-/// alphabet is accepted: no separator, no dot, no way out of the directory. The
-/// URL markers live in the same directory and are rejected by the length alone.
+/// The id arrives from a client and becomes a path, but as a `u128` it can
+/// only render to hex digits: no separator, no dot, no way out of the
+/// directory, whatever value was sent.
 #[must_use]
-pub fn path_for(id: &str) -> Option<PathBuf> {
-    if id.len() != ID_LEN
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    Some(dir()?.join(id))
+pub fn path_for(id: u128) -> Option<PathBuf> {
+    Some(dir()?.join(format!("{id:032x}")))
 }
 
 /// Whether the picture named by `id` is actually in the cache. A stored
@@ -76,23 +68,24 @@ pub fn path_for(id: &str) -> Option<PathBuf> {
 /// the client — `GetAvatar` answers `NotFound` — so callers that hold an
 /// id from persisted state check this before trusting it.
 #[must_use]
-pub fn cached(id: &str) -> bool {
+pub fn cached(id: u128) -> bool {
     path_for(id).is_some_and(|path| path.exists())
 }
 
 /// The marker recording which id a profile URL produced.
 fn url_marker(url: &str) -> Option<PathBuf> {
-    let key = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(url.as_bytes()));
-    Some(dir()?.join(format!("{key}{URL_MARKER}")))
+    let key = xxhash_rust::xxh3::xxh3_128(url.as_bytes());
+    Some(dir()?.join(format!("{key:032x}{URL_MARKER}")))
 }
 
 /// Reads a marker, but only when the picture it names is still there.
-async fn read_marker(marker: &Path) -> Option<String> {
-    let id = compio::fs::read(marker).await.ok()?;
-    let id = std::str::from_utf8(&id).ok()?.trim();
+async fn read_marker(marker: &Path) -> Option<u128> {
+    let bytes = compio::fs::read(marker).await.ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?.trim();
+    let id = u128::from_str_radix(text, 16).ok()?;
     let path = path_for(id)?;
     compio::fs::metadata(&path).await.ok()?;
-    Some(id.to_owned())
+    Some(id)
 }
 
 /// Writes the picture under its content id and records the URL, returning the id.
@@ -100,10 +93,11 @@ async fn read_marker(marker: &Path) -> Option<String> {
 /// The file first and the marker second: a marker without its picture would
 /// claim a picture for a URL that then has none. Both writes are idempotent, so
 /// two channels sharing a picture may race without harm.
-async fn store(marker: &Path, bytes: Vec<u8>) -> std::io::Result<String> {
+async fn store(marker: &Path, bytes: Vec<u8>) -> std::io::Result<u128> {
     let id = id(&bytes);
-    let path = path_for(&id)
-        .ok_or_else(|| std::io::Error::other(format!("avatar id {id:?} is not a file name")))?;
+    let path = path_for(id).ok_or_else(|| {
+        std::io::Error::other(format!("avatar id {id:032x} has no cache directory"))
+    })?;
     for file in [&path, marker] {
         if let Some(dir) = file.parent() {
             compio::fs::create_dir_all(dir).await?;
@@ -112,7 +106,9 @@ async fn store(marker: &Path, bytes: Vec<u8>) -> std::io::Result<String> {
     if compio::fs::metadata(&path).await.is_err() {
         compio::fs::write(&path, bytes).await.0?;
     }
-    compio::fs::write(marker, id.as_bytes().to_vec()).await.0?;
+    compio::fs::write(marker, format!("{id:032x}").into_bytes())
+        .await
+        .0?;
     Ok(id)
 }
 
@@ -121,7 +117,7 @@ async fn store(marker: &Path, bytes: Vec<u8>) -> std::io::Result<String> {
 ///
 /// `None` is a failed or impossible download; the client then keeps the initials
 /// its avatar draws behind the picture.
-pub async fn ensure(client: &Client, url: &str) -> Option<String> {
+pub async fn ensure(client: &Client, url: &str) -> Option<u128> {
     let marker = url_marker(url)?;
     if let Some(id) = read_marker(&marker).await {
         return Some(id);
@@ -163,21 +159,26 @@ pub async fn ensure(client: &Client, url: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The id in a request becomes a file name, so nothing but a hash may pass.
+    /// Any `u128` a client sends renders to a plain hex file name: no
+    /// separator, no dot, nothing that can walk out of the directory.
     #[test]
-    fn only_a_hash_names_a_cache_file() {
-        assert!(path_for(&"a".repeat(ID_LEN)).is_some());
-        assert!(path_for("../avatar").is_none());
-        assert!(path_for(&"A".repeat(ID_LEN)).is_none(), "hex is lowercase");
-        assert!(path_for(&"g".repeat(ID_LEN)).is_none());
-        assert!(path_for(&"a".repeat(ID_LEN - 1)).is_none());
-        assert!(path_for(&format!("{}.url", "a".repeat(ID_LEN))).is_none());
+    fn any_id_names_a_plain_cache_file() {
+        for value in [0u128, 1, u128::MAX, id(b"a picture")] {
+            let path = path_for(value).expect("cache directory");
+            let name = path.file_name().expect("file name").to_string_lossy();
+            assert_eq!(name.len(), 32, "{name}");
+            assert!(
+                name.bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{name}"
+            );
+            assert_eq!(name, format!("{value:032x}"));
+        }
     }
 
     #[test]
-    fn an_unnameable_id_is_never_cached() {
-        assert!(!cached("not-a-hash"));
-        assert!(!cached("../avatar"));
+    fn an_absent_id_is_never_cached() {
+        assert!(!cached(u128::MAX));
     }
 
     /// What `id` produces has to be what `path_for` accepts, or a picture would
@@ -185,8 +186,7 @@ mod tests {
     #[test]
     fn an_id_is_the_bytes_hash_and_can_name_its_file() {
         let hash = id(b"a picture");
-        assert_eq!(hash.len(), ID_LEN);
-        assert!(path_for(&hash).is_some());
+        assert!(path_for(hash).is_some());
         assert_eq!(hash, id(b"a picture"));
         assert_ne!(hash, id(b"another picture"));
     }

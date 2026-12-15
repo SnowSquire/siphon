@@ -950,18 +950,9 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     });
     let account_avatar_path = Signal::derive_local(move || {
         let id = auth
-            .with(|auth| {
-                auth.account
-                    .as_ref()
-                    .and_then(|account| account.avatar.clone())
-            })
+            .with(|auth| auth.account.as_ref().and_then(|account| account.avatar))
             .or_else(|| {
-                config.with(|config| {
-                    config
-                        .account
-                        .as_ref()
-                        .and_then(|account| account.avatar.clone())
-                })
+                config.with(|config| config.account.as_ref().and_then(|account| account.avatar))
             })?;
         avatars.with(|paths| paths.get(&id).cloned())
     });
@@ -1386,7 +1377,7 @@ fn ChannelRow(
     let login = Signal::derive_local(move || channel.with(|c| c.login.clone()));
     let initials = Signal::derive_local(move || initials(&display_name.get()));
     let avatar_path = Signal::derive_local(move || {
-        let id = channel.with(|c| c.avatar.clone())?;
+        let id = channel.with(|c| c.avatar)?;
         state.avatars.with(|paths| paths.get(&id).cloned())
     });
     let hue = Signal::derive_local(move || channel.with(|c| chat_hue(c.chat_color)));
@@ -1795,7 +1786,7 @@ fn RecordingRow(
             .get()
             .iter()
             .find(|row| row.with_untracked(|channel| channel.id == channel_id))
-            .and_then(|row| row.with(|channel| channel.avatar.clone()))?;
+            .and_then(|row| row.with(|channel| channel.avatar))?;
         state.avatars.with(|paths| paths.get(&avatar).cloned())
     });
     let edge_color = Signal::derive_local(move || {
@@ -2218,18 +2209,9 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
     });
     let account_avatar_path = Signal::derive_local(move || {
         let id = auth
-            .with(|auth| {
-                auth.account
-                    .as_ref()
-                    .and_then(|account| account.avatar.clone())
-            })
+            .with(|auth| auth.account.as_ref().and_then(|account| account.avatar))
             .or_else(|| {
-                config.with(|config| {
-                    config
-                        .account
-                        .as_ref()
-                        .and_then(|account| account.avatar.clone())
-                })
+                config.with(|config| config.account.as_ref().and_then(|account| account.avatar))
             })?;
         avatars.with(|paths| paths.get(&id).cloned())
     });

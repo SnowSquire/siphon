@@ -52,7 +52,7 @@ pub struct ChannelDetail {
     pub chat_color: ChatColor,
     pub profile_image_url: String,
     /// The avatar's content id, once the picture is cached under its hash.
-    pub avatar: Option<String>,
+    pub avatar: Option<u128>,
     /// Twitch's `BROADCAST-ID` from the active stream; `None` when offline.
     pub stream_id: Option<NonZeroU64>,
     /// The broadcast id last seen on a successful GQL fetch. `stream-down`
@@ -150,7 +150,7 @@ impl ChannelDetail {
             login: self.login.clone(),
             display_name: self.display_name.clone(),
             chat_color: self.chat_color,
-            avatar: self.avatar.clone(),
+            avatar: self.avatar,
             live: self.live,
             title: self.stream_title.clone(),
             game: self.game.as_ref().map(|game| game.display_name.clone()),

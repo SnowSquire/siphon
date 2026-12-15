@@ -370,7 +370,7 @@ impl App {
         if account
             .avatar
             .as_ref()
-            .is_some_and(|id| crate::avatar::cached(id))
+            .is_some_and(|id| crate::avatar::cached(*id))
         {
             return;
         }
@@ -390,7 +390,7 @@ impl App {
     /// The backfill landed: adopt the picture id on both cached accounts
     /// and publish, so a connected UI fetches it through the usual avatar
     /// path instead of showing the initial.
-    pub(crate) fn on_account_avatar_resolved(&mut self, user_id: u64, avatar: Option<String>) {
+    pub(crate) fn on_account_avatar_resolved(&mut self, user_id: u64, avatar: Option<u128>) {
         if self
             .config
             .account
@@ -407,7 +407,7 @@ impl App {
                 account
                     .avatar
                     .as_ref()
-                    .is_some_and(|id| !crate::avatar::cached(id))
+                    .is_some_and(|id| !crate::avatar::cached(*id))
             });
             if stale {
                 if let Some(account) = self.config.account.as_mut() {
@@ -421,7 +421,7 @@ impl App {
             return;
         };
         if let Some(account) = self.config.account.as_mut() {
-            account.avatar = Some(avatar.clone());
+            account.avatar = Some(avatar);
         }
         if self
             .auth
@@ -486,7 +486,7 @@ impl App {
                         .config
                         .account
                         .as_ref()
-                        .and_then(|cached| cached.avatar.clone());
+                        .and_then(|cached| cached.avatar);
                 }
                 let changed = self.config.account.as_ref() != Some(&account);
                 self.config.account = Some(account.clone());
