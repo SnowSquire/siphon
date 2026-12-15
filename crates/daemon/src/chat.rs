@@ -364,6 +364,8 @@ impl App {
                 channel,
                 status: room.status.clone(),
                 room_state: room.modes,
+                own_mod: room.own_mod,
+                own_vip: room.own_vip,
                 pinned: room.pinned.clone(),
                 prediction: room.prediction.clone(),
                 poll: room.poll.clone(),
@@ -399,6 +401,8 @@ impl App {
             channel,
             status: room.status.clone(),
             room_state: room.modes,
+            own_mod: room.own_mod,
+            own_vip: room.own_vip,
         });
     }
 
@@ -1986,6 +1990,7 @@ impl App {
             room.own_mod = line.tag("mod") == Some("1");
             room.own_vip = line.tag("vip") == Some("1");
         }
+        self.publish_room_state(channel);
         self.mark_joined(channel);
     }
 

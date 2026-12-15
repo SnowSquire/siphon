@@ -20,6 +20,10 @@ use std::time::Duration;
 use siphon_shared::riffle::ArenaSummary;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
+use siphon_shared::riffle::ChatMessageView;
+use siphon_shared::riffle::ChatRoomStatus;
+use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
@@ -56,6 +60,11 @@ pub enum UiEvent {
     /// One avatar's bytes landed in this client's cache: the content id and the
     /// local file the image element can read.
     Avatar {
+        id: u128,
+        path: Option<String>,
+    },
+    /// One emote image landed in this client's cache, like [`Self::Avatar`].
+    EmoteImage {
         id: u128,
         path: Option<String>,
     },
@@ -182,6 +191,11 @@ impl IntentSender {
     /// [`UiEvent::Avatar`], so the frame loop never waits on a picture.
     pub fn fetch_avatar(&self, id: u128) {
         let _ = self.send(Request::GetAvatar { id });
+    }
+
+    /// Asks the worker for one emote's bytes.
+    pub fn fetch_emote(&self, id: u128) {
+        let _ = self.send(Request::GetEmoteImage { id });
     }
 }
 
@@ -458,6 +472,15 @@ async fn serve_connection(
                     })
                     .detach();
                 }
+                Intent::Rpc(Request::GetEmoteImage { id }) => {
+                    let client = Rc::clone(&client);
+                    let events = events.clone();
+                    compio::runtime::spawn(async move {
+                        let path = crate::avatar::fetch_emote(&client, id).await;
+                        let _ = events.try_send(UiEvent::EmoteImage { id, path });
+                    })
+                    .detach();
+                }
                 // `StreamStarted` is a query's answer rather than an entity
                 // update, so it waits on its own task too: the lane rows keep
                 // flowing while the daemon says where it will start.
@@ -721,6 +744,16 @@ pub struct UiState {
     /// does not ask again. A snapshot clears it: requests a dropped connection
     /// never answered have to be made again.
     avatar_requests: Rc<RefCell<HashSet<u128>>>,
+    /// Chat rooms by channel, each row replaced whole when its pin,
+    /// prediction or modes move; messages upsert into the row's ring.
+    pub chat_rooms: RwSignal<Rc<Vec<RwSignal<ChatRoomView, LocalStorage>>>, LocalStorage>,
+    /// Where each emote's bytes live in this client's cache, keyed by the
+    /// content id a segment carries. Mirrors `avatars`.
+    pub emote_images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    /// Emote ids already asked for this session (cleared on snapshot).
+    emote_requests: Rc<RefCell<HashSet<u128>>>,
+    /// The latest refused-send notice per channel, for the composer line.
+    pub chat_notices: RwSignal<Rc<HashMap<u64, String>>, LocalStorage>,
     /// The queue to the RPC worker, so a row whose picture is not cached can ask
     /// for it without the frame loop waiting.
     intents: IntentSender,
@@ -923,6 +956,10 @@ impl UiState {
             pair: RwSignal::new_local(PairPhase::Idle),
             app_id: Some(crate::service::APP_ID),
             avatar_requests: Rc::new(RefCell::new(HashSet::new())),
+            chat_rooms: RwSignal::new_local(Rc::new(Vec::new())),
+            emote_images: RwSignal::new_local(Rc::new(HashMap::new())),
+            emote_requests: Rc::new(RefCell::new(HashSet::new())),
+            chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
             muted: Rc::new(RefCell::new(HashMap::new())),
             notice_seq: Rc::new(Cell::new(1)),
@@ -957,6 +994,7 @@ impl UiState {
         // A reconnect is the one moment to re-ask: whatever a dropped connection
         // never answered is still unanswered.
         self.avatar_requests.borrow_mut().clear();
+        self.emote_requests.borrow_mut().clear();
         self.ensure_account_avatar(account_avatar);
         self.ensure_avatars(&state.channels);
         sync_rows(self.channels, state.channels, |channel| channel.id);
@@ -966,6 +1004,17 @@ impl UiState {
             pipeline.key.clone()
         });
         sync_rows(self.lanes, state.lanes, |lane| lane.key.clone());
+        // Chat rooms resync whole: the snapshot's ring is authoritative, and
+        // racing append-only updates dedupe by id as they land.
+        for room in &state.chat_rooms {
+            for message in &room.recent {
+                self.ensure_emotes_in(&message.segments);
+            }
+            if let Some(pinned) = &room.pinned {
+                self.ensure_emotes_in(&pinned.message.segments);
+            }
+        }
+        sync_rows(self.chat_rooms, state.chat_rooms, |room| room.channel);
         self.arena.set(state.arena);
         self.downloader.set(state.downloader);
         self.logs.set(Rc::new(state.logs));
@@ -1063,6 +1112,100 @@ impl UiState {
         self.avatars.set(Rc::new(avatars));
     }
 
+    /// Makes sure every emote image in these segments is cached or asked
+    /// for, once per id (the avatar self-heal semantics: a failed fetch is
+    /// forgotten, so the next publish carrying the id asks again).
+    fn ensure_emotes_in(&self, segments: &[ChatSegment]) {
+        for segment in segments {
+            if let ChatSegment::Emote { image, .. } = segment {
+                self.ensure_emote(*image);
+            }
+        }
+    }
+
+    fn ensure_emote(&self, id: u128) {
+        if self.emote_images.get_untracked().contains_key(&id) {
+            return;
+        }
+        if !self.emote_requests.borrow_mut().insert(id) {
+            return;
+        }
+        if let Some(path) = crate::avatar::cached_emote(id) {
+            self.set_emote(id, path);
+            return;
+        }
+        self.intents.fetch_emote(id);
+    }
+
+    fn set_emote(&self, id: u128, path: String) {
+        let mut images = (*self.emote_images.get_untracked()).clone();
+        if images.get(&id) == Some(&path) {
+            return;
+        }
+        images.insert(id, path);
+        self.emote_images.set(Rc::new(images));
+    }
+
+    /// Clears one channel's composer notice (after a send, or a tab switch).
+    pub fn clear_chat_notice(&self, channel: u64) {
+        let mut notices = (*self.chat_notices.get_untracked()).clone();
+        if notices.remove(&channel).is_some() {
+            self.chat_notices.set(Rc::new(notices));
+        }
+    }
+
+    /// Mutates one chat room row, creating it when the daemon's first word
+    /// about the room arrives before any snapshot carried it.
+    fn upsert_chat_room(&self, channel: u64, change: impl FnOnce(&mut ChatRoomView)) {
+        let rows = self.chat_rooms.get_untracked();
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row.with_untracked(|room| room.channel == channel))
+        {
+            let mut room = row.get_untracked();
+            change(&mut room);
+            if room != row.get_untracked() {
+                row.set(room);
+            }
+            return;
+        }
+        let mut room = ChatRoomView {
+            channel,
+            status: ChatRoomStatus::Joining,
+            room_state: siphon_shared::riffle::RoomModes::default(),
+            own_mod: false,
+            own_vip: false,
+            pinned: None,
+            prediction: None,
+            poll: None,
+            recent: Vec::new(),
+        };
+        change(&mut room);
+        let mut next = (*rows).clone();
+        next.push(RwSignal::new_local(room));
+        self.chat_rooms.set(Rc::new(next));
+    }
+
+    /// Applies one chat message to its room's ring: dedupe by id, cap the
+    /// ring, and let a deletion tombstone replace the row in place.
+    fn apply_chat_message(&self, message: ChatMessageView) {
+        const RING_CAP: usize = 200;
+
+        self.ensure_emotes_in(&message.segments);
+        let channel = message.channel;
+        self.upsert_chat_room(channel, |room| {
+            if let Some(existing) = room.recent.iter_mut().find(|m| m.id == message.id) {
+                *existing = message;
+            } else {
+                room.recent.push(message);
+                if room.recent.len() > RING_CAP {
+                    let drop = room.recent.len() - RING_CAP;
+                    room.recent.drain(..drop);
+                }
+            }
+        });
+    }
+
     /// Turns one stream transition into a notification-center entry, or drops
     /// it.
     ///
@@ -1136,6 +1279,7 @@ impl UiState {
             }
             Update::ChannelRemove(id) => {
                 retain_rows(self.channels, |channel| channel.id != id);
+                retain_rows(self.chat_rooms, |room| room.channel != id);
             }
             Update::Pending(pending) => {
                 if *self.pending.get_untracked() != pending {
@@ -1219,13 +1363,41 @@ impl UiState {
             Update::PointsBalance(balance) => self.points_balance.set(balance),
             // The segment ring is queried on demand by the detail view.
             Update::Segment { .. } => {}
-            // Chat state lands with the dock in a later phase.
-            Update::ChatMessage(_)
-            | Update::ChatPin { .. }
-            | Update::ChatPrediction { .. }
-            | Update::ChatPoll { .. }
-            | Update::ChatRoomState { .. }
-            | Update::ChatNotice { .. } => {}
+            Update::ChatMessage(message) => self.apply_chat_message(*message),
+            Update::ChatPin { channel, pinned } => {
+                if let Some(pinned) = &pinned {
+                    self.ensure_emotes_in(&pinned.message.segments);
+                }
+                self.upsert_chat_room(channel, |room| room.pinned = pinned);
+            }
+            Update::ChatPrediction {
+                channel,
+                prediction,
+            } => {
+                self.upsert_chat_room(channel, |room| room.prediction = prediction);
+            }
+            Update::ChatPoll { channel, poll } => {
+                self.upsert_chat_room(channel, |room| room.poll = poll);
+            }
+            Update::ChatRoomState {
+                channel,
+                status,
+                room_state,
+                own_mod,
+                own_vip,
+            } => {
+                self.upsert_chat_room(channel, |room| {
+                    room.status = status;
+                    room.room_state = room_state;
+                    room.own_mod = own_mod;
+                    room.own_vip = own_vip;
+                });
+            }
+            Update::ChatNotice { channel, message } => {
+                let mut notices = (*self.chat_notices.get_untracked()).clone();
+                notices.insert(channel, message);
+                self.chat_notices.set(Rc::new(notices));
+            }
         }
     }
 
@@ -1244,6 +1416,15 @@ impl UiState {
                     // re-caching it — asks again instead of the row
                     // keeping its initials for the whole session.
                     self.avatar_requests.borrow_mut().remove(&id);
+                }
+            }
+            UiEvent::EmoteImage { id, path } => {
+                if let Some(path) = path {
+                    self.set_emote(id, path);
+                } else {
+                    // Same self-heal as avatars: forget the attempt so the
+                    // next message carrying this emote asks again.
+                    self.emote_requests.borrow_mut().remove(&id);
                 }
             }
             UiEvent::Started { key, started } => self.started.set(Some((key, started))),
@@ -1503,6 +1684,159 @@ mod tests {
             assert_eq!(
                 state.avatars.get_untracked().get(&id).map(String::as_str),
                 Some("/tmp/avatar.png")
+            );
+        });
+        scope.unmount();
+    }
+
+    fn chat_msg(id: &str, text: &str, channel: u64) -> ChatMessageView {
+        ChatMessageView {
+            channel,
+            id: id.to_owned(),
+            sender: siphon_shared::riffle::ChatUserView {
+                id: 1,
+                login: "alice".to_owned(),
+                display_name: "Alice".to_owned(),
+                color: None,
+                badges: Vec::new(),
+            },
+            sent_at_ms: 0,
+            kind: siphon_shared::riffle::ChatKind::Normal,
+            text: text.to_owned(),
+            segments: Vec::new(),
+            reply: None,
+            bits: None,
+            first_msg: false,
+            deleted: false,
+            own: false,
+            source: None,
+        }
+    }
+
+    fn room_row(state: &UiState, channel: u64) -> ChatRoomView {
+        state
+            .chat_rooms
+            .get_untracked()
+            .iter()
+            .find(|row| row.with_untracked(|room| room.channel == channel))
+            .expect("room row")
+            .get_untracked()
+    }
+
+    /// Chat messages upsert by id (an enrich or a deletion replaces in
+    /// place), never duplicating the row.
+    #[test]
+    fn chat_messages_upsert_dedupe_and_tombstone() {
+        install().ok();
+        let scope = Mounted::new();
+        scope.with(|| {
+            let state = state();
+            state.apply(Update::ChatMessage(Box::new(chat_msg("m1", "hello", 7))));
+            state.apply(Update::ChatMessage(Box::new(chat_msg("m2", "world", 7))));
+            let mut edited = chat_msg("m1", "hello!", 7);
+            edited.segments = vec![ChatSegment::Text("hello!".to_owned())];
+            state.apply(Update::ChatMessage(Box::new(edited)));
+            let room = room_row(&state, 7);
+            assert_eq!(room.recent.len(), 2);
+            assert_eq!(room.recent[0].text, "hello!");
+
+            let mut deleted = chat_msg("m2", "world", 7);
+            deleted.deleted = true;
+            state.apply(Update::ChatMessage(Box::new(deleted)));
+            let room = room_row(&state, 7);
+            assert_eq!(room.recent.len(), 2);
+            assert!(room.recent[1].deleted);
+        });
+        scope.unmount();
+    }
+
+    /// The pin card replaces and clears whole, and a snapshot's ring
+    /// replaces whatever the live row had accumulated.
+    #[test]
+    fn chat_pin_replaces_and_snapshot_resets_the_ring() {
+        install().ok();
+        let scope = Mounted::new();
+        scope.with(|| {
+            let state = state();
+            let pinned = siphon_shared::riffle::PinnedChatView {
+                pin_id: "pin1".to_owned(),
+                message: chat_msg("m1", "pinned", 7),
+                pinned_by_login: "mod".to_owned(),
+                pinned_by_display_name: "Mod".to_owned(),
+                starts_at_ms: 0,
+                ends_at_ms: None,
+                updated_at_ms: 0,
+            };
+            state.apply(Update::ChatPin {
+                channel: 7,
+                pinned: Some(pinned),
+            });
+            assert_eq!(room_row(&state, 7).pinned.expect("pin").pin_id, "pin1");
+            state.apply(Update::ChatPin {
+                channel: 7,
+                pinned: None,
+            });
+            assert!(room_row(&state, 7).pinned.is_none());
+
+            state.apply(Update::ChatMessage(Box::new(chat_msg("live", "x", 7))));
+            state.reset(Snapshot {
+                chat_rooms: vec![ChatRoomView {
+                    channel: 7,
+                    status: ChatRoomStatus::Joined,
+                    room_state: siphon_shared::riffle::RoomModes::default(),
+                    own_mod: false,
+                    own_vip: false,
+                    pinned: None,
+                    prediction: None,
+                    poll: None,
+                    recent: vec![chat_msg("snap", "from snapshot", 7)],
+                }],
+                ..Snapshot::default()
+            });
+            let room = room_row(&state, 7);
+            assert_eq!(room.recent.len(), 1);
+            assert_eq!(room.recent[0].id, "snap");
+        });
+        scope.unmount();
+    }
+
+    /// An emote image is asked for once per id, like an avatar.
+    #[test]
+    fn an_emote_is_asked_for_once_and_then_drawn_from_the_event() {
+        install().ok();
+        let scope = Mounted::new();
+        scope.with(|| {
+            let (intents, intent_rx, _wake) = intent_channel();
+            let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
+            let mut msg = chat_msg("m1", "hi", 7);
+            msg.segments = vec![ChatSegment::Emote {
+                image: 9,
+                code: "Kappa".to_owned(),
+                animated: false,
+                zero_width: false,
+            }];
+            state.apply(Update::ChatMessage(Box::new(msg.clone())));
+            let asked = intent_rx.try_recv().unwrap().expect("a request");
+            assert!(
+                matches!(asked, Intent::Rpc(Request::GetEmoteImage { id: 9 })),
+                "asked: {asked:?}"
+            );
+            state.apply(Update::ChatMessage(Box::new(msg)));
+            assert!(
+                intent_rx.try_recv().unwrap().is_none(),
+                "a second message must not ask twice"
+            );
+            state.apply_event(UiEvent::EmoteImage {
+                id: 9,
+                path: Some("/tmp/emote.png".to_owned()),
+            });
+            assert_eq!(
+                state
+                    .emote_images
+                    .get_untracked()
+                    .get(&9)
+                    .map(String::as_str),
+                Some("/tmp/emote.png")
             );
         });
         scope.unmount();

@@ -10,6 +10,11 @@ use std::time::Duration;
 
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatColor;
+use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatMessageView;
+use siphon_shared::riffle::ChatRoomStatus;
+use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
@@ -104,6 +109,32 @@ struct WallLayout {
 /// The Watch wall's local state. It is client-side: nothing here changes
 /// the daemon, it decides which live streams the wall shows and how their
 /// groups are arranged.
+/// A reply being composed: the direct parent it names (server-local id),
+/// shown in the composer's reply strip.
+#[derive(Clone)]
+struct ChatReplyDraft {
+    parent_id: String,
+    sender_display_name: String,
+    body: String,
+}
+
+/// One rendered chat row's precomputed facts. The key carries a content
+/// fingerprint so an enrich or deletion (same id, new segments) rebuilds
+/// the row instead of leaving the old props on screen.
+#[derive(Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent row facts; each already travels in the key"
+)]
+struct ChatRowItem {
+    key: (String, u64, bool, bool, bool, bool),
+    msg: ChatMessageView,
+    has_thread: bool,
+    can_pin: bool,
+    is_pinned: bool,
+    highlight: bool,
+}
+
 #[derive(Clone)]
 struct Wall {
     anchor: RwSignal<Option<u64>, LocalStorage>,
@@ -114,6 +145,22 @@ struct Wall {
     muted: RwSignal<HashMap<u64, bool>, LocalStorage>,
     active_chat: RwSignal<Option<u64>, LocalStorage>,
     chat_open: RwSignal<bool, LocalStorage>,
+    /// The composer's text.
+    chat_draft: RwSignal<String, LocalStorage>,
+    /// The reply being composed, if any.
+    reply_draft: RwSignal<Option<ChatReplyDraft>, LocalStorage>,
+    /// The thread (root message id) open in the dock panel, if any.
+    open_thread: RwSignal<Option<String>, LocalStorage>,
+    /// Pin message id hidden for yourself (client-local; a new pin shows).
+    hidden_pin: RwSignal<Option<String>, LocalStorage>,
+    /// Unread counts per non-active chat channel.
+    unread: RwSignal<Rc<HashMap<u64, u32>>, LocalStorage>,
+    /// Last ring length seen per channel, for the unread effect.
+    seen_counts: Rc<RefCell<HashMap<u64, usize>>>,
+    /// The outcome a bet is being placed on: `(prediction_id, outcome_id)`.
+    bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
+    /// The bet amount being typed.
+    bet_amount: RwSignal<String, LocalStorage>,
     strip_peek: RwSignal<bool, LocalStorage>,
     controls_idle: RwSignal<bool, LocalStorage>,
     last_action: RwSignal<String, LocalStorage>,
@@ -131,6 +178,14 @@ impl Wall {
             muted: RwSignal::new_local(HashMap::new()),
             active_chat: RwSignal::new_local(None),
             chat_open: RwSignal::new_local(false),
+            chat_draft: RwSignal::new_local(String::new()),
+            reply_draft: RwSignal::new_local(None),
+            open_thread: RwSignal::new_local(None),
+            hidden_pin: RwSignal::new_local(None),
+            unread: RwSignal::new_local(Rc::new(HashMap::new())),
+            seen_counts: Rc::new(RefCell::new(HashMap::new())),
+            bet_outcome: RwSignal::new_local(None),
+            bet_amount: RwSignal::new_local(String::new()),
             strip_peek: RwSignal::new_local(false),
             controls_idle: RwSignal::new_local(false),
             last_action: RwSignal::new_local(
@@ -2168,6 +2223,23 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
+    let third_party_emotes = Binding::controlled(
+        Signal::derive_local(move || config.with(|config| config.chat_third_party_emotes)),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |on: bool| {
+                intents.send(Request::SetThirdPartyEmotes(on));
+            }
+        },
+    );
+    let chat_timestamps = Binding::controlled(
+        Signal::derive_local(move || settings.with(|settings| settings.chat.show_timestamps)),
+        move |on: bool| {
+            crate::settings::update(settings, |settings| {
+                settings.chat.show_timestamps = on;
+            });
+        },
+    );
     let auth = state.auth;
     let avatars = state.avatars;
     let account = Signal::derive_local(move || {
@@ -2350,6 +2422,21 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 text(class = "s-label__name") {"VRR"}
                             }
                             Switch(checked = vrr)
+                        }
+                        text(class = "settings-subhead") {"Chat"}
+                        row(class = "setting-row") {
+                            column(class = "s-label") {
+                                text(class = "s-label__name") {"Third-party emotes"}
+                                text(class = "s-sub") {"Resolve 7TV, BTTV and FFZ codes in chat."}
+                            }
+                            Switch(checked = third_party_emotes)
+                        }
+                        row(class = "setting-row last") {
+                            column(class = "s-label") {
+                                text(class = "s-label__name") {"Timestamps"}
+                                text(class = "s-sub") {"Show the time on each chat message."}
+                            }
+                            Switch(checked = chat_timestamps)
                         }
 
                         text(class = "settings-subhead") {"Notifications"}
@@ -2822,6 +2909,56 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let cand_view = view.clone();
     let pill_state = state.clone();
     let pill_view = view.clone();
+    let dock_state = state.clone();
+    let dock_view = view.clone();
+
+    // The daemon joins the union of every connection's desired rooms, so
+    // this connection announces its wall members whenever they change.
+    // Idempotent and self-healing: a reconnect re-sends the same set.
+    let rooms_effect = RenderEffect::new({
+        let intents = Rc::clone(&view.intents);
+        move |previous: Option<Vec<u64>>| {
+            let members = members.get();
+            if previous.as_ref() != Some(&members) {
+                intents.send(Request::ChatSetRooms(members.clone()));
+            }
+            members
+        }
+    });
+    let _rooms_effect = StoredValue::new_local(rooms_effect);
+
+    // Unread counts: ring growth in a non-active channel accumulates, and
+    // switching to a channel clears its count (and re-baselines its ring).
+    let unread_effect = RenderEffect::new({
+        let wall = wall.clone();
+        let rooms = state.chat_rooms;
+        move |_previous: Option<()>| {
+            let active = active_chat.get();
+            let mut unread = (*wall.unread.get_untracked()).clone();
+            let mut changed = false;
+            let mut seen = wall.seen_counts.borrow_mut();
+            for row in rooms.get().iter() {
+                let room = row.get_untracked();
+                let len = room.recent.len();
+                let counted = seen.get(&room.channel).copied().unwrap_or(0);
+                if active == Some(room.channel) {
+                    if unread.remove(&room.channel).is_some() {
+                        changed = true;
+                    }
+                } else if len > counted {
+                    let add = u32::try_from(len - counted).unwrap_or(u32::MAX);
+                    *unread.entry(room.channel).or_insert(0) += add;
+                    changed = true;
+                }
+                seen.insert(room.channel, len);
+            }
+            drop(seen);
+            if changed {
+                wall.unread.set(Rc::new(unread));
+            }
+        }
+    });
+    let _unread_effect = StoredValue::new_local(unread_effect);
 
     view! {
         column(
@@ -2991,21 +3128,11 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                             ) {"Claim bonus"}
                         }
                     }
-                    column(class = "chat-messages") {
-                        text(class = "chat-empty") {"Chat is not connected yet."}
-                    }
-                    row(class = "chat-input-row") {
-                        Input(
-                            placeholder = "Send a message",
-                            disabled = true,
-                            class = "chat-input"
-                        )
-                        control(
-                            class = "chat-send disabled",
-                            tabindex = Focus::Sequential,
-                            a11y:label = "Send",
-                        ) {"Send"}
-                    }
+                    ChatDockBody(
+                        state = dock_state,
+                        view = dock_view,
+                        active = active_chat
+                    )
                 }
             }
         }
@@ -3492,6 +3619,10 @@ fn ChatPill(
             );
         format!("oklch(0.634 0.156 {hue:.1})")
     });
+    let unread = Signal::derive_local({
+        let wall = wall.clone();
+        move || wall.unread.get().get(&id).copied().unwrap_or(0)
+    });
     let choose = move |_: &mut EventCx<'_, events::Click>| wall.active_chat.set(Some(id));
     let number = index + 1;
 
@@ -3510,7 +3641,1128 @@ fn ChatPill(
                 text {{number.to_string()}}
             }
             text(class = "chat-pill__name") {{move || display_name.get()}}
+            if move || unread.get() > 0 {
+                box(class = "unread-dot") {
+                    text {{move || unread.get().to_string()}}
+                }
+            }
         }
+    }
+}
+
+/// A content fingerprint for one message: its text and segment shapes.
+/// A deleted flag flip or an emote-image landing (text segment becoming an
+/// image segment) changes it, which recreates the keyed row.
+fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(msg.text.as_bytes());
+    mix(&[u8::from(msg.deleted)]);
+    for segment in &msg.segments {
+        match segment {
+            ChatSegment::Text(text) => {
+                mix(b"t");
+                mix(text.as_bytes());
+            }
+            ChatSegment::Emote { image, code, .. } => {
+                mix(b"e");
+                mix(&image.to_le_bytes());
+                mix(code.as_bytes());
+            }
+            ChatSegment::Mention { login, .. } => {
+                mix(b"m");
+                mix(login.as_bytes());
+            }
+            ChatSegment::Link { host } => {
+                mix(b"l");
+                mix(host.as_bytes());
+            }
+        }
+    }
+    hash
+}
+
+/// The short chip label for a badge set, or `None` for a set the dock does
+/// not chip (badges render as text in v1).
+fn badge_chip(set: &str) -> Option<&'static str> {
+    match set {
+        "broadcaster" => Some("BC"),
+        "moderator" => Some("MOD"),
+        "vip" => Some("VIP"),
+        "subscriber" => Some("SUB"),
+        "founder" => Some("FND"),
+        "premium" => Some("PRM"),
+        "partner" => Some("PTR"),
+        "bits" => Some("BITS"),
+        "turbo" => Some("TURBO"),
+        "bot-badge" => Some("BOT"),
+        _ => None,
+    }
+}
+
+/// `HH:MM` (UTC) for a ms-epoch timestamp.
+fn fmt_clock(ms: i64) -> String {
+    let secs = ms.div_euclid(1000).rem_euclid(86_400);
+    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
+
+/// Truncates to `n` chars with an ellipsis.
+fn truncate(text: &str, n: usize) -> String {
+    if text.chars().count() <= n {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(n).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Builds the render items for a room's ring: thread/highlight/pin facts
+/// computed once per rebuild of the list.
+fn chat_row_items(
+    room: &ChatRoomView,
+    account_login: Option<&str>,
+    account_id: Option<u64>,
+) -> Vec<ChatRowItem> {
+    let can_pin_room = room.own_mod || account_id == Some(room.channel);
+    let pinned_id = room.pinned.as_ref().map(|pinned| pinned.message.id.clone());
+    room.recent
+        .iter()
+        .map(|msg| {
+            let local = msg.id.starts_with("local:");
+            let can_pin = can_pin_room && !local && !msg.deleted;
+            let is_pinned = pinned_id.as_deref() == Some(msg.id.as_str());
+            let has_thread = msg.reply.is_some()
+                || room.recent.iter().any(|other| {
+                    other.reply.as_ref().is_some_and(|reply| {
+                        reply.parent_id == msg.id
+                            || reply.thread_root_id.as_deref() == Some(msg.id.as_str())
+                    })
+                });
+            let mention = account_login.is_some_and(|login| {
+                !login.is_empty()
+                    && (msg.text.to_lowercase().contains(&format!("@{login}"))
+                        || msg
+                            .reply
+                            .as_ref()
+                            .is_some_and(|reply| reply.sender_login.eq_ignore_ascii_case(login)))
+            });
+            let highlight = mention || msg.first_msg;
+            ChatRowItem {
+                key: (
+                    msg.id.clone(),
+                    msg_fingerprint(msg),
+                    has_thread,
+                    can_pin,
+                    highlight,
+                    is_pinned,
+                ),
+                msg: msg.clone(),
+                has_thread,
+                can_pin,
+                is_pinned,
+                highlight,
+            }
+        })
+        .collect()
+}
+
+/// The active room as a signal, from the rooms-by-channel rows.
+fn active_room_signal(
+    rooms: RwSignal<Rc<Vec<RwSignal<ChatRoomView, LocalStorage>>>, LocalStorage>,
+    active: Signal<Option<u64>, LocalStorage>,
+) -> Signal<Option<ChatRoomView>, LocalStorage> {
+    Signal::derive_local(move || {
+        let id = active.get()?;
+        rooms
+            .get()
+            .iter()
+            .find(|row| row.with_untracked(|room| room.channel == id))
+            .map(|row| row.get())
+    })
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatDockBody(
+    state: UiState,
+    view: ViewState,
+    active: Signal<Option<u64>, LocalStorage>,
+) -> impl IntoView {
+    let wall = view.wall.clone();
+    let intents = Rc::clone(&view.intents);
+    let room = active_room_signal(state.chat_rooms, active);
+    let account_id = Signal::derive_local({
+        let auth = state.auth;
+        move || auth.with(|auth| auth.account.as_ref().map(|account| account.user_id))
+    });
+    let account_login = Signal::derive_local({
+        let auth = state.auth;
+        move || auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
+    });
+    let show_ts = Signal::derive_local({
+        let settings = state.settings;
+        move || settings.with(|settings| settings.chat.show_timestamps)
+    });
+    let images = state.emote_images;
+    let send_chat: Rc<dyn Fn()> = {
+        let wall = wall.clone();
+        let intents = Rc::clone(&intents);
+        let state = state.clone();
+        Rc::new(move || {
+            let Some(channel) = active.get_untracked() else {
+                return;
+            };
+            let text = wall.chat_draft.get_untracked();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let reply_to = wall
+                .reply_draft
+                .get_untracked()
+                .map(|draft| draft.parent_id);
+            intents.send(Request::ChatSend {
+                channel,
+                text: trimmed.to_owned(),
+                reply_to,
+            });
+            wall.chat_draft.set(String::new());
+            wall.reply_draft.set(None);
+            state.clear_chat_notice(channel);
+        })
+    };
+    let composer_disabled = Signal::derive_local(move || {
+        room.get()
+            .is_none_or(|room| room.status != ChatRoomStatus::Joined)
+    });
+    let placeholder = Signal::derive_local(move || match room.get() {
+        Some(room) => match room.status {
+            ChatRoomStatus::Joined => "Send a message".to_owned(),
+            ChatRoomStatus::Joining => "Joining chat…".to_owned(),
+            ChatRoomStatus::Failed(_) => "Chat unavailable".to_owned(),
+            ChatRoomStatus::SignedOut => "Sign in to chat".to_owned(),
+        },
+        None => "Send a message".to_owned(),
+    });
+    let notice = Signal::derive_local({
+        let notices = state.chat_notices;
+        move || {
+            let id = active.get()?;
+            notices.get().get(&id).cloned()
+        }
+    });
+    let reply_draft_sig = wall.reply_draft;
+    let clear_reply: Rc<dyn Fn()> = {
+        let wall = wall.clone();
+        Rc::new(move || wall.reply_draft.set(None))
+    };
+    let poll_sig = Signal::derive_local(move || room.get().and_then(|room| room.poll));
+    let poll_choice_ids = Signal::derive_local({
+        move || {
+            poll_sig.get().map_or_else(Vec::new, |poll| {
+                poll.choices
+                    .iter()
+                    .map(|choice| choice.id.clone())
+                    .collect()
+            })
+        }
+    });
+    let pin_state = state.clone();
+    let pin_view = view.clone();
+    let pred_state = state.clone();
+    let pred_view = view.clone();
+    let thread_state = state.clone();
+    let thread_view = view.clone();
+    let list_state = state.clone();
+    let list_view = view.clone();
+
+    view! {
+        column(class = "chat-body") {
+            ChatPinCard(state = pin_state, view = pin_view, room = room, account_id = account_id)
+            ChatPredictionCard(state = pred_state, view = pred_view, room = room)
+            if move || poll_sig.get().is_some() {
+                column(class = "chat-card chat-poll") {
+                    row(class = "card-head") {
+                        text(class = "card-title") {{move || poll_sig.get().map_or_else(String::new, |poll| poll.title)}}
+                        spacer()
+                        text(class = "card-status") {{move || poll_sig.get().map_or_else(String::new, |poll| poll.status)}}
+                    }
+                    for choice_id in move || poll_choice_ids.get(), key = |id: &String| id.clone() {
+                        ChatPollRow(poll = poll_sig, choice_id = choice_id.clone())
+                    }
+                }
+            }
+            ChatThreadPanel(state = thread_state, view = thread_view, room = room)
+            ScrollArea(class = "chat-messages") {
+                column(class = "chat-msg-list") {
+                    if move || room.get().is_none() {
+                        text(class = "chat-empty") {"Open a stream on the wall to join its chat."}
+                    }
+                    if move || room.get().is_some_and(|room| room.status == ChatRoomStatus::SignedOut) {
+                        text(class = "chat-empty") {"Sign in to read and send chat."}
+                    }
+                    if move || room.get().is_some_and(|room| matches!(room.status, ChatRoomStatus::Failed(_))) {
+                        text(class = "chat-empty") {{move || match room.get() {
+                            Some(room) => match room.status {
+                                ChatRoomStatus::Failed(reason) => format!("Chat unavailable: {reason}"),
+                                _ => String::new(),
+                            },
+                            None => String::new(),
+                        }}}
+                    }
+                    if move || room.get().is_some_and(|room| room.recent.is_empty())
+                        && room.get().is_some_and(|room| room.status == ChatRoomStatus::Joined)
+                    {
+                        text(class = "chat-empty") {"No messages yet. Say hello."}
+                    }
+                    for item in move || {
+                        let Some(room) = room.get() else {
+                            return Vec::new();
+                        };
+                        chat_row_items(&room, account_login.get().as_deref(), account_id.get())
+                    }, key = |item: &ChatRowItem| item.key.clone() {
+                        ChatMessageRow(
+                            state = list_state.clone(),
+                            view = list_view.clone(),
+                            item = item.clone(),
+                            images = images,
+                            show_ts = show_ts
+                        )
+                    }
+                }
+            }
+            if move || reply_draft_sig.get().is_some() {
+                row(class = "chat-reply-strip") {
+                    text(class = "chat-reply-label") {{move || reply_draft_sig.get().map_or_else(String::new, |draft| {
+                        format!("Replying to {}: {}", draft.sender_display_name, truncate(&draft.body, 48))
+                    })}}
+                    control(
+                        class = "chat-reply-clear",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Cancel reply",
+                        on:click = {
+                            let clear_reply = Rc::clone(&clear_reply);
+                            move |_: &mut EventCx<'_, events::Click>| clear_reply()
+                        }
+                    ) {"Clear"}
+                }
+            }
+            if move || notice.get().is_some() {
+                text(class = "chat-notice") {{move || notice.get().unwrap_or_default()}}
+            }
+            row(class = "chat-input-row") {
+                Input(
+                    value = wall.chat_draft,
+                    placeholder = placeholder,
+                    disabled = composer_disabled,
+                    class = "chat-input",
+                    on:key_down = {
+                        let send_chat = Rc::clone(&send_chat);
+                        move |ev| on_enter(ev, || send_chat())
+                    }
+                )
+                control(
+                    class = "chat-send",
+                    class:disabled = composer_disabled,
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Send",
+                    on:click = {
+                        let send_chat = Rc::clone(&send_chat);
+                        move |_| send_chat()
+                    }
+                ) {"Send"}
+            }
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatPinCard(
+    state: UiState,
+    view: ViewState,
+    room: Signal<Option<ChatRoomView>, LocalStorage>,
+    account_id: Signal<Option<u64>, LocalStorage>,
+) -> impl IntoView {
+    let wall = view.wall.clone();
+    let pinned = Signal::derive_local(move || room.get().and_then(|room| room.pinned));
+    let visible = Signal::derive_local({
+        let wall = wall.clone();
+        move || {
+            pinned.get().is_some_and(|pinned| {
+                wall.hidden_pin.get().as_deref() != Some(pinned.message.id.as_str())
+            })
+        }
+    });
+    let body_state = state.clone();
+    let body_view = view.clone();
+
+    view! {
+        if move || visible.get() {
+            ChatPinCardBody(state = body_state.clone(), view = body_view.clone(), room = room, account_id = account_id)
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatPinCardBody(
+    state: UiState,
+    view: ViewState,
+    room: Signal<Option<ChatRoomView>, LocalStorage>,
+    account_id: Signal<Option<u64>, LocalStorage>,
+) -> impl IntoView {
+    let wall = view.wall.clone();
+    let pinned = Signal::derive_local(move || room.get().and_then(|room| room.pinned));
+    let can_pin = Signal::derive_local({
+        move || {
+            room.get()
+                .is_some_and(|room| room.own_mod || account_id.get() == Some(room.channel))
+        }
+    });
+    let segments = Signal::derive_local({
+        move || {
+            pinned
+                .get()
+                .map_or_else(Vec::new, |pinned| pinned.message.segments)
+        }
+    });
+    let images = state.emote_images;
+    let unpin: Rc<dyn Fn()> = {
+        let intents = Rc::clone(&view.intents);
+        Rc::new(move || {
+            if let Some(room) = room.get_untracked() {
+                intents.send(Request::ChatUnpin {
+                    channel: room.channel,
+                });
+            }
+        })
+    };
+    let retime: Rc<dyn Fn()> = {
+        let intents = Rc::clone(&view.intents);
+        Rc::new(move || {
+            if let Some(room) = room.get_untracked() {
+                intents.send(Request::ChatPinSetDuration {
+                    channel: room.channel,
+                    duration_secs: Some(900),
+                });
+            }
+        })
+    };
+    let hide: Rc<dyn Fn()> = {
+        let wall = wall.clone();
+        Rc::new(move || {
+            if let Some(pinned) = pinned.get_untracked() {
+                wall.hidden_pin.set(Some(pinned.message.id));
+            }
+        })
+    };
+
+    view! {
+        column(class = "chat-pin-card") {
+            row(class = "pin-head") {
+                text(class = "pin-label") {"Pinned"}
+                text(class = "pin-by") {{move || pinned.get().map_or_else(String::new, |pinned| {
+                    format!("by {}", pinned.pinned_by_display_name)
+                })}}
+                spacer()
+                if move || can_pin.get() {
+                    control(
+                        class = "pin-btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Unpin",
+                        on:click = {
+                            let unpin = Rc::clone(&unpin);
+                            move |_: &mut EventCx<'_, events::Click>| unpin()
+                        }
+                    ) {"Unpin"}
+                    control(
+                        class = "pin-btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Pin for 15 minutes",
+                        on:click = {
+                            let retime = Rc::clone(&retime);
+                            move |_: &mut EventCx<'_, events::Click>| retime()
+                        }
+                    ) {"15m"}
+                }
+                control(
+                    class = "pin-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Hide pinned message",
+                    on:click = {
+                        let hide = Rc::clone(&hide);
+                        move |_: &mut EventCx<'_, events::Click>| hide()
+                    }
+                ) {"Hide"}
+            }
+            row(class = "pin-body") {
+                text(class = "pin-sender") {{move || pinned.get().map_or_else(String::new, |pinned| {
+                    pinned.message.sender.display_name.clone()
+                })}}
+                ChatSegments(segments = segments, images = images)
+            }
+            if move || pinned.get().is_some_and(|pinned| pinned.ends_at_ms.is_some()) {
+                text(class = "pin-expiry") {{move || pinned.get().and_then(|pinned| pinned.ends_at_ms).map_or_else(String::new, |ends| {
+                    format!("until {}", fmt_clock(ends))
+                })}}
+            }
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatPredictionCard(
+    state: UiState,
+    view: ViewState,
+    room: Signal<Option<ChatRoomView>, LocalStorage>,
+) -> impl IntoView {
+    let prediction = Signal::derive_local(move || room.get().and_then(|room| room.prediction));
+    let body_state = state.clone();
+    let body_view = view.clone();
+
+    view! {
+        if move || prediction.get().is_some() {
+            ChatPredictionCardBody(state = body_state.clone(), view = body_view.clone(), room = room)
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatPredictionCardBody(
+    state: UiState,
+    view: ViewState,
+    room: Signal<Option<ChatRoomView>, LocalStorage>,
+) -> impl IntoView {
+    let wall = view.wall.clone();
+    let bet_outcome_sig = wall.bet_outcome;
+    let prediction = Signal::derive_local(move || room.get().and_then(|room| room.prediction));
+    let outcome_ids = Signal::derive_local({
+        move || {
+            prediction.get().map_or_else(Vec::new, |prediction| {
+                prediction
+                    .outcomes
+                    .iter()
+                    .map(|outcome| outcome.id.clone())
+                    .collect()
+            })
+        }
+    });
+    let row_view = view.clone();
+    let bet_state = state.clone();
+    let bet_view = view.clone();
+
+    view! {
+        column(class = "chat-card chat-prediction") {
+            row(class = "card-head") {
+                text(class = "card-title") {{move || prediction.get().map_or_else(String::new, |prediction| prediction.title)}}
+                spacer()
+                text(class = "card-status") {{move || prediction.get().map_or_else(String::new, |prediction| {
+                    use siphon_shared::riffle::PredictionStatus;
+                    match prediction.status {
+                        PredictionStatus::Active => prediction.locks_at_ms.map_or_else(|| "Live".to_owned(), |locks| {
+                            let remaining = locks - i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())).unwrap_or(0);
+                            if remaining > 0 {
+                                format!("locks in {}", format_duration_ms(u64::try_from(remaining).unwrap_or(0)))
+                            } else {
+                                "locking…".to_owned()
+                            }
+                        }),
+                        PredictionStatus::Locked => "Locked".to_owned(),
+                        PredictionStatus::ResolvePending => "Resolving…".to_owned(),
+                        PredictionStatus::Resolved => "Resolved".to_owned(),
+                        PredictionStatus::CancelPending => "Cancelling…".to_owned(),
+                        PredictionStatus::Canceled => "Cancelled".to_owned(),
+                    }
+                })}}
+            }
+            for outcome_id in move || outcome_ids.get(), key = |id: &String| id.clone() {
+                ChatOutcomeRow(
+                    view = row_view.clone(),
+                    room = room,
+                    outcome_id = outcome_id.clone()
+                )
+            }
+            if move || prediction.get().is_some_and(|prediction| prediction.your_bet.is_some()) {
+                text(class = "your-bet") {{move || {
+                    let Some(prediction) = prediction.get() else {
+                        return String::new();
+                    };
+                    let Some(bet) = &prediction.your_bet else {
+                        return String::new();
+                    };
+                    let title = prediction.outcomes.iter().find(|outcome| outcome.id == bet.outcome_id).map_or_else(|| "?".to_owned(), |outcome| outcome.title.clone());
+                    let outcome_text = match (&bet.result, bet.points_won) {
+                        (Some(result), Some(won)) => format!(" · {result} {won}"),
+                        (Some(result), None) => format!(" · {result}"),
+                        (None, _) => String::new(),
+                    };
+                    format!("Your pick: {title} · {} pts{outcome_text}", bet.points)
+                }}}
+            }
+            if move || bet_outcome_sig.get().is_some() {
+                ChatBetForm(state = bet_state.clone(), view = bet_view.clone(), room = room)
+            }
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatBetForm(
+    state: UiState,
+    view: ViewState,
+    room: Signal<Option<ChatRoomView>, LocalStorage>,
+) -> impl IntoView {
+    let wall = view.wall.clone();
+    let intents = Rc::clone(&view.intents);
+    let balance = state.points_balance;
+    let bet_amount_sig = wall.bet_amount;
+    let place: Rc<dyn Fn()> = {
+        let wall = wall.clone();
+        let intents = Rc::clone(&intents);
+        Rc::new(move || {
+            let Some((prediction_id, outcome_id)) = wall.bet_outcome.get_untracked() else {
+                return;
+            };
+            let Some(room) = room.get_untracked() else {
+                return;
+            };
+            let Ok(points) = wall.bet_amount.get_untracked().trim().parse::<u64>() else {
+                return;
+            };
+            intents.send(Request::PredictionPlaceBet {
+                channel: room.channel,
+                prediction_id,
+                outcome_id,
+                points,
+            });
+            wall.bet_outcome.set(None);
+            wall.bet_amount.set(String::new());
+        })
+    };
+
+    view! {
+        row(class = "bet-form") {
+            Input(
+                value = bet_amount_sig,
+                placeholder = "Points",
+                class = "bet-amount"
+            )
+            for amount in move || ["10", "100", "1000"].into_iter().collect::<Vec<_>>(), key = |amount: &&str| *amount {
+                control(
+                    class = "pin-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || format!("Bet {amount} points"),
+                    on:click = {
+                        let wall = wall.clone();
+                        let amount = (*amount).to_owned();
+                        move |_: &mut EventCx<'_, events::Click>| wall.bet_amount.set(amount.clone())
+                    }
+                ) {{(*amount).to_owned()}}
+            }
+            control(
+                class = "chat-send",
+                tabindex = Focus::Sequential,
+                a11y:label = "Place bet",
+                on:click = {
+                    let place = Rc::clone(&place);
+                    move |_: &mut EventCx<'_, events::Click>| place()
+                }
+            ) {"Bet"}
+            text(class = "bet-balance") {{move || balance.get().map_or_else(String::new, |balance| format!("of {balance}"))}}
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatOutcomeRow(
+    view: ViewState,
+    room: Signal<Option<ChatRoomView>, LocalStorage>,
+    outcome_id: String,
+) -> impl IntoView {
+    let wall = view.wall.clone();
+    let outcome = Signal::derive_local({
+        let outcome_id = outcome_id.clone();
+        move || {
+            room.get()
+                .and_then(|room| room.prediction)
+                .and_then(|prediction| {
+                    prediction
+                        .outcomes
+                        .into_iter()
+                        .find(|outcome| outcome.id == outcome_id)
+                })
+        }
+    });
+    let totals = Signal::derive_local({
+        let outcome_id = outcome_id.clone();
+        move || {
+            let prediction = room.get().and_then(|room| room.prediction)?;
+            let total: u64 = prediction
+                .outcomes
+                .iter()
+                .map(|outcome| outcome.points)
+                .sum();
+            let outcome = prediction
+                .outcomes
+                .iter()
+                .find(|outcome| outcome.id == outcome_id)?;
+            let pct = outcome
+                .points
+                .checked_mul(100)
+                .and_then(|scaled| scaled.checked_div(total))
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            Some((outcome.points, outcome.users, pct))
+        }
+    });
+    let picked = Signal::derive_local({
+        let outcome_id = outcome_id.clone();
+        move || {
+            room.get()
+                .and_then(|room| room.prediction)
+                .and_then(|prediction| prediction.your_bet)
+                .is_some_and(|bet| bet.outcome_id == outcome_id)
+        }
+    });
+    let pick = {
+        let wall = wall.clone();
+        let outcome_id = outcome_id.clone();
+        move |_: &mut EventCx<'_, events::Click>| {
+            use siphon_shared::riffle::PredictionStatus;
+            if let Some(prediction) = room.get_untracked().and_then(|room| room.prediction)
+                && prediction.status == PredictionStatus::Active
+            {
+                wall.bet_outcome
+                    .set(Some((prediction.id, outcome_id.clone())));
+            }
+        }
+    };
+
+    view! {
+        column(
+            class = "chat-outcome",
+            class:winner = move || {
+                room.get().and_then(|room| room.prediction).is_some_and(|prediction| {
+                    prediction.winning_outcome_id.as_deref() == Some(outcome_id.as_str())
+                })
+            }
+        ) {
+            row(class = "outcome-head") {
+                control(
+                    class = "outcome-btn",
+                    class:picked = move || picked.get(),
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || outcome.get().map_or_else(String::new, |outcome| outcome.title),
+                    on:click = pick
+                ) {
+                    text {{move || outcome.get().map_or_else(String::new, |outcome| outcome.title)}}
+                }
+                spacer()
+                text(class = "outcome-stats") {{move || totals.get().map_or_else(String::new, |(points, users, pct)| {
+                    format!("{points} pts · {users} · {pct}%")
+                })}}
+            }
+            box(class = "outcome-track") {
+                box(
+                    class = "outcome-fill",
+                    style:width = move || Some(format!("{}%", totals.get().map_or(0, |totals| totals.2)))
+                ) {}
+            }
+            if move || outcome.get().is_some_and(|outcome| !outcome.top_predictors.is_empty()) {
+                text(class = "outcome-top") {{move || outcome.get().and_then(|outcome| outcome.top_predictors.first().map(|top| {
+                    format!("top: {} · {}", top.display_name, top.points)
+                })).unwrap_or_default()}}
+            }
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatPollRow(
+    poll: Signal<Option<siphon_shared::riffle::PollView>, LocalStorage>,
+    choice_id: String,
+) -> impl IntoView {
+    let choice = Signal::derive_local({
+        let choice_id = choice_id.clone();
+        move || {
+            poll.get().and_then(|poll| {
+                poll.choices
+                    .into_iter()
+                    .find(|choice| choice.id == choice_id)
+            })
+        }
+    });
+    let pct = Signal::derive_local({
+        let choice_id = choice_id.clone();
+        move || {
+            let poll = poll.get()?;
+            let choice = poll.choices.iter().find(|choice| choice.id == choice_id)?;
+            choice
+                .votes_total
+                .checked_mul(100)
+                .and_then(|scaled| scaled.checked_div(poll.total_votes))
+                .and_then(|n| u32::try_from(n).ok())
+                .or(Some(0))
+        }
+    });
+
+    view! {
+        column(class = "chat-outcome") {
+            row(class = "outcome-head") {
+                text {{move || choice.get().map_or_else(String::new, |choice| choice.title)}}
+                spacer()
+                text(class = "outcome-stats") {{move || choice.get().map_or_else(String::new, |choice| {
+                    format!("{} votes", choice.votes_total)
+                })}}
+            }
+            box(class = "outcome-track") {
+                box(
+                    class = "outcome-fill",
+                    style:width = move || Some(format!("{}%", pct.get().unwrap_or(0)))
+                ) {}
+            }
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatThreadPanel(
+    state: UiState,
+    view: ViewState,
+    room: Signal<Option<ChatRoomView>, LocalStorage>,
+) -> impl IntoView {
+    let open_thread_sig = view.wall.open_thread;
+    let body_state = state.clone();
+    let body_view = view.clone();
+
+    view! {
+        if move || open_thread_sig.get().is_some() {
+            ChatThreadPanelBody(state = body_state.clone(), view = body_view.clone(), room = room)
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatThreadPanelBody(
+    state: UiState,
+    view: ViewState,
+    room: Signal<Option<ChatRoomView>, LocalStorage>,
+) -> impl IntoView {
+    let wall = view.wall.clone();
+    let account_id = Signal::derive_local({
+        let auth = state.auth;
+        move || auth.with(|auth| auth.account.as_ref().map(|account| account.user_id))
+    });
+    let account_login = Signal::derive_local({
+        let auth = state.auth;
+        move || auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
+    });
+    let show_ts = Signal::derive_local({
+        let settings = state.settings;
+        move || settings.with(|settings| settings.chat.show_timestamps)
+    });
+    let images = state.emote_images;
+    let items = Signal::derive_local({
+        let wall = wall.clone();
+        move || {
+            let Some(thread_root_id) = wall.open_thread.get() else {
+                return Vec::new();
+            };
+            let Some(room) = room.get() else {
+                return Vec::new();
+            };
+            chat_row_items(&room, account_login.get().as_deref(), account_id.get())
+                .into_iter()
+                .filter(|item| {
+                    item.msg.id == thread_root_id
+                        || item.msg.reply.as_ref().is_some_and(|reply| {
+                            reply.parent_id == thread_root_id
+                                || reply.thread_root_id.as_deref() == Some(thread_root_id.as_str())
+                        })
+                })
+                .collect()
+        }
+    });
+    let close: Rc<dyn Fn()> = {
+        let wall = wall.clone();
+        Rc::new(move || wall.open_thread.set(None))
+    };
+    let row_state = state.clone();
+    let row_view = view.clone();
+
+    view! {
+        column(class = "chat-thread") {
+            row(class = "thread-head") {
+                text(class = "card-title") {"Thread"}
+                spacer()
+                control(
+                    class = "pin-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Close thread",
+                    on:click = {
+                        let close = Rc::clone(&close);
+                        move |_: &mut EventCx<'_, events::Click>| close()
+                    }
+                ) {"Close"}
+            }
+            ScrollArea(class = "thread-scroll") {
+                column(class = "chat-msg-list") {
+                    for item in move || items.get(), key = |item: &ChatRowItem| item.key.clone() {
+                        ChatMessageRow(
+                            state = row_state.clone(),
+                            view = row_view.clone(),
+                            item = item.clone(),
+                            images = images,
+                            show_ts = show_ts
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A click handler shared into conditional blocks (the settings panel's
+/// `Rc<dyn Fn()>` pattern, with the event).
+type ClickHandler = Rc<dyn Fn(&mut EventCx<'_, events::Click>)>;
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatMessageRow(
+    state: UiState,
+    view: ViewState,
+    item: ChatRowItem,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    show_ts: Signal<bool, LocalStorage>,
+) -> impl IntoView {
+    let _ = state;
+    let wall = view.wall.clone();
+    let intents = Rc::clone(&view.intents);
+    let msg = item.msg.clone();
+    let deleted = msg.deleted;
+    let is_local = msg.id.starts_with("local:");
+    let kind_text = match &msg.kind {
+        ChatKind::Normal | ChatKind::Action => None,
+        ChatKind::Announcement => Some("Announcement".to_owned()),
+        ChatKind::Notice(id) => Some(id.clone()),
+    };
+    let is_action = msg.kind == ChatKind::Action;
+    let sender_name = msg.sender.display_name.clone();
+    let sender_color = msg.sender.color.map(|color| color.to_string());
+    let badges = msg.sender.badges.clone();
+    let segments = msg.segments.clone();
+    let segments_sig = Signal::derive_local(move || segments.clone());
+    let bits = msg.bits;
+    let sent = msg.sent_at_ms;
+    let source_login = msg
+        .source
+        .as_ref()
+        .map(|source| source.channel_login.clone());
+    let reply_text = msg.reply.as_ref().map(|reply| {
+        format!(
+            "Reply to {}: {}",
+            reply.sender_display_name,
+            truncate(&reply.body, 64)
+        )
+    });
+    let chips: Vec<(usize, String)> = badges
+        .iter()
+        .filter_map(|badge| badge_chip(&badge.set).map(str::to_owned))
+        .enumerate()
+        .collect();
+    let reply_cond = reply_text.clone();
+    let kind_cond = kind_text.clone();
+    let source_cond = source_login.clone();
+    let source_text = source_login.map_or_else(String::new, |source| format!("({source})"));
+    let thread_root = msg
+        .reply
+        .as_ref()
+        .and_then(|reply| reply.thread_root_id.clone())
+        .unwrap_or_else(|| msg.id.clone());
+    let reply_click: ClickHandler = {
+        let wall = wall.clone();
+        let msg = msg.clone();
+        Rc::new(move |_: &mut EventCx<'_, events::Click>| {
+            wall.reply_draft.set(Some(ChatReplyDraft {
+                parent_id: msg.id.clone(),
+                sender_display_name: msg.sender.display_name.clone(),
+                body: msg.text.clone(),
+            }));
+        })
+    };
+    let thread_click: ClickHandler = {
+        let wall = wall.clone();
+        let thread_root = thread_root.clone();
+        Rc::new(move |_: &mut EventCx<'_, events::Click>| {
+            wall.open_thread.set(Some(thread_root.clone()));
+        })
+    };
+    let pin_click: ClickHandler = {
+        let intents = Rc::clone(&intents);
+        let msg = msg.clone();
+        Rc::new(move |_: &mut EventCx<'_, events::Click>| {
+            intents.send(Request::ChatPin {
+                channel: msg.channel,
+                message_id: msg.id.clone(),
+                duration_secs: None,
+            });
+        })
+    };
+    let unpin_click: ClickHandler = {
+        let intents = Rc::clone(&intents);
+        let channel = msg.channel;
+        Rc::new(move |_: &mut EventCx<'_, events::Click>| {
+            intents.send(Request::ChatUnpin { channel });
+        })
+    };
+
+    view! {
+        column(
+            class = "chat-msg",
+            class:deleted = move || deleted,
+            class:highlight = move || item.highlight,
+            class:action = move || is_action
+        ) {
+            if move || reply_cond.is_some() {
+                text(class = "chat-reply-quote") {{reply_text.as_ref().map_or_else(String::new, Clone::clone)}}
+            }
+            row(class = "chat-msg-line") {
+                if move || show_ts.get() {
+                    text(class = "chat-time") {{fmt_clock(sent)}}
+                }
+                if move || kind_cond.is_some() {
+                    text(class = "chat-kind") {{kind_text.as_ref().map_or_else(String::new, Clone::clone)}}
+                }
+                for chip in move || chips.clone(), key = |chip: &(usize, String)| chip.0 {
+                    text(class = "chat-badge") {{chip.1.clone()}}
+                }
+                text(
+                    class = "chat-sender",
+                    style:color = move || sender_color.clone()
+                ) {{sender_name}}
+                if move || source_cond.is_some() {
+                    text(class = "chat-source") {{source_text.clone()}}
+                }
+                text(class = "chat-colon") {":"}
+                if move || deleted {
+                    text(class = "chat-deleted") {"message deleted"}
+                } else {
+                    ChatSegments(segments = segments_sig, images = images)
+                }
+                if move || bits.is_some() {
+                    text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
+                }
+            }
+            if move || !deleted && !is_local {
+                row(class = "chat-msg-actions") {
+                    control(
+                        class = "msg-action",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Reply",
+                        on:click = {
+                            let reply_click = Rc::clone(&reply_click);
+                            move |ev: &mut EventCx<'_, events::Click>| reply_click(ev)
+                        }
+                    ) {"Reply"}
+                    control(
+                        class = "msg-action",
+                        class:hidden = move || !item.has_thread,
+                        tabindex = Focus::Sequential,
+                        a11y:label = "View thread",
+                        on:click = {
+                            let thread_click = Rc::clone(&thread_click);
+                            move |ev: &mut EventCx<'_, events::Click>| thread_click(ev)
+                        }
+                    ) {"Thread"}
+                    control(
+                        class = "msg-action",
+                        class:hidden = move || !item.is_pinned,
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Unpin",
+                        on:click = {
+                            let unpin_click = Rc::clone(&unpin_click);
+                            move |ev: &mut EventCx<'_, events::Click>| unpin_click(ev)
+                        }
+                    ) {"Unpin"}
+                    control(
+                        class = "msg-action",
+                        class:hidden = move || item.is_pinned || !item.can_pin,
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Pin",
+                        on:click = {
+                            let pin_click = Rc::clone(&pin_click);
+                            move |ev: &mut EventCx<'_, events::Click>| pin_click(ev)
+                        }
+                    ) {"Pin"}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatSegments(
+    segments: Signal<Vec<ChatSegment>, LocalStorage>,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    view! {
+        row(class = "chat-segments") {
+            for item in move || segments.get().into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, ChatSegment)| item.0 {
+                ChatSegmentView(segment = item.1.clone(), images = images)
+            }
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatSegmentView(
+    segment: ChatSegment,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    view! {
+        { match segment {
+            ChatSegment::Text(text) => view! { box(class = "chat-seg") { text {{text}} } },
+            ChatSegment::Mention { display_name, .. } => view! {
+                box(class = "chat-seg") {
+                    text(class = "chat-mention") {{format!("@{display_name}")}}
+                }
+            },
+            ChatSegment::Link { host } => view! {
+                box(class = "chat-seg") {
+                    text(class = "chat-link") {{host}}
+                }
+            },
+            ChatSegment::Emote { image, code, zero_width, .. } => view! {
+                box(class = "chat-seg") {
+                    image(
+                        class = "chat-emote",
+                        class:zw = move || zero_width,
+                        class:hidden = move || !images.with(|map| map.contains_key(&image)),
+                        src = move || images.with(|map| map.get(&image).cloned())
+                    )
+                    text(
+                        class = "chat-emote-fallback",
+                        class:hidden = move || images.with(|map| map.contains_key(&image))
+                    ) {{code}}
+                }
+            },
+        } }
     }
 }
 

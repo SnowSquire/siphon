@@ -2143,6 +2143,344 @@ pub const SHEET: &str = css!(
 .chat-send.disabled {
     opacity: 0.45;
 }
+.chat-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+.chat-msg-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.chat-msg {
+    display: flex;
+    flex-direction: column;
+    border-radius: 4px;
+    padding: 1px 2px;
+}
+.chat-msg.highlight {
+    background-color: oklch(0.42 0.09 80 / 0.35);
+}
+.chat-msg.deleted {
+    opacity: 0.45;
+}
+.chat-msg.action .chat-sender {
+    font-style: italic;
+}
+.chat-msg-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    font-size: 12.5px;
+    line-height: 1.35;
+}
+.chat-time {
+    color: var(--ink-3);
+    font-size: 10.5px;
+    margin-right: 2px;
+}
+.chat-kind {
+    color: var(--ink-3);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+.chat-badge {
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    color: var(--paper);
+    background-color: var(--ink-3);
+    border-radius: 3px;
+    padding: 1px 4px;
+}
+.chat-sender {
+    font-weight: 700;
+}
+.chat-source {
+    color: var(--ink-3);
+    font-size: 11px;
+}
+.chat-colon {
+    color: var(--ink-3);
+    margin-right: 2px;
+}
+.chat-segments {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1px;
+}
+.chat-seg {
+    display: inline-flex;
+    align-items: center;
+}
+.chat-emote {
+    width: 26px;
+    height: 26px;
+    object-fit: contain;
+    vertical-align: middle;
+}
+.chat-emote.zw {
+    margin-left: -26px;
+    opacity: 0.85;
+}
+.hidden {
+    display: none;
+}
+.chat-mention {
+    color: var(--ink);
+    font-weight: 700;
+}
+.chat-link {
+    color: var(--accent, var(--ink));
+    text-decoration: underline;
+}
+.chat-bits {
+    color: oklch(0.75 0.12 85);
+    font-weight: 700;
+    margin-left: 3px;
+}
+.chat-deleted {
+    color: var(--ink-3);
+    font-style: italic;
+}
+.chat-reply-quote {
+    color: var(--ink-3);
+    font-size: 11px;
+    border-left: 2px solid var(--line);
+    padding-left: 6px;
+    margin-bottom: 1px;
+}
+.chat-msg-actions {
+    display: flex;
+    gap: 4px;
+    margin-left: 2px;
+}
+.msg-action {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--ink-3);
+    border-radius: 4px;
+    padding: 1px 5px;
+    display: inline-flex;
+    align-items: center;
+}
+.msg-action:hover {
+    color: var(--ink);
+    background-color: var(--raised);
+}
+.chat-pin-card {
+    margin: 8px 12px 0;
+    padding: 8px 10px;
+    background-color: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: none;
+}
+.pin-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.pin-label {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+}
+.pin-by {
+    font-size: 11px;
+    color: var(--ink-2);
+}
+.pin-btn {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ink-2);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 2px 7px;
+    display: inline-flex;
+    align-items: center;
+}
+.pin-btn:hover {
+    color: var(--ink);
+    background-color: var(--dark-3);
+}
+.pin-body {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px;
+    font-size: 12.5px;
+}
+.pin-sender {
+    font-weight: 700;
+}
+.pin-expiry {
+    font-size: 10.5px;
+    color: var(--ink-3);
+}
+.chat-card {
+    margin: 8px 12px 0;
+    padding: 8px 10px;
+    background-color: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex: none;
+}
+.card-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.card-title {
+    font-size: 12.5px;
+    font-weight: 800;
+}
+.card-status {
+    font-size: 11px;
+    color: var(--ink-3);
+}
+.chat-outcome {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.chat-outcome.winner .outcome-btn {
+    outline: 1px solid oklch(0.75 0.12 85);
+}
+.outcome-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.outcome-btn {
+    font-size: 12.5px;
+    font-weight: 700;
+    border-radius: 5px;
+    padding: 2px 8px;
+    background-color: var(--dark-3);
+    display: inline-flex;
+    align-items: center;
+}
+.outcome-btn.picked {
+    outline: 1px solid var(--ink-2);
+}
+.outcome-stats {
+    font-size: 11px;
+    color: var(--ink-2);
+}
+.outcome-track {
+    height: 5px;
+    border-radius: 3px;
+    background-color: var(--dark-3);
+    overflow: hidden;
+}
+.outcome-fill {
+    height: 100%;
+    background-color: var(--ink-2);
+    border-radius: 3px;
+}
+.outcome-top {
+    font-size: 11px;
+    color: var(--ink-3);
+}
+.your-bet {
+    font-size: 12px;
+    font-weight: 700;
+}
+.bet-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.app .bet-amount {
+    width: 84px;
+    height: 32px;
+    background-color: var(--dark-3);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--ink);
+    padding: 4px 8px;
+    font-size: 12.5px;
+}
+.bet-balance {
+    font-size: 11px;
+    color: var(--ink-3);
+}
+.chat-thread {
+    margin: 8px 12px 0;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex: none;
+    max-height: 46%;
+}
+.thread-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.thread-scroll {
+    overflow-y: auto;
+    min-height: 0;
+}
+.chat-reply-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-top: 1px solid var(--line);
+    background-color: var(--raised);
+    flex: none;
+}
+.chat-reply-label {
+    font-size: 11.5px;
+    color: var(--ink-2);
+    flex: 1;
+    min-width: 0;
+}
+.chat-reply-clear {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+}
+.chat-notice {
+    padding: 4px 12px;
+    font-size: 11.5px;
+    color: oklch(0.72 0.13 35);
+    flex: none;
+}
+.unread-dot {
+    min-width: 16px;
+    height: 16px;
+    border-radius: 99px;
+    background-color: oklch(0.62 0.18 25);
+    color: var(--paper);
+    font-size: 9.5px;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 4px;
+}
 
 /* ============ Toasts ============ */
 .zui-toast.zui-toast {

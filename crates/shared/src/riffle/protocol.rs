@@ -1202,6 +1202,11 @@ pub struct ChatRoomView {
     pub channel: u64,
     pub status: ChatRoomStatus,
     pub room_state: RoomModes,
+    /// The signed-in account is a moderator here (`USERSTATE`): gates the
+    /// pin menu.
+    pub own_mod: bool,
+    /// The signed-in account is a VIP here (`USERSTATE`).
+    pub own_vip: bool,
     pub pinned: Option<PinnedChatView>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
@@ -1304,6 +1309,8 @@ pub enum Update {
         channel: u64,
         status: ChatRoomStatus,
         room_state: RoomModes,
+        own_mod: bool,
+        own_vip: bool,
     },
     /// A refused chat send (`NOTICE` `msg-id`): the composer's status line.
     /// Append-only, like a log line.
