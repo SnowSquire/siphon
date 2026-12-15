@@ -2104,13 +2104,15 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
     let hdr_value = Binding::controlled(
         Signal::derive_local({
             let display = Rc::clone(&display);
-            move || hdr_label(display.get().hdr).to_owned()
+            move || display.get().hdr.label().to_owned()
         }),
         {
             let display = Rc::clone(&display);
             move |label: String| {
-                let current = display.present();
-                display.set(hdr_from_label(&label), current.tearing);
+                if let Some(mode) = HdrMode::from_label(&label) {
+                    let current = display.present();
+                    display.set(mode, current.tearing);
+                }
             }
         },
     );
@@ -2119,9 +2121,11 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             settings.with(|settings| settings.preferred_quality.label().to_owned())
         }),
         move |label: String| {
-            crate::settings::update(settings, |settings| {
-                settings.preferred_quality = preferred_quality_from_label(&label);
-            });
+            if let Some(quality) = PreferredQuality::from_label(&label) {
+                crate::settings::update(settings, |settings| {
+                    settings.preferred_quality = quality;
+                });
+            }
         },
     );
     let vrr = Binding::controlled(
@@ -2326,11 +2330,9 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 text(class = "s-sub") {"Default for Record once; a typed quality overrides it."}
                             }
                             NativeSelect(value = preferred_quality, class = "setting-select", a11y:label = "Preferred quality") {
-                                NativeSelectOption(value = "Source") {"Source"}
-                                NativeSelectOption(value = "1440p") {"1440p"}
-                                NativeSelectOption(value = "1080p") {"1080p"}
-                                NativeSelectOption(value = "720p") {"720p"}
-                                NativeSelectOption(value = "480p") {"480p"}
+                                for option in move || PreferredQuality::OPTIONS.to_vec(), key = |option: &(PreferredQuality, &'static str)| option.1 {
+                                    NativeSelectOption(value = option.1) {{option.1}}
+                                }
                             }
                         }
                         row(class = "setting-row") {
@@ -2338,9 +2340,9 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 text(class = "s-label__name") {"HDR"}
                             }
                             NativeSelect(value = hdr_value, class = "setting-select", a11y:label = "HDR") {
-                                NativeSelectOption(value = "Off") {"Off"}
-                                NativeSelectOption(value = "Auto") {"Auto"}
-                                NativeSelectOption(value = "On") {"On"}
+                                for option in move || HdrMode::OPTIONS.to_vec(), key = |option: &(HdrMode, &'static str)| option.1 {
+                                    NativeSelectOption(value = option.1) {{option.1}}
+                                }
                             }
                         }
                         row(class = "setting-row last") {
@@ -3719,22 +3721,6 @@ fn rgb_hue(rgb: u32) -> f32 {
     if hue < 0.0 { hue + 360.0 } else { hue }
 }
 
-const fn hdr_label(mode: HdrMode) -> &'static str {
-    match mode {
-        HdrMode::Off => "Off",
-        HdrMode::Auto => "Auto",
-        HdrMode::On => "On",
-    }
-}
-
-const fn hdr_from_label(label: &str) -> HdrMode {
-    match label.as_bytes() {
-        b"Off" => HdrMode::Off,
-        b"On" => HdrMode::On,
-        _ => HdrMode::Auto,
-    }
-}
-
 /// Comma-grouped points balance: `12,340`.
 fn format_balance(amount: u64) -> String {
     let digits = amount.to_string();
@@ -3746,16 +3732,6 @@ fn format_balance(amount: u64) -> String {
         out.push(digit);
     }
     out
-}
-
-const fn preferred_quality_from_label(label: &str) -> PreferredQuality {
-    match label.as_bytes() {
-        b"1440p" => PreferredQuality::P1440,
-        b"1080p" => PreferredQuality::P1080,
-        b"720p" => PreferredQuality::P720,
-        b"480p" => PreferredQuality::P480,
-        _ => PreferredQuality::Source,
-    }
 }
 
 const fn is_recorded(pipeline: &PipelineView) -> bool {

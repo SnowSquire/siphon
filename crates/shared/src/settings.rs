@@ -41,6 +41,33 @@ pub enum HdrMode {
     On,
 }
 
+impl HdrMode {
+    /// Every mode with the label the settings select shows, in display
+    /// order: the one table `label` and `from_label` both read.
+    pub const OPTIONS: [(Self, &'static str); 3] =
+        [(Self::Off, "Off"), (Self::Auto, "Auto"), (Self::On, "On")];
+
+    /// The label the settings select shows.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Auto => "Auto",
+            Self::On => "On",
+        }
+    }
+
+    /// The mode a select label names, or `None` for a label this build
+    /// never offered (never a silent fallback to a default).
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::OPTIONS
+            .iter()
+            .find(|(_, text)| *text == label)
+            .map(|(mode, _)| *mode)
+    }
+}
+
 /// The recording/watch quality this client asks for by default.
 ///
 /// A human-facing height, not a Twitch variant id: `Source` asks for no
@@ -61,6 +88,16 @@ pub enum PreferredQuality {
 }
 
 impl PreferredQuality {
+    /// Every quality with the label the settings select shows, in display
+    /// order: the one table `label` and `from_label` both read.
+    pub const OPTIONS: [(Self, &'static str); 5] = [
+        (Self::Source, "Source"),
+        (Self::P1440, "1440p"),
+        (Self::P1080, "1080p"),
+        (Self::P720, "720p"),
+        (Self::P480, "480p"),
+    ];
+
     /// The label the settings select shows.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -71,6 +108,16 @@ impl PreferredQuality {
             Self::P720 => "720p",
             Self::P480 => "480p",
         }
+    }
+
+    /// The quality a select label names, or `None` for a label this build
+    /// never offered (never a silent fallback to a default).
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::OPTIONS
+            .iter()
+            .find(|(_, text)| *text == label)
+            .map(|(quality, _)| *quality)
     }
 
     /// The height cap in pixels, or `None` for source.
@@ -466,6 +513,20 @@ pub fn save(app_id: &str, settings: &ClientSettings) -> Result<(), store::StoreE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_labels_round_trip_through_their_tables() {
+        for (mode, label) in HdrMode::OPTIONS {
+            assert_eq!(mode.label(), label);
+            assert_eq!(HdrMode::from_label(label), Some(mode));
+        }
+        assert_eq!(HdrMode::from_label("hdr"), None);
+        for (quality, label) in PreferredQuality::OPTIONS {
+            assert_eq!(quality.label(), label);
+            assert_eq!(PreferredQuality::from_label(label), Some(quality));
+        }
+        assert_eq!(PreferredQuality::from_label("2160p"), None);
+    }
 
     #[test]
     fn a_file_without_the_newer_fields_keeps_the_defaults() {
