@@ -3,6 +3,7 @@ members = [
   "crates/daemon",
   "crates/libplacebo-sys",
   "crates/shared",
+  "crates/syncprobe",
   "crates/ui",
 ]
 resolver = "2"
@@ -92,4 +93,9 @@ opt-level = 3
 
 # The renderer wrapper is small, but it owns the per-resize swapchain work.
 [profile.dev.package.siphon-ui]
+opt-level = 3
+
+# The syncprobe tests run FFTs over minutes of synthetic audio; unoptimized
+# CI/test builds would spend minutes in the butterfly loops.
+[profile.dev.package.syncprobe]
 opt-level = 3

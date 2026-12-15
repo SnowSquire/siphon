@@ -1,0 +1,21 @@
+#:schema https://www.schemastore.org/cargo.json
+
+[package]
+name = "syncprobe"
+version.workspace = true
+edition = "2024"
+description = "Audio cross-correlation sync probe: capture Twitch DVR audio/video, align feeds by PDT + GCC-PHAT"
+authors = ["Ozeniken"]
+license.workspace = true
+
+[[bin]]
+name = "syncprobe"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.6", features = ["derive"] }
+serde = { workspace = true }
+sonic-rs = { workspace = true }
+
+[lints]
+workspace = true

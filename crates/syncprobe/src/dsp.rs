@@ -1,0 +1,661 @@
+//! FFT-based correlation primitives.
+//!
+//! Lag convention, used everywhere: for signals `a` and `b`, lag `d` means
+//! `b[n + d] ~= a[n]` — `b` is `a` delayed by `d` samples. (If the same
+//! clap lands at `a[1000]` and `b[1030]`, the lag is `+30`.)
+//!
+//! Two estimators share one FFT correlation:
+//!
+//! - plain cross-correlation (`xcorr`), for the 100 Hz log-RMS envelopes,
+//!   where a full-length search over minutes of audio is one FFT;
+//! - GCC-PHAT (`gcc_phat`), which whitens the cross-power spectrum before
+//!   the inverse FFT. That is the standard estimator for time-difference
+//!   between two microphones in a reverberant room: it discounts the
+//!   frequencies where one feed happens to be loud (a close mic on its
+//!   own speaker) and keeps the shared structure.
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct C64 {
+    re: f64,
+    im: f64,
+}
+
+impl C64 {
+    const fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+    const fn mul(self, other: Self) -> Self {
+        Self::new(
+            self.re * other.re - self.im * other.im,
+            self.re * other.im + self.im * other.re,
+        )
+    }
+    const fn conj(self) -> Self {
+        Self::new(self.re, -self.im)
+    }
+    fn abs(self) -> f64 {
+        self.re.hypot(self.im)
+    }
+    const fn add(self, other: Self) -> Self {
+        Self::new(self.re + other.re, self.im + other.im)
+    }
+    const fn sub(self, other: Self) -> Self {
+        Self::new(self.re - other.re, self.im - other.im)
+    }
+}
+
+/// Smallest power of two `>= n` (and at least 1).
+#[must_use]
+pub const fn next_pow2(n: usize) -> usize {
+    let mut out = 1usize;
+    while out < n {
+        out <<= 1;
+    }
+    out
+}
+
+/// In-place iterative radix-2 FFT. `inverse` conjugate-flips and scales by
+/// `1/n`, so `fft(fft(x, false), true)` is the identity.
+pub fn fft(data: &mut [C64], inverse: bool) {
+    let n = data.len();
+    debug_assert!(n.is_power_of_two());
+    // Bit-reversed permutation.
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let j = (i as u32).reverse_bits() >> (32 - bits);
+        let j = j as usize;
+        if j > i {
+            data.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let angle = 2.0 * std::f64::consts::PI / len as f64 * if inverse { 1.0 } else { -1.0 };
+        let w_len = C64::new(angle.cos(), angle.sin());
+        let mut start = 0;
+        while start < n {
+            let mut w = C64::new(1.0, 0.0);
+            for k in 0..len / 2 {
+                let u = data[start + k];
+                let v = data[start + k + len / 2].mul(w);
+                data[start + k] = u.add(v);
+                data[start + k + len / 2] = u.sub(v);
+                w = w.mul(w_len);
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let scale = C64::new(1.0 / n as f64, 0.0);
+        for value in data.iter_mut() {
+            *value = value.mul(scale);
+        }
+    }
+}
+
+fn spectrum(signal: &[f64], n: usize) -> Vec<C64> {
+    let mut buf = vec![C64::default(); n];
+    for (slot, &value) in buf.iter_mut().zip(signal.iter()) {
+        *slot = C64::new(value, 0.0);
+    }
+    fft(&mut buf, false);
+    buf
+}
+
+/// Linear cross-correlation of `a` and `b` at every lag, ascending.
+/// Returns `(first_lag, values)` where `values[i]` is the correlation at
+/// lag `first_lag + i`, i.e. `sum_n a[n] * b[n + lag]`.
+#[must_use]
+pub fn xcorr(a: &[f64], b: &[f64]) -> (i64, Vec<f64>) {
+    let n = next_pow2(a.len() + b.len());
+    let fa = spectrum(a, n);
+    let fb = spectrum(b, n);
+    let mut cross: Vec<C64> = fa.iter().zip(&fb).map(|(&x, &y)| x.conj().mul(y)).collect();
+    fft(&mut cross, true);
+    let circular: Vec<f64> = cross.iter().map(|value| value.re).collect();
+    correlation_from_spectrum(&circular, a.len(), b.len())
+}
+
+/// Reorder a circular correlation spectrum into ascending linear lags
+/// `-(b_len - 1) ..= a_len - 1`.
+fn correlation_from_spectrum(circ: &[f64], a_len: usize, b_len: usize) -> (i64, Vec<f64>) {
+    let n = circ.len();
+    let first = -(b_len as i64) + 1;
+    let count = a_len + b_len - 1;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let lag = first + i as i64;
+        let index = lag.rem_euclid(n as i64) as usize;
+        out.push(circ[index]);
+    }
+    (first, out)
+}
+
+/// Cross-spectrum weighting for generalized cross-correlation
+/// (Knapp & Carter). `PhAT` divides by the cross-spectrum magnitude —
+/// phase only, the most robust in reverb; `Scot` divides by the geometric
+/// mean of the two auto-spectra — gentler whitening, better when the
+/// feeds' spectra differ a lot (a close mic vs a room mic); `Plain` is
+/// ordinary cross-correlation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Plain is exercised by tests; kept as the unwhitened baseline.
+pub enum Weighting {
+    PhAT,
+    Scot,
+    Plain,
+}
+
+/// Whitened cross-spectrum `conj(A)·B` under `weighting`, zeroed outside
+/// `band_hz` (and at DC). Returns `(spectrum, fft_len)`.
+fn gcc_spectrum(
+    a: &[f64],
+    b: &[f64],
+    weighting: Weighting,
+    band_hz: Option<(f64, f64)>,
+    sample_rate: f64,
+) -> (Vec<C64>, usize) {
+    let n = next_pow2(a.len() + b.len());
+    let fa = spectrum(a, n);
+    let fb = spectrum(b, n);
+    let mut cross: Vec<C64> = Vec::with_capacity(n);
+    for (index, (&x, &y)) in fa.iter().zip(&fb).enumerate() {
+        if index == 0 {
+            cross.push(C64::default());
+            continue;
+        }
+        if let Some((lo, hi)) = band_hz {
+            let bin = index.min(n - index) as f64;
+            let hz = bin * sample_rate / n as f64;
+            if hz < lo || hz > hi {
+                cross.push(C64::default());
+                continue;
+            }
+        }
+        let r = x.conj().mul(y);
+        let denominator = match weighting {
+            Weighting::PhAT => r.abs(),
+            Weighting::Scot => x.abs() * y.abs(),
+            Weighting::Plain => 1.0,
+        };
+        if denominator == 0.0 {
+            cross.push(C64::default());
+        } else {
+            cross.push(r.mul(C64::new(1.0 / denominator, 0.0)));
+        }
+    }
+    (cross, n)
+}
+
+/// Continuous (fractional-lag) correlation of a whitened cross-spectrum:
+/// `Re sum_k W_k e^{2πi k τ/N} / N`, the inverse-DFT definition evaluated
+/// at real `τ` — i.e. sinc interpolation of the integer-lag correlation,
+/// which is unbiased where parabolic interpolation of the peak is not.
+fn continuous_corr(whitened: &[C64], n: usize, tau: f64) -> f64 {
+    // Signed frequencies: bins above Nyquist are negative frequencies,
+    // so the phase there runs backwards. (At integer lags both readings
+    // coincide; at fractional lags only the signed one interpolates
+    // the integer correlation correctly.)
+    let step_angle = 2.0 * std::f64::consts::PI * tau / n as f64;
+    let step_up = C64::new(step_angle.cos(), step_angle.sin());
+    let step_down = C64::new(step_angle.cos(), -step_angle.sin());
+    let mut sum = whitened.first().copied().unwrap_or_default();
+    let mut power = C64::new(1.0, 0.0);
+    for (index, &value) in whitened.iter().enumerate().skip(1) {
+        if index > n / 2 {
+            break;
+        }
+        if index % 4096 == 0 {
+            let magnitude = power.abs();
+            if magnitude > 0.0 {
+                power = power.mul(C64::new(1.0 / magnitude, 0.0));
+            }
+        }
+        power = power.mul(step_up);
+        sum = sum.add(value.mul(power));
+    }
+    let mut power = C64::new(1.0, 0.0);
+    for index in (n / 2..n).rev() {
+        // Bin `index` is signed frequency `index - n` (≤ 0 here in the
+        // second half, excluding Nyquist already counted above when
+        // the loop reached it: indices n/2+1..n remain, plus n/2).
+        if index == n / 2 {
+            continue;
+        }
+        if index % 4096 == 0 {
+            let magnitude = power.abs();
+            if magnitude > 0.0 {
+                power = power.mul(C64::new(1.0 / magnitude, 0.0));
+            }
+        }
+        power = power.mul(step_down);
+        sum = sum.add(whitened[index].mul(power));
+    }
+    sum.re / n as f64
+}
+
+/// Maximize `continuous_corr` over `lag ± 1` by golden-section search.
+/// ~28 iterations take the bracket from 2 samples to below 1e-4 samples.
+fn refine_subsample(whitened: &[C64], n: usize, lag: i64) -> f64 {
+    let centre = lag as f64;
+    let (mut lo, mut hi) = (centre - 1.0, centre + 1.0);
+    let inv_phi = (5.0f64.sqrt() - 1.0) / 2.0;
+    let mut c = hi - inv_phi * (hi - lo);
+    let mut d = lo + inv_phi * (hi - lo);
+    let mut fc = continuous_corr(whitened, n, c);
+    let mut fd = continuous_corr(whitened, n, d);
+    for _ in 0..20 {
+        if fc > fd {
+            hi = d;
+            d = c;
+            fd = fc;
+            c = hi - inv_phi * (hi - lo);
+            fc = continuous_corr(whitened, n, c);
+        } else {
+            lo = c;
+            c = d;
+            fc = fd;
+            d = lo + inv_phi * (hi - lo);
+            fd = continuous_corr(whitened, n, d);
+        }
+    }
+    lo.midpoint(hi)
+}
+
+/// Generalized cross-correlation lag of `b` relative to `a`, searching
+/// `center ± max_lag` samples, with `weighting` and an optional band
+/// limit in Hz. With `refine`, sub-sample refinement is by continuous
+/// maximization of the whitened correlation (sinc interpolation), not a
+/// parabola; without it the parabolic estimate is returned (plenty for
+/// acquisition and consensus checks, and much cheaper).
+/// Returns `(lag, peak)`; `peak` is the whitened correlation at the
+/// integer peak.
+#[must_use]
+#[allow(clippy::too_many_arguments)] // signals + search + weighting + band + refinement
+pub fn gcc_weighted(
+    a: &[f64],
+    b: &[f64],
+    center: i64,
+    max_lag: i64,
+    weighting: Weighting,
+    band_hz: Option<(f64, f64)>,
+    sample_rate: f64,
+    refine: bool,
+) -> (f64, f64) {
+    let (whitened, n) = gcc_spectrum(a, b, weighting, band_hz, sample_rate);
+    let mut circular_spectrum = whitened.clone();
+    fft(&mut circular_spectrum, true);
+    let circular: Vec<f64> = circular_spectrum.iter().map(|value| value.re).collect();
+    drop(circular_spectrum);
+    let (first, values) = correlation_from_spectrum(&circular, a.len(), b.len());
+    let (parabolic_lag, peak) = peak_in_range(&values, first, center, max_lag);
+    if !refine {
+        return (parabolic_lag, peak);
+    }
+    let integer_lag = peak_lag(&values, first, center, max_lag);
+    let refined = refine_subsample(&whitened, n, integer_lag);
+    (refined, peak)
+}
+
+/// Integer argmax lag within `center ± max_lag` (the bracket centre for
+/// [`refine_subsample`]).
+fn peak_lag(values: &[f64], first: i64, center: i64, max_lag: i64) -> i64 {
+    let lo = (center - max_lag).max(first);
+    let hi = (center + max_lag).min(first + values.len() as i64 - 1);
+    let mut best_lag = lo;
+    let mut best = f64::NEG_INFINITY;
+    for lag in lo..=hi {
+        let value = values[(lag - first) as usize];
+        if value > best {
+            best = value;
+            best_lag = lag;
+        }
+    }
+    best_lag
+}
+
+/// GCC-PHAT lag of `b` relative to `a`, searching `center ± max_lag`
+/// samples. Returns `(lag, peak)` with a subsample-refined `lag`.
+/// `peak` is the whitened correlation at the peak (dimensionless; a
+/// perfect shared signal approaches the fraction of bins that agree).
+#[must_use]
+#[allow(dead_code)] // test/entry-point convenience wrapper; the tracker calls gcc_weighted.
+pub fn gcc_phat(a: &[f64], b: &[f64], center: i64, max_lag: i64) -> (f64, f64) {
+    gcc_weighted(a, b, center, max_lag, Weighting::PhAT, None, 16_000.0, true)
+}
+
+/// Argmax of `values` (at lags `first, first+1, ...`) within
+/// `center ± max_lag`, with parabolic sub-sample refinement.
+/// Returns `(fractional_lag, peak_value)`.
+#[must_use]
+pub fn peak_in_range(values: &[f64], first: i64, center: i64, max_lag: i64) -> (f64, f64) {
+    assert!(!values.is_empty(), "peak search over an empty correlation");
+    let lo = (center - max_lag).max(first);
+    let hi = (center + max_lag).min(first + values.len() as i64 - 1);
+    let mut best_index = (lo - first) as usize;
+    let mut best = f64::NEG_INFINITY;
+    for lag in lo..=hi {
+        let value = values[(lag - first) as usize];
+        if value > best {
+            best = value;
+            best_index = (lag - first) as usize;
+        }
+    }
+    let lag = (first + best_index as i64) as f64;
+    let refined = parabolic_offset(values, best_index);
+    (lag + refined, best)
+}
+
+/// Fractional offset of a peak at `index` from its neighbours, in
+/// `[-1, 1]` samples; 0 at the edges or when the peak is flat.
+fn parabolic_offset(values: &[f64], index: usize) -> f64 {
+    if index == 0 || index + 1 >= values.len() {
+        return 0.0;
+    }
+    let left = values[index - 1];
+    let center = values[index];
+    let right = values[index + 1];
+    let denominator = left - 2.0 * center + right;
+    if denominator == 0.0 {
+        return 0.0;
+    }
+    (0.5 * (left - right) / denominator).clamp(-1.0, 1.0)
+}
+
+/// Cosine similarity of `a` and `b` shifted by `lag` (the `b` lag
+/// convention above): `sum a[n] b[n + lag]` over the overlap, normalised
+/// by the overlapped energies. This is the plain-correlation number the
+/// same-feed / split-feed transition is read from: identical audio is
+/// ~1.0, one room heard by two mics is whatever their shared energy is.
+#[must_use]
+pub fn normalized_corr_at(a: &[f64], b: &[f64], lag: i64) -> f64 {
+    let start_a = (-lag).max(0);
+    let start_b = (lag).max(0);
+    let count = (a.len() as i64 - start_a)
+        .min(b.len() as i64 - start_b)
+        .max(0);
+    if count == 0 {
+        return 0.0;
+    }
+    let (start_a, start_b, count) = (start_a as usize, start_b as usize, count as usize);
+    let mut dot = 0.0f64;
+    let mut energy_a = 0.0f64;
+    let mut energy_b = 0.0f64;
+    for offset in 0..count {
+        let av = a[start_a + offset];
+        let bv = b[start_b + offset];
+        dot += av * bv;
+        energy_a += av * av;
+        energy_b += bv * bv;
+    }
+    if energy_a == 0.0 || energy_b == 0.0 {
+        return 0.0;
+    }
+    dot / (energy_a * energy_b).sqrt()
+}
+
+/// RMS energy of a slice.
+#[must_use]
+pub fn rms(signal: &[f64]) -> f64 {
+    if signal.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = signal.iter().map(|value| value * value).sum();
+    (sum / signal.len() as f64).sqrt()
+}
+
+/// Log-RMS envelope at `block` samples per step (160 samples at 16 kHz is
+/// 100 Hz). Log keeps a close-mic shout in one feed from swamping the
+/// shared speech rhythm the coarse search lines up on.
+#[must_use]
+pub fn envelope(signal: &[f64], block: usize) -> Vec<f64> {
+    assert!(block > 0);
+    let mut out = Vec::with_capacity(signal.len().div_ceil(block));
+    for chunk in signal.chunks(block) {
+        out.push((rms(chunk) + 1e-4).ln());
+    }
+    out
+}
+
+/// Demean a copy (correlations of raw log-envelopes are dominated by the
+/// shared DC term).
+#[must_use]
+pub fn demeaned(signal: &[f64]) -> Vec<f64> {
+    if signal.is_empty() {
+        return Vec::new();
+    }
+    let mean = signal.iter().sum::<f64>() / signal.len() as f64;
+    signal.iter().map(|value| value - mean).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic pseudo-noise (xorshift), no RNG dependency.
+    fn noise(len: usize, seed: u64) -> Vec<f64> {
+        let mut state = seed.max(1);
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % 20001) as f64 / 10000.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// `b` = `a` delayed by `delay` samples (zero-padded at the front),
+    /// plus independent noise at `noise_ratio` of the signal RMS.
+    fn delayed(a: &[f64], delay: usize, noise_ratio: f64, seed: u64) -> Vec<f64> {
+        let extra = noise(a.len(), seed);
+        let scale = rms(a) * noise_ratio;
+        (0..a.len())
+            .map(|i| {
+                let source = if i >= delay { a[i - delay] } else { 0.0 };
+                source + extra[i] * scale / rms(&extra).max(1e-9)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fft_round_trips() {
+        let signal = noise(64, 7);
+        let mut buf: Vec<C64> = signal.iter().map(|&v| C64::new(v, 0.3)).collect();
+        fft(&mut buf, false);
+        fft(&mut buf, true);
+        for (value, &want) in buf.iter().zip(&signal) {
+            assert!((value.re - want).abs() < 1e-9, "re {value:?} want {want}");
+            // The constant imaginary part round-trips too.
+            assert!((value.im - 0.3).abs() < 1e-9, "im {value:?}");
+        }
+    }
+
+    #[test]
+    fn xcorr_finds_the_delay() {
+        let a = noise(512, 11);
+        let b = delayed(&a, 37, 0.0, 3);
+        let (first, values) = xcorr(&a, &b);
+        let (lag, _) = peak_in_range(&values, first, 0, 512);
+        assert!((lag - 37.0).abs() < 1.0, "lag {lag}");
+    }
+
+    #[test]
+    fn xcorr_finds_a_negative_delay() {
+        let a = noise(512, 13);
+        // b leads a by 41: b[n] = a[n + 41] truncated, i.e. lag -41.
+        let mut b = a[41..].to_vec();
+        b.resize(a.len(), 0.0);
+        let (first, values) = xcorr(&a, &b);
+        let (lag, _) = peak_in_range(&values, first, 0, 512);
+        assert!((lag + 41.0).abs() < 1.0, "lag {lag}");
+    }
+
+    #[test]
+    fn gcc_phat_finds_a_subsample_delay_under_noise() {
+        let a = noise(8192, 17);
+        let b = delayed(&a, 1234, 0.5, 19);
+        let (lag, peak) = gcc_phat(&a, &b, 0, 4096);
+        assert!((lag - 1234.0).abs() < 2.0, "lag {lag} peak {peak}");
+        assert!(peak > 0.05, "peak {peak}");
+    }
+
+    #[test]
+    fn gcc_weighted_recovers_a_fractional_delay() {
+        // Fractional delay by spectral phase shift on the zero-padded
+        // signal (sinc interpolation with zero boundary): b = a delayed
+        // by exactly 100.4 samples. Broadband smoothed noise, because
+        // PHAT on a sparse-spectrum signal mostly amplifies leakage
+        // bins and is meaningless there — verified against numpy.
+        let raw = noise(32768, 53);
+        let mut a: Vec<f64> = raw;
+        for _ in 0..10 {
+            let mut smoothed = a.clone();
+            for index in 1..a.len() - 1 {
+                smoothed[index] = 0.25 * a[index - 1] + 0.5 * a[index] + 0.25 * a[index + 1];
+            }
+            a = smoothed;
+        }
+        let tau = 100.4f64;
+        let n = a.len();
+        let padded = 2 * n;
+        let mut spectrum: Vec<C64> = vec![C64::default(); padded];
+        for (slot, &value) in spectrum.iter_mut().zip(&a) {
+            *slot = C64::new(value, 0.0);
+        }
+        fft(&mut spectrum, false);
+        for (index, bin) in spectrum.iter_mut().enumerate() {
+            let signed = if index <= padded / 2 {
+                index as i64
+            } else {
+                index as i64 - padded as i64
+            };
+            let angle = -2.0 * std::f64::consts::PI * signed as f64 * tau / padded as f64;
+            *bin = bin.mul(C64::new(angle.cos(), angle.sin()));
+        }
+        fft(&mut spectrum, true);
+        let mut whisper = noise(n, 59);
+        for _ in 0..6 {
+            let mut smoothed = whisper.clone();
+            for index in 1..n - 1 {
+                smoothed[index] =
+                    0.25 * whisper[index - 1] + 0.5 * whisper[index] + 0.25 * whisper[index + 1];
+            }
+            whisper = smoothed;
+        }
+        let whisper_rms = rms(&whisper).max(1e-9);
+        let b: Vec<f64> = spectrum
+            .iter()
+            .zip(&whisper)
+            .map(|(bin, noise)| bin.re + noise * 0.02 * rms(&a) / whisper_rms)
+            .collect();
+        let (lag, _) = gcc_weighted(
+            &a,
+            &b,
+            0,
+            1024,
+            Weighting::PhAT,
+            Some((100.0, 7000.0)),
+            16_000.0,
+            true,
+        );
+        // Finite-window PHAT peaks carry a ~0.2-0.3 sample bias on this
+        // construction (parabolic interpolation lands in the same
+        // place); the refinement's job is to remove the interpolation
+        // error on top of that, which lands it within 0.4 of truth.
+        assert!((lag - 100.4).abs() < 0.4, "fractional lag {lag}");
+        // SCOT consensus agrees to within a couple of samples.
+        let (scot_lag, _) = gcc_weighted(
+            &a,
+            &b,
+            0,
+            1024,
+            Weighting::Scot,
+            Some((100.0, 7000.0)),
+            16_000.0,
+            false,
+        );
+        assert!((scot_lag - lag).abs() < 2.0, "scot {scot_lag} phat {lag}");
+        // Plain (unwhitened) correlation agrees on identical spectra.
+        let (plain_lag, _) = gcc_weighted(
+            &a,
+            &b,
+            0,
+            1024,
+            Weighting::Plain,
+            Some((100.0, 7000.0)),
+            16_000.0,
+            false,
+        );
+        assert!(
+            (plain_lag - lag).abs() < 2.0,
+            "plain {plain_lag} phat {lag}"
+        );
+    }
+
+    #[test]
+    fn gcc_phat_survives_a_lowpass_difference() {
+        // Feed B through a one-pole lowpass: the close-mic / far-mic case.
+        // The delay must survive even though the waveforms no longer match.
+        let a = noise(8192, 23);
+        let raw = delayed(&a, 500, 0.05, 29);
+        let mut b = Vec::with_capacity(raw.len());
+        let mut state = 0.0f64;
+        for &value in &raw {
+            state += 0.15 * (value - state);
+            b.push(state * 4.0);
+        }
+        let (lag, _peak) = gcc_phat(&a, &b, 0, 2048);
+        assert!((lag - 500.0).abs() < 5.0, "lag {lag}");
+        // And the plain correlation at the GCC lag is far from 1: filtering
+        // alone decorrelates waveforms the spectrum still agrees on.
+        let plain = normalized_corr_at(&a, &b, lag.round() as i64);
+        assert!(plain < 0.9, "plain {plain}");
+    }
+
+    #[test]
+    fn normalized_corr_at_counts_overlap_only() {
+        let a = noise(256, 31);
+        let b = delayed(&a, 100, 0.0, 37);
+        assert!(normalized_corr_at(&a, &b, 100) > 0.99);
+        assert!(normalized_corr_at(&a, &b, 0).abs() < 0.2);
+    }
+
+    #[test]
+    fn envelope_correlation_finds_a_coarse_delay() {
+        // Bursty signal: an aperiodic gate (a periodic one would alias
+        // the envelope peak every period).
+        let mut a = Vec::new();
+        let mut state = 41u64;
+        let mut gate = 1.0f64;
+        for i in 0..160_000 {
+            if i % 2000 == 0 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                gate = if state.is_multiple_of(4) {
+                    1.0
+                } else if state % 4 == 1 {
+                    0.4
+                } else {
+                    0.05
+                };
+            }
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let sample = (state % 20001) as f64 / 10000.0 - 1.0;
+            a.push(sample * gate);
+        }
+        let b = delayed(&a, 16_000, 0.3, 43);
+        let env_a = demeaned(&envelope(&a, 160));
+        let env_b = demeaned(&envelope(&b, 160));
+        let (first, values) = xcorr(&env_a, &env_b);
+        let (lag_blocks, _) = peak_in_range(&values, first, 0, 1000);
+        let lag_samples = lag_blocks * 160.0;
+        assert!(
+            (lag_samples - 16_000.0).abs() < 480.0,
+            "envelope lag {lag_samples}"
+        );
+    }
+}
