@@ -405,21 +405,28 @@ Providers (concrete structs, no trait — the established chat design):
   `static-cdn.jtvnw.net/emoticons/v2/{id}/static/light/2.0` (static format
   = first frame for animated emotes). Cheermotes (`bits` tag + `cheer100`
   tokens) render as text in v1.
-- **7TV**: `GET 7tv.io/v3/emote-sets/global` once;
-  `GET 7tv.io/v3/users/twitch/{channel_id}` for the channel (inline set or
-  `emote_set_id` → `GET /v3/emote-sets/{id}`). Images: CDN host files,
-  2x WebP. Live updates: EventAPI `wss://events.7tv.io/v3` subscribes
-  `emote_set.update` by `object_id` for each room's active channel set and
-  for every known personal set, and `entitlement.*` with
-  `{ctx:"channel",platform:"TWITCH",id:<channel>}` for personal entitlements
-  (`entitlement.create/delete` with `object.kind == "EMOTE_SET"`, `ref_id`
-  the set id, user connections the owners). An entitlement fetch pulls
-  `/v3/emote-sets/{id}` and keeps only `data.state` entries containing
-  `PERSONAL`; sets are merged per owning Twitch id (many-to-many, FIFO cap
-  128 sets) and only resolve codes in that owner's messages. Our own
-  account's personal ids are fetched once at login from
-  `/v3/users/twitch/{id}` (`user.emote_sets` with `flags & 4`). On any
-  dispatch refetch that set and republish the affected ring messages.
+- **7TV**: all REST reads use the current v4 GraphQL API
+  (`POST https://api.7tv.app/v4/gql`, no auth; the v3 REST API is
+  maintenance mode). `emoteSets.global` for the global set;
+  `users.userByConnection(platform:TWITCH, platformId:<twitch id>)
+  .style.activeEmoteSetId` for a channel; `emoteSets.emoteSet(id)` for a
+  set (all pages, normalized to `{id, emotes:[{name,url,animated,
+  zero_width}]}`, cached under `7tv4-*` keys). Images select the 2x static
+  WebP (falling back to 2x WebP / 1x / any WebP); zero-width is the OR of
+  `EmoteSetEmote.flags.zeroWidth` and `Emote.flags.defaultZeroWidth`;
+  the chat code is `alias` or `emote.defaultName`. Own personal set ids
+  come from `userByConnection.emoteSets[] {id kind}` filtered to
+  `kind == PERSONAL` (plus `personalEmoteSet`). Live updates stay on
+  EventAPI v3 (`wss://events.7tv.io/v3`) — it remains 7TV's live transport
+  and has no v4 equivalent: subscribe `emote_set.update` by `object_id`
+  for each room's active channel set and every known personal set, and
+  `entitlement.*` with `{ctx:"channel",platform:"TWITCH",id:<channel>}`
+  for personal entitlements (`entitlement.create/delete` with
+  `object.kind == "EMOTE_SET"`, `ref_id` the set id, user connections the
+  owners). Sets are merged per owning Twitch id (many-to-many, FIFO cap
+  256 sets) and only resolve codes in that owner's messages. On any
+  dispatch refetch that set through v4 GQL and republish the affected
+  ring messages.
 - **BTTV**: `GET api.betterttv.net/3/cached/emotes/global` and
   `…/cached/users/twitch/{id}` (channel + shared). Images
   `cdn.betterttv.net/emote/{id}/2x.webp` (animated) or `/static/2x.webp`.
@@ -483,7 +490,8 @@ unauthenticated):
 - User lookup by Twitch id, batched/aliased:
   `users { userByConnection(platform: TWITCH, platformId: "<id>") { style
   { activePaintId activePaint { id name data { ... } } } } }`.
-  `GET https://7tv.io/v3/users/twitch/<id>` still carries `style.paint_id`.
+  the legacy v3 user lookup also carries `style.paint_id`, but Siphon
+  reads cosmetics through v4 GQL only.
 - Rendering: gradient/image **clipped to the glyph mask** (CSS
   `background-clip: text` + transparent fill) with drop shadows; no
   dark/light variants; "animated" paints are image-backed. Chatterino7

@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_HIDDEN;
@@ -577,10 +578,52 @@ const SET_TTL_MS: i64 = 3_600_000;
 /// Byte cap on one provider set response (7TV sets run to megabytes).
 const SET_FETCH_LIMIT: usize = 8 * 1024 * 1024;
 
-/// `flags` bit marking a 7TV emote zero-width (stacks on the previous one).
-/// 256, measured on WIDEALERT (`01GD0BSJMG000FR6FMGA73Z2C6`, the canonical
-/// zero-width emote) via `GET /v3/emotes/{id}`.
-const SEVEN_TV_ZERO_WIDTH: u64 = 1 << 8;
+/// 7TV v4 GraphQL (the current public API; the v3 REST API is maintenance
+/// mode). Public emote reads need no auth.
+const SEVEN_TV_GQL_URL: &str = "https://api.7tv.app/v4/gql";
+/// One page of a set fetch: the set capacity is 1000 slots, so a normal set
+/// lands in one request; larger future sets paginate by `totalCount`.
+const SEVEN_TV_SET_PAGE_SIZE: u64 = 1000;
+const SEVEN_TV_SET_MAX_PAGES: usize = 8;
+const SEVEN_TV_GQL_QUERY: &str = r"query SetPage($id: Id!, $page: Int!, $perPage: Int!) {
+  emoteSets {
+    emoteSet(id: $id) {
+      id
+      emotes(page: $page, perPage: $perPage) {
+        totalCount
+        items {
+          id
+          alias
+          flags { zeroWidth }
+          emote {
+            id
+            defaultName
+            flags { animated defaultZeroWidth }
+            images { url mime scale }
+          }
+        }
+      }
+    }
+  }
+}";
+const SEVEN_TV_GLOBAL_ID_QUERY: &str = r"query GlobalSetId {
+  emoteSets { global { id } }
+}";
+const SEVEN_TV_CHANNEL_SET_ID_QUERY: &str = r"query ChannelSetId($platformId: String!) {
+  users {
+    userByConnection(platform: TWITCH, platformId: $platformId) {
+      style { activeEmoteSetId activeEmoteSet { id } }
+    }
+  }
+}";
+const SEVEN_TV_OWN_SETS_QUERY: &str = r"query OwnSets($platformId: String!) {
+  users {
+    userByConnection(platform: TWITCH, platformId: $platformId) {
+      emoteSets { id kind }
+      personalEmoteSet { id kind }
+    }
+  }
+}";
 
 /// The directory provider set payloads are cached in.
 fn sets_dir() -> Option<PathBuf> {
@@ -666,22 +709,198 @@ where
     }
 }
 
-/// The 7TV set object a channel's user payload names: embedded in the user
-/// response, or fetched by the id either spelling carries.
+/// One POST to 7TV's v4 GraphQL endpoint, returning the `data` payload.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_seven_tv_gql(client: &Client, query: &str, variables: Value) -> Option<Value> {
+    let body = sonic_rs::to_vec(&sonic_rs::json!({
+        "query": query,
+        "variables": variables,
+    }))
+    .ok()?;
+    let mut response = crate::http::timeout(
+        Duration::from_secs(15),
+        client.post(
+            SEVEN_TV_GQL_URL,
+            "application/json",
+            &body,
+            &[("User-Agent", "Siphon")],
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !response.status.is_success() {
+        tracing::info!(
+            target: "chat",
+            "7TV v4 GQL returned status {}",
+            response.status
+        );
+        return None;
+    }
+    let bytes = crate::http::timeout(
+        Duration::from_secs(15),
+        response.body.read_to_end(SET_FETCH_LIMIT),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let value: Value = sonic_rs::from_slice(&bytes).ok()?;
+    if let Some(errors) = value["errors"].as_array()
+        && !errors.is_empty()
+    {
+        tracing::info!(
+            target: "chat",
+            "7TV v4 GQL returned errors: {}",
+            value["errors"]
+        );
+        return None;
+    }
+    let data = value["data"].clone();
+    if data.is_null() { None } else { Some(data) }
+}
+
+/// Parses one raw v4 `EmoteSetEmote` item into its chat emote definition.
+/// The set alias (or the emote's default name) is the chat code; the 2x
+/// static WebP is preferred since the UI draws a static frame.
+fn parse_seven_tv_v4_item(item: &Value) -> Option<(String, EmoteDef)> {
+    let emote = &item["emote"];
+    let code = item["alias"]
+        .as_str()
+        .filter(|alias| !alias.is_empty())
+        .or_else(|| emote["defaultName"].as_str())?;
+    let images = emote["images"].as_array()?;
+    let pick = images
+        .iter()
+        .find(|img| {
+            img["scale"].as_u64() == Some(2)
+                && img["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("2x_static.webp"))
+        })
+        .or_else(|| {
+            images.iter().find(|img| {
+                img["scale"].as_u64() == Some(2)
+                    && img["url"]
+                        .as_str()
+                        .is_some_and(|url| url.ends_with("2x.webp"))
+            })
+        })
+        .or_else(|| {
+            images.iter().find(|img| {
+                img["scale"].as_u64() == Some(1)
+                    && img["url"].as_str().is_some_and(|url| {
+                        url.ends_with("1x_static.webp") || url.ends_with("1x.webp")
+                    })
+            })
+        })
+        .or_else(|| {
+            images
+                .iter()
+                .find(|img| img["mime"].as_str() == Some("image/webp"))
+        })
+        .or_else(|| images.first())?;
+    let url = pick["url"].as_str()?.to_owned();
+    let animated = emote["flags"]["animated"].as_bool().unwrap_or(false);
+    let zero_width = item["flags"]["zeroWidth"].as_bool().unwrap_or(false)
+        || emote["flags"]["defaultZeroWidth"]
+            .as_bool()
+            .unwrap_or(false);
+    Some((
+        code.to_owned(),
+        EmoteDef {
+            code: code.to_owned(),
+            url,
+            animated,
+            zero_width,
+            modifier_flags: 0,
+        },
+    ))
+}
+
+/// Fetches one 7TV set by id through v4 GraphQL, all pages merged into a
+/// compact normalized payload (`{id, emotes:[{name,url,animated,zero_width}]}`)
+/// that is what the disk cache stores and `parse_seven_tv_set` reads.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_seven_tv_v4_set(client: &Client, set_id: &str) -> Option<Value> {
+    let mut entries: Vec<Value> = Vec::new();
+    let mut fetched = 0usize;
+    let mut total = usize::MAX;
+    let mut resolved_id = set_id.to_owned();
+    for page in 1..=SEVEN_TV_SET_MAX_PAGES {
+        let data = fetch_seven_tv_gql(
+            client,
+            SEVEN_TV_GQL_QUERY,
+            sonic_rs::json!({
+                "id": resolved_id,
+                "page": page,
+                "perPage": SEVEN_TV_SET_PAGE_SIZE,
+            }),
+        )
+        .await?;
+        let set = &data["emoteSets"]["emoteSet"];
+        if set.is_null() {
+            return None;
+        }
+        let id = set["id"].as_str()?;
+        if page == 1 {
+            id.clone_into(&mut resolved_id);
+        }
+        let page_items = set["emotes"]["items"].as_array()?;
+        if page == 1 {
+            total = set["emotes"]["totalCount"]
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .unwrap_or(page_items.len());
+        }
+        fetched += page_items.len();
+        for item in page_items {
+            if let Some((code, def)) = parse_seven_tv_v4_item(item) {
+                entries.push(sonic_rs::json!({
+                    "name": code,
+                    "url": def.url,
+                    "animated": def.animated,
+                    "zero_width": def.zero_width,
+                }));
+            }
+        }
+        if page_items.is_empty() || fetched >= total {
+            break;
+        }
+    }
+    if fetched < total {
+        tracing::info!(
+            target: "chat",
+            "7TV set {resolved_id} pagination stopped at {fetched}/{total} emotes"
+        );
+    }
+    Some(sonic_rs::json!({
+        "id": resolved_id,
+        "emotes": entries,
+    }))
+}
+
+/// Fetches the current global 7TV set through v4 GraphQL.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_seven_tv_global_set(client: &Client) -> Option<Value> {
+    let data = fetch_seven_tv_gql(client, SEVEN_TV_GLOBAL_ID_QUERY, sonic_rs::json!({})).await?;
+    let set_id = data["emoteSets"]["global"]["id"].as_str()?;
+    fetch_seven_tv_v4_set(client, set_id).await
+}
+
+/// Fetches a Twitch channel's active 7TV emote set through v4 GraphQL.
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
 async fn fetch_seven_tv_channel_set(client: &Client, channel_id: u64) -> Option<Value> {
-    let user = fetch_json(
+    let data = fetch_seven_tv_gql(
         client,
-        &format!("https://7tv.io/v3/users/twitch/{channel_id}"),
+        SEVEN_TV_CHANNEL_SET_ID_QUERY,
+        sonic_rs::json!({ "platformId": channel_id.to_string() }),
     )
     .await?;
-    if user["emote_set"]["emotes"].is_array() {
-        return Some(user["emote_set"].clone());
-    }
-    let set_id = user["emote_set_id"]
+    let user = &data["users"]["userByConnection"];
+    let set_id = user["style"]["activeEmoteSetId"]
         .as_str()
-        .or_else(|| user["connections"][0]["emote_set_id"].as_str())?;
-    fetch_json(client, &format!("https://7tv.io/v3/emote-sets/{set_id}")).await
+        .or_else(|| user["style"]["activeEmoteSet"]["id"].as_str())?;
+    fetch_seven_tv_v4_set(client, set_id).await
 }
 
 /// Loads every global set (7TV, BTTV, FFZ), disk-cached.
@@ -691,13 +910,9 @@ async fn fetch_seven_tv_channel_set(client: &Client, channel_id: u64) -> Option<
     reason = "a cold set-loading job; boxing every provider future would churn the loader for no hot-path gain"
 )]
 pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
-    let seven = load_provider_set(
-        "7tv-global",
-        "7TV",
-        fetch_json(client, "https://7tv.io/v3/emote-sets/global"),
-    )
-    .await
-    .map(|body| parse_seven_tv_set(&body));
+    let seven = load_provider_set("7tv4-global", "7TV", fetch_seven_tv_global_set(client))
+        .await
+        .map(|body| parse_seven_tv_set(&body));
     let bttv = load_provider_set(
         "bttv-global",
         "BTTV",
@@ -728,7 +943,7 @@ pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
 )]
 pub async fn load_room_sets(client: &Rc<Client>, channel_id: u64) -> LoadedSets {
     let seven_body = load_provider_set(
-        &format!("7tv-{channel_id}"),
+        &format!("7tv4-{channel_id}"),
         "7TV",
         fetch_seven_tv_channel_set(client, channel_id),
     )
@@ -775,8 +990,8 @@ fn absolute_url(url: &str) -> String {
         .map_or_else(|| url.to_owned(), |rest| format!("https://{rest}"))
 }
 
-/// Parses one 7TV emote-set object (`{emotes: [{name, data: {animated, flags,
-/// tags, host: {url, files}}}]}`) keyed by code. The 2x WebP is the image.
+/// Parses the normalized 7TV set payload cached/fetched by the v4 loader:
+/// `{id, emotes: [{name, url, animated, zero_width}]}` keyed by code.
 #[must_use]
 pub fn parse_seven_tv_set(value: &Value) -> HashMap<String, EmoteDef> {
     let mut out = HashMap::new();
@@ -784,97 +999,76 @@ pub fn parse_seven_tv_set(value: &Value) -> HashMap<String, EmoteDef> {
         return out;
     };
     for entry in emotes {
-        if let Some(def) = parse_seven_tv_emote(entry) {
-            out.insert(def.code.clone(), def);
-        }
-    }
-    out
-}
-
-/// Parses a 7TV personal emote set: only entries whose `data.state` marks
-/// them `PERSONAL` (mirrors the official client's filter; entries without a
-/// state list are kept so older payloads still resolve).
-#[must_use]
-pub fn parse_seven_tv_personal_set(value: &Value) -> HashMap<String, EmoteDef> {
-    let mut out = HashMap::new();
-    let Some(emotes) = value["emotes"].as_array() else {
-        return out;
-    };
-    for entry in emotes {
-        if let Some(state) = entry["data"]["state"].as_array()
-            && !state.iter().any(|s| s.as_str() == Some("PERSONAL"))
-        {
+        let (Some(code), Some(url)) = (entry["name"].as_str(), entry["url"].as_str()) else {
             continue;
-        }
-        if let Some(def) = parse_seven_tv_emote(entry) {
-            out.insert(def.code.clone(), def);
-        }
+        };
+        out.insert(
+            code.to_owned(),
+            EmoteDef {
+                code: code.to_owned(),
+                url: url.to_owned(),
+                animated: entry["animated"].as_bool().unwrap_or(false),
+                zero_width: entry["zero_width"].as_bool().unwrap_or(false),
+                modifier_flags: 0,
+            },
+        );
     }
     out
 }
 
-/// Parses one `ActiveEmote` entry from a 7TV set (also used for `EventAPI`
-/// `pushed`/`updated` items).
-#[must_use]
-pub fn parse_seven_tv_emote(entry: &Value) -> Option<EmoteDef> {
-    let data = &entry["data"];
-    let code = entry["name"].as_str().or_else(|| data["name"].as_str())?;
-    let host = data["host"]["url"].as_str()?;
-    let files = data["host"]["files"].as_array();
-    let file = files.and_then(|list| {
-        list.iter()
-            .find(|f| f["name"].as_str() == Some("2x.webp"))
-            .or_else(|| {
-                list.iter()
-                    .find(|f| f["name"].as_str().is_some_and(|n| n.ends_with("2x.webp")))
-            })
-            .or_else(|| list.iter().find(|f| f["format"].as_str() == Some("WEBP")))
-            .or_else(|| list.first())
-    });
-    let file_name = file?.get("name")?.as_str()?;
-    let flags = data["flags"]
-        .as_u64()
-        .or_else(|| entry["flags"].as_u64())
-        .unwrap_or(0);
-    let zero_width = flags & SEVEN_TV_ZERO_WIDTH != 0
-        || data["tags"].as_array().is_some_and(|tags| {
-            tags.iter().any(|tag| {
-                tag.as_str().is_some_and(|t| {
-                    t.eq_ignore_ascii_case("zero-width") || t.eq_ignore_ascii_case("zerowidth")
-                })
-            })
-        });
-    Some(EmoteDef {
-        code: code.to_owned(),
-        url: absolute_url(&format!("{host}/{file_name}")),
-        animated: data["animated"].as_bool().unwrap_or(false),
-        zero_width,
-        modifier_flags: 0,
-    })
-}
-
-/// Fetches and parses one non-global 7TV set by id (live refresh jobs and
-/// entitlement-discovered personal sets). `personal` applies the personal
-/// state filter; a channel-set refresh also updates that channel's disk
-/// cache so the next join sees it without a network round trip.
+/// Fetches and parses one 7TV set by id (live refresh jobs and entitlement-
+/// discovered personal sets). A channel-set refresh also updates that
+/// channel's disk cache so the next join sees it without a network round trip.
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
 pub async fn refresh_seven_tv_set(
     client: &Client,
     set_id: &str,
     channel_id: Option<u64>,
 ) -> Option<HashMap<String, EmoteDef>> {
-    let body = fetch_json(client, &format!("https://7tv.io/v3/emote-sets/{set_id}")).await?;
+    let body = fetch_seven_tv_v4_set(client, set_id).await?;
     if body["id"].as_str() != Some(set_id) {
         return None;
     }
     if let Some(channel_id) = channel_id {
-        write_cached_set(&format!("7tv-{channel_id}"), &body).await;
+        write_cached_set(&format!("7tv4-{channel_id}"), &body).await;
     }
-    Some(if channel_id.is_some() {
-        parse_seven_tv_set(&body)
-    } else {
-        parse_seven_tv_personal_set(&body)
-    })
+    Some(parse_seven_tv_set(&body))
+}
+
+/// Finds a Twitch account's 7TV personal emote-set ids (v4 `kind: PERSONAL`).
+/// Used for our own account at login; other chatters arrive through
+/// `EventAPI` `entitlement.*` events. `None` when the account has no 7TV user.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn fetch_seven_tv_personal_set_ids(
+    client: &Client,
+    twitch_id: u64,
+) -> Option<Vec<String>> {
+    let data = fetch_seven_tv_gql(
+        client,
+        SEVEN_TV_OWN_SETS_QUERY,
+        sonic_rs::json!({ "platformId": twitch_id.to_string() }),
+    )
+    .await?;
+    let user = &data["users"]["userByConnection"];
+    if user.is_null() {
+        return None;
+    }
+    let mut ids = Vec::new();
+    if let Some(sets) = user["emoteSets"].as_array() {
+        for set in sets {
+            if set["kind"].as_str() == Some("PERSONAL")
+                && let Some(id) = set["id"].as_str()
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    if let Some(id) = user["personalEmoteSet"]["id"].as_str() {
+        ids.push(id.to_owned());
+    }
+    ids.sort();
+    ids.dedup();
+    Some(ids)
 }
 
 /// Fetches and parses one channel's BTTV emote set (live-update refresh),
@@ -895,28 +1089,6 @@ pub async fn refresh_bttv_channel_set(
     let mut merged = parse_bttv_list(&body["channelEmotes"]);
     merged.extend(parse_bttv_list(&body["sharedEmotes"]));
     Some(merged)
-}
-
-/// Finds a Twitch account's 7TV personal emote-set ids (`flags & 4`). Used
-/// for our own account at login; other chatters arrive through `EventAPI`
-/// `entitlement.*` events. `None` when the account has no 7TV user at all.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-pub async fn fetch_seven_tv_personal_set_ids(
-    client: &Client,
-    twitch_id: u64,
-) -> Option<Vec<String>> {
-    let body = fetch_json(
-        client,
-        &format!("https://7tv.io/v3/users/twitch/{twitch_id}"),
-    )
-    .await?;
-    let sets = body["user"]["emote_sets"].as_array()?;
-    Some(
-        sets.iter()
-            .filter(|set| set["flags"].as_u64().is_some_and(|flags| flags & 4 != 0))
-            .filter_map(|set| set["id"].as_str().map(str::to_owned))
-            .collect(),
-    )
 }
 
 /// Parses a BTTV emote list (`[{id, code, animated, …}]`) keyed by code.
@@ -1214,27 +1386,49 @@ mod tests {
     }
 
     #[test]
-    fn personal_rows_parse_and_keep_only_personal_state() {
-        let body: Value = sonic_rs::from_str(
-            r#"{
-                "id":"01SET","flags":4,"emotes":[
-                    {"id":"E1","name":"mine","flags":0,"data":{
-                        "name":"mine","flags":0,"state":["PERSONAL","LISTED"],
-                        "host":{"url":"//cdn.7tv.app/emote/E1","files":[
-                            {"name":"1x.webp","format":"WEBP"},
-                            {"name":"2x.webp","format":"WEBP"},
-                            {"name":"4x.webp","format":"WEBP"}]}}},
-                    {"id":"E2","name":"listed","flags":0,"data":{
-                        "name":"listed","flags":0,"state":["LISTED"],
-                        "host":{"url":"//cdn.7tv.app/emote/E2","files":[
-                            {"name":"2x.webp","format":"WEBP"}]}}}
-                ]}"#,
+    fn seven_tv_v4_items_parse_alias_renditions_and_zero_width() {
+        let animated: Value = sonic_rs::from_str(
+            r#"{"id":"E1","alias":"wide","flags":{"zeroWidth":true},
+                "emote":{"id":"E1","defaultName":"defaultWide","flags":{"animated":true,"defaultZeroWidth":false},
+                    "images":[
+                        {"url":"https://cdn.7tv.app/emote/E1/1x.webp","mime":"image/webp","scale":1},
+                        {"url":"https://cdn.7tv.app/emote/E1/2x.webp","mime":"image/webp","scale":2},
+                        {"url":"https://cdn.7tv.app/emote/E1/2x_static.webp","mime":"image/webp","scale":2}
+                    ]}}"#,
         )
         .expect("json");
-        let parsed = parse_seven_tv_personal_set(&body);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed["mine"].url, "https://cdn.7tv.app/emote/E1/2x.webp");
-        assert!(!parsed.contains_key("listed"));
+        let (code, def) = parse_seven_tv_v4_item(&animated).expect("animated item");
+        assert_eq!(code, "wide");
+        assert_eq!(def.url, "https://cdn.7tv.app/emote/E1/2x_static.webp");
+        assert!(def.animated);
+        assert!(def.zero_width);
+
+        let plain: Value = sonic_rs::from_str(
+            r#"{"id":"E2","alias":"","flags":{"zeroWidth":false},
+                "emote":{"id":"E2","defaultName":"plain","flags":{"animated":false,"defaultZeroWidth":true},
+                    "images":[
+                        {"url":"https://cdn.7tv.app/emote/E2/1x.webp","mime":"image/webp","scale":1},
+                        {"url":"https://cdn.7tv.app/emote/E2/2x.webp","mime":"image/webp","scale":2}
+                    ]}}"#,
+        )
+        .expect("json");
+        let (code, def) = parse_seven_tv_v4_item(&plain).expect("plain item");
+        assert_eq!(code, "plain");
+        assert_eq!(def.url, "https://cdn.7tv.app/emote/E2/2x.webp");
+        assert!(!def.animated);
+        assert!(def.zero_width);
+
+        let normalized: Value = sonic_rs::from_str(
+            r#"{"id":"E","emotes":[
+                {"name":"wide","url":"https://cdn.7tv.app/emote/E1/2x_static.webp","animated":true,"zero_width":true},
+                {"name":"plain","url":"https://cdn.7tv.app/emote/E2/2x.webp","animated":false,"zero_width":false}
+            ]}"#,
+        )
+        .expect("json");
+        let parsed = parse_seven_tv_set(&normalized);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed["wide"].zero_width && parsed["wide"].animated);
+        assert!(!parsed["plain"].zero_width);
     }
 
     #[test]
@@ -1523,15 +1717,15 @@ mod tests {
     #[test]
     fn provider_fixtures_parse() {
         let seven: Value = sonic_rs::from_str(
-            r#"{"emotes":[
-                {"name":"wide","data":{"animated":true,"flags":256,"host":{"url":"//cdn.7tv.app/emote/AAA","files":[{"name":"1x.webp","format":"WEBP"},{"name":"2x.webp","format":"WEBP"},{"name":"2x.gif","format":"GIF"}]}}},
-                {"name":"plain","data":{"animated":false,"flags":0,"host":{"url":"//cdn.7tv.app/emote/BBB","files":[{"name":"1x.webp","format":"WEBP"}]}}}
+            r#"{"id":"S","emotes":[
+                {"name":"wide","url":"https://cdn.7tv.app/emote/AAA/2x_static.webp","animated":true,"zero_width":true},
+                {"name":"plain","url":"https://cdn.7tv.app/emote/BBB/2x.webp","animated":false,"zero_width":false}
             ]}"#,
         )
         .expect("fixture");
         let parsed = parse_seven_tv_set(&seven);
         let wide = parsed.get("wide").expect("wide");
-        assert_eq!(wide.url, "https://cdn.7tv.app/emote/AAA/2x.webp");
+        assert_eq!(wide.url, "https://cdn.7tv.app/emote/AAA/2x_static.webp");
         assert!(wide.animated && wide.zero_width);
         assert!(!parsed.get("plain").expect("plain").zero_width);
 
