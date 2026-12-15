@@ -2219,14 +2219,31 @@ pub const SHEET: &str = css!(
     align-items: center;
 }
 .chat-emote {
-    width: 26px;
     height: 26px;
+    width: auto;
     object-fit: contain;
     vertical-align: middle;
 }
-.chat-emote.zw {
-    margin-left: -26px;
-    opacity: 0.85;
+.emote-stack {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    height: 26px;
+}
+.emote-stack .chat-emote {
+    height: 26px;
+}
+/* A zero-width emote overlays its base emote, centered: the stack box is
+   the base emote's size, the overlay keeps its own aspect at that height
+   and bleeds past the base's sides when it is wider (WideAlert-style). */
+.emote-stack .chat-emote.zw {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    height: 26px;
+    width: auto;
+    pointer-events: none;
 }
 .hidden {
     display: none;

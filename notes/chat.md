@@ -421,6 +421,40 @@ subscriber/…), unknown sets omitted. Badge *images* (the web client's GQL
 badge queries — `ChatList_Badges`/`GlobalBadges` in the public persisted-query
 catalog — cached like emote images) are phase 7 polish.
 
+### 7TV Paints (investigated 2026-12-15; not implemented)
+
+A 7TV **Paint** is a *user nametag cosmetic* — it recolors a chatter's
+**username**, never an emote image or message body. Assignment is a
+user-style field (`style.paint_id` in v3 REST, `User.style.activePaintId`
++ `activePaint` in v4 GQL); the emote-author paint shown in the 7TV
+extension is still the author's username paint. No `Paint` field exists on
+`Emote`/`ActiveEmote`/`EmoteSet`.
+
+Definition (v4 GQL `POST https://api.7tv.app/v4/gql`, works
+unauthenticated):
+
+- `PaintData { layers: [PaintLayer!]!, shadows: [PaintShadow!]! }`
+- `PaintLayer { id, opacity: Float, ty: union }` where `ty` is
+  `PaintLayerTypeLinearGradient { angle, repeating, stops: [{ at: Float,
+  color: { hex, r, g, b, a } }] }` (most), `PaintLayerTypeRadialGradient`
+  (~25%), or `PaintLayerTypeImage { images: [{ url }] }` (animated
+  GIF/WebP variants exist). `PaintShadow { color, offsetX, offsetY,
+  blur }`. 1,090 paints live at probe time, mostly one layer.
+- User lookup by Twitch id, batched/aliased:
+  `users { userByConnection(platform: TWITCH, platformId: "<id>") { style
+  { activePaintId activePaint { id name data { ... } } } } }`.
+  `GET https://7tv.io/v3/users/twitch/<id>` still carries `style.paint_id`.
+- Rendering: gradient/image **clipped to the glyph mask** (CSS
+  `background-clip: text` + transparent fill) with drop shadows; no
+  dark/light variants; "animated" paints are image-backed. Chatterino7
+  rasterizes the username to a pixmap; Siphon's cheap fit would be a
+  daemon-side pre-rendered painted username image texture (matching the
+  emote-segment image model) or a solid first-stop color fallback.
+- Live updates need a 7TV login (presence post); a TTL cache of
+  per-user `activePaintId` is adequate for a third-party client.
+- v3 flat fields use signed int32 RGBA colors and are deprecated in favor
+  of `layers`; the v3 docs' `paints` query no longer exists (use v4).
+
 ## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 12)
 
 New types in `protocol.rs`, all ids typed (channel `u64`, message UUID

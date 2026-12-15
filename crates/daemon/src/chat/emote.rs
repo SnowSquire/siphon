@@ -156,6 +156,21 @@ pub fn build_segments(
     segments
 }
 
+/// Drops a whitespace-only trailing text segment when the segment before it
+/// is an emote: the gap a zero-width emote was typed across so it can stack
+/// directly onto that emote.
+fn strip_space_before_zero_width(segments: &mut Vec<ChatSegment>) {
+    let Some(ChatSegment::Text(tail)) = segments.last() else {
+        return;
+    };
+    if !tail.trim().is_empty() || segments.len() < 2 {
+        return;
+    }
+    if matches!(segments[segments.len() - 2], ChatSegment::Emote { .. }) {
+        segments.pop();
+    }
+}
+
 /// Appends plain text, coalescing into a trailing text segment.
 fn push_text(segments: &mut Vec<ChatSegment>, text: &str) {
     if text.is_empty() {
@@ -201,12 +216,20 @@ fn push_text_run(
             .flatten();
         if let Some(def) = third_party {
             match images.get(&def.url) {
-                Some(image) => segments.push(ChatSegment::Emote {
-                    image: *image,
-                    code: token.to_owned(),
-                    animated: def.animated,
-                    zero_width: def.zero_width,
-                }),
+                Some(image) => {
+                    // A zero-width emote stacks onto the emote before it
+                    // (`base WIDEALERT`), so the whitespace tokenizer
+                    // emitted between the two must not split them.
+                    if def.zero_width {
+                        strip_space_before_zero_width(segments);
+                    }
+                    segments.push(ChatSegment::Emote {
+                        image: *image,
+                        code: token.to_owned(),
+                        animated: def.animated,
+                        zero_width: def.zero_width,
+                    });
+                }
                 None => push_text(segments, token),
             }
         } else if let Some(host) = link_host(token) {
@@ -250,7 +273,9 @@ const SET_TTL_MS: i64 = 3_600_000;
 const SET_FETCH_LIMIT: usize = 8 * 1024 * 1024;
 
 /// `flags` bit marking a 7TV emote zero-width (stacks on the previous one).
-const SEVEN_TV_ZERO_WIDTH: u64 = 1 << 5;
+/// 256, measured on WIDEALERT (`01GD0BSJMG000FR6FMGA73Z2C6`, the canonical
+/// zero-width emote) via `GET /v3/emotes/{id}`.
+const SEVEN_TV_ZERO_WIDTH: u64 = 1 << 8;
 
 /// The directory provider set payloads are cached in.
 fn sets_dir() -> Option<PathBuf> {
@@ -743,16 +768,17 @@ mod tests {
                 ..
             }
         ));
-        // The zero-width code follows its base emote, flagged for overlay.
-        assert!(segments.iter().any(|segment| matches!(
-            segment,
+        // The zero-width emote is adjacent to its base emote (the space
+        // between them was consumed), flagged for overlay by the renderer.
+        assert!(matches!(
+            &segments[1],
             ChatSegment::Emote {
                 image: 2,
                 zero_width: true,
                 ..
             }
-        )));
-        assert_eq!(text_of(&segments), "wide zw done");
+        ));
+        assert_eq!(text_of(&segments), "widezw done");
         // Off means no third-party segments at all (Twitch ranges unaffected).
         let off = build_segments(
             "wide zw done",
@@ -770,7 +796,7 @@ mod tests {
     fn provider_fixtures_parse() {
         let seven: Value = sonic_rs::from_str(
             r#"{"emotes":[
-                {"name":"wide","data":{"animated":true,"flags":32,"host":{"url":"//cdn.7tv.app/emote/AAA","files":[{"name":"1x.webp","format":"WEBP"},{"name":"2x.webp","format":"WEBP"},{"name":"2x.gif","format":"GIF"}]}}},
+                {"name":"wide","data":{"animated":true,"flags":256,"host":{"url":"//cdn.7tv.app/emote/AAA","files":[{"name":"1x.webp","format":"WEBP"},{"name":"2x.webp","format":"WEBP"},{"name":"2x.gif","format":"GIF"}]}}},
                 {"name":"plain","data":{"animated":false,"flags":0,"host":{"url":"//cdn.7tv.app/emote/BBB","files":[{"name":"1x.webp","format":"WEBP"}]}}}
             ]}"#,
         )

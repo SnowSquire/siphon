@@ -4714,6 +4714,54 @@ fn ChatMessageRow(
     }
 }
 
+/// One render unit of a message body: a lone segment, or an emote stack —
+/// a base emote plus the zero-width emotes that overlay it (WideAlert and
+/// kin, which 7TV renders centered on top of the previous emote).
+#[derive(Clone)]
+enum SegmentGroup {
+    Single(ChatSegment),
+    Stack(Vec<ChatSegment>),
+}
+
+/// Groups zero-width emote segments onto the emote before them. A
+/// zero-width emote with nothing to stack on (message start, after text)
+/// stays a lone segment and renders at its natural wide size.
+fn group_segments(segments: &[ChatSegment]) -> Vec<SegmentGroup> {
+    let mut out: Vec<SegmentGroup> = Vec::new();
+    let mut stack: Option<Vec<ChatSegment>> = None;
+    for segment in segments {
+        let zero_width = matches!(
+            segment,
+            ChatSegment::Emote {
+                zero_width: true,
+                ..
+            }
+        );
+        if zero_width && let Some(stack) = stack.as_mut() {
+            stack.push(segment.clone());
+            continue;
+        }
+        if let Some(stack) = stack.take() {
+            out.push(SegmentGroup::Stack(stack));
+        }
+        if matches!(
+            segment,
+            ChatSegment::Emote {
+                zero_width: false,
+                ..
+            }
+        ) {
+            stack = Some(vec![segment.clone()]);
+        } else {
+            out.push(SegmentGroup::Single(segment.clone()));
+        }
+    }
+    if let Some(stack) = stack.take() {
+        out.push(SegmentGroup::Stack(stack));
+    }
+    out
+}
+
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn ChatSegments(
@@ -4722,10 +4770,67 @@ fn ChatSegments(
 ) -> impl IntoView {
     view! {
         row(class = "chat-segments") {
-            for item in move || segments.get().into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, ChatSegment)| item.0 {
-                ChatSegmentView(segment = item.1.clone(), images = images)
+            for item in move || group_segments(&segments.get()).into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, SegmentGroup)| item.0 {
+                ChatSegmentGroupView(group = item.1.clone(), images = images)
             }
         }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatSegmentGroupView(
+    group: SegmentGroup,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    view! {
+        { match group {
+            SegmentGroup::Single(segment) => view! {
+                box(class = "chat-seg") {
+                    ChatSegmentView(segment = segment, images = images)
+                }
+            },
+            SegmentGroup::Stack(segments) => view! {
+                box(class = "emote-stack") {
+                    for item in move || segments.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, ChatSegment)| item.0 {
+                        ChatStackSegmentView(segment = item.1.clone(), images = images)
+                    }
+                }
+            },
+        } }
+    }
+}
+
+/// One emote inside a stack: the base renders in flow; zero-width ones
+/// overlay it centered (see `.emote-stack .chat-emote.zw` in css.rs).
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatStackSegmentView(
+    segment: ChatSegment,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    view! {
+        { match segment {
+            ChatSegment::Emote { image, code, zero_width, .. } => view! {
+                box(class = "chat-seg") {
+                    image(
+                        class = "chat-emote",
+                        class:zw = move || zero_width,
+                        class:hidden = move || !images.with(|map| map.contains_key(&image)),
+                        src = move || images.with(|map| map.get(&image).cloned())
+                    )
+                    text(
+                        class = "chat-emote-fallback",
+                        class:hidden = move || images.with(|map| map.contains_key(&image))
+                    ) {{code}}
+                }
+            },
+            other => view! {
+                box(class = "chat-seg") {
+                    ChatSegmentView(segment = other, images = images)
+                }
+            },
+        } }
     }
 }
 
@@ -5091,3 +5196,72 @@ const ICON_SPEAKER_MUTED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" view
 const ICON_FS_EXPAND: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M6 1H1v5M10 1h5v5M15 10v5h-5M6 15H1v-5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_FS_COMPRESS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 6h5V1M15 6h-5V1M10 15v-5h5M6 15v-5H1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_width_emotes_group_onto_their_base() {
+        let emote = |image: u128, zero_width: bool| ChatSegment::Emote {
+            image,
+            code: format!("e{image}"),
+            animated: false,
+            zero_width,
+        };
+        // Base + overlay stack into one group; a zero-width with no base
+        // stays a lone segment (rendered wide); text breaks a stack.
+        let groups = group_segments(&[
+            ChatSegment::Text("hi ".to_owned()),
+            emote(1, false),
+            emote(2, true),
+            emote(3, true),
+            ChatSegment::Text(" ".to_owned()),
+            emote(4, true),
+            ChatSegment::Text(" tail".to_owned()),
+        ]);
+        assert_eq!(groups.len(), 5);
+        assert!(matches!(
+            &groups[0],
+            SegmentGroup::Single(ChatSegment::Text(_))
+        ));
+        match &groups[1] {
+            SegmentGroup::Stack(stack) => {
+                assert_eq!(stack.len(), 3);
+                assert!(matches!(
+                    &stack[0],
+                    ChatSegment::Emote {
+                        image: 1,
+                        zero_width: false,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    &stack[2],
+                    ChatSegment::Emote {
+                        image: 3,
+                        zero_width: true,
+                        ..
+                    }
+                ));
+            }
+            SegmentGroup::Single(_) => panic!("expected a stack"),
+        }
+        assert!(matches!(
+            &groups[2],
+            SegmentGroup::Single(ChatSegment::Text(_))
+        ));
+        assert!(matches!(
+            &groups[3],
+            SegmentGroup::Single(ChatSegment::Emote {
+                image: 4,
+                zero_width: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            &groups[4],
+            SegmentGroup::Single(ChatSegment::Text(_))
+        ));
+    }
+}
