@@ -287,12 +287,9 @@ pub struct App {
     last_published: crate::metrics::LastPublished,
 
     save: Save,
-    /// The allowlist and pairing window a `PairConfirm` is checked against.
-    trust: Option<Trust>,
-    /// The snapshot the QUIC verifier consults, refreshed from `trust`.
-    trust_shared: SharedTrust,
-    /// When the trust snapshot is next due to be re-read.
-    trust_at: Instant,
+    /// The pairing-trust subsystem's state (allowlist, verifier
+    /// snapshot, refresh due); its handlers live in `riffle.rs`.
+    trust_state: riffle::TrustState,
     /// Set when a pipe connection's media sender has queued frames. The loop is
     /// the only writer of a connection's out buffer, so this is what arms the
     /// next write instead of leaving a picture to arrive at the next tick.
@@ -412,9 +409,11 @@ impl App {
             updates: update::Updates::default(),
             last_published: crate::metrics::LastPublished::default(),
             save: Save::Idle,
-            trust,
-            trust_shared,
-            trust_at: Instant::now(),
+            trust_state: riffle::TrustState {
+                trust,
+                shared: trust_shared,
+                refresh_at: Instant::now(),
+            },
             media_wake: Rc::new(crate::media::lane::PipeSignal::default()),
         };
         // A stored TV credential is validated once at startup (the
@@ -626,8 +625,8 @@ impl App {
         }
         // The verifier reads a snapshot, so somebody has to keep it in step
         // with the files: once a second while this daemon has a QUIC listener.
-        if self.trust.is_some() {
-            at = at.min(self.trust_at);
+        if self.trust_state.trust.is_some() {
+            at = at.min(self.trust_state.refresh_at);
         }
         // A pairing attempt has a real deadline of its own, shorter than the
         // minute the loop would otherwise sleep for.
@@ -847,7 +846,7 @@ impl App {
             warn!(target: "rpc", "quic: the pairing code did not match");
             return false;
         }
-        let Some(trust) = self.trust.as_ref() else {
+        let Some(trust) = self.trust_state.trust.as_ref() else {
             warn!(target: "rpc", "quic: pairing is not configured on this daemon");
             return false;
         };
@@ -893,7 +892,7 @@ impl App {
             // Publish both changes now rather than at the next tick: the new
             // key is allowed from here on, and the closed window must stop
             // admitting unknown ones immediately.
-            if let Err(error) = trust.refresh(&self.trust_shared).await {
+            if let Err(error) = trust.refresh(&self.trust_state.shared).await {
                 warn!(target: "rpc", %error, "quic: could not refresh the trust snapshot");
             }
         }
@@ -1525,14 +1524,14 @@ impl App {
         // The tick can be much faster than a second (a live connection's
         // keepalive and telemetry deadlines are shorter), so the snapshot has
         // its own due time rather than being re-read on every deadline.
-        if self.trust.is_none() || Instant::now() < self.trust_at {
+        if self.trust_state.trust.is_none() || Instant::now() < self.trust_state.refresh_at {
             return;
         }
-        self.trust_at = Instant::now() + crate::constants::TRUST_REFRESH;
-        let Some(trust) = self.trust.as_ref() else {
+        self.trust_state.refresh_at = Instant::now() + crate::constants::TRUST_REFRESH;
+        let Some(trust) = self.trust_state.trust.as_ref() else {
             return;
         };
-        match trust.refresh(&self.trust_shared).await {
+        match trust.refresh(&self.trust_state.shared).await {
             Ok(true) => info!(target: "rpc", "quic: the trust snapshot changed"),
             Ok(false) => {}
             Err(error) => warn!(

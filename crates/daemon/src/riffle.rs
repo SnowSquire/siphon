@@ -42,6 +42,18 @@ use crate::media::lane::PipeSignal;
 use crate::media::lane::ProducerHandle;
 use crate::media::lane::Sink;
 
+/// The pairing-trust subsystem's state on `App`: the allowlist and
+/// pairing window, the snapshot the QUIC verifier consults, and when
+/// that snapshot is next due to be re-read from the trust files.
+pub struct TrustState {
+    /// The allowlist and pairing window a `PairConfirm` is checked against.
+    pub trust: Option<Trust>,
+    /// The snapshot the QUIC verifier consults, refreshed from `trust`.
+    pub shared: SharedTrust,
+    /// When the trust snapshot is next due to be re-read.
+    pub refresh_at: Instant,
+}
+
 /// The local admin transport: a socket on Unix, a named pipe on Windows.
 #[cfg(unix)]
 type PlatformStream = compio::net::UnixStream;
