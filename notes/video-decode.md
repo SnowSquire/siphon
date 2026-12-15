@@ -192,7 +192,13 @@ audio-master clock in `player.rs`).
 End to end on this box (ADL-N iGPU): a real Twitch 60 fps stream at 720p60
 (anonymous-token variant cap) plays sustained at exactly 60.0 fps of puts
 (300 frames per 5 s), 0 late, 0 seek-dropped, 0 producer drops, audio at
-realtime with underruns confined to startup. What it took, beyond the path
+realtime with underruns confined to startup. A generated 1920x1080@60 mock
+fixture (120×2 s TS segments through `servermock`) reaches the same steady
+state at release speed — ~60 fps of puts, audio at the nominal packet rate,
+0 late / seek-dropped / producer drops in the steady minute — after a
+~2.5 min convergence from sub-realtime consumption; the startup burst
+costs ring-overflow samples (counted, then frozen) and most of the
+underruns, which is the known residual. What it took, beyond the path
 above:
 
 - The VA-API surface pool must be pre-sized (64 surfaces, `sw_format` set —
@@ -210,6 +216,13 @@ above:
 - Producer replay dedup keys on (segment, per-track index), not scalar-max
   pts: video pts are non-monotonic in decode order, so a pts frontier
   falsely skips B-frames behind a P-frame.
+- The media sender's held frame needs a retry flag, not just a wake: the
+  park latch watches the queues, and a held item is in neither (see
+  `notes/riffle.md`). Without it the pipe lane wedges at the first full
+  out buffer.
+- The audio output stream starts on the first produced samples (and
+  pauses across a seek) instead of at thread start: an empty ring waiting
+  on the lane open counted as underruns, dozens before the first packet.
 - Raw decode capacity of this iGPU (ffmpeg VA-API, looping 1080p60 file):
   aggregate throughput saturates at ~350 fps — 1 stream 171 fps, 2×~127,
   3×~96, 4×~80, 6×~57 (borderline), 9×~38. Four 1080p60 streams are

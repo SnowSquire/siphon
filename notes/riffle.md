@@ -75,7 +75,11 @@ one writer carries both and there is no second ordering to keep. Media stops at
 half of `MAX_OUT`, so a lane can never be why a connection overflows and loses
 its control frames; the sender asks the loop to write through `PipeSignal`
 rather than waiting for the next tick, and `MediaSender::resume` lets it refill
-once the loop has swapped the buffer into a write.
+once the loop has swapped the buffer into a write. `resume` sets a retry flag
+as well as waking: a frame the carrier had no room for is held outside the
+queues, invisible to the sender task's park latch, so a bare wake re-parks it
+forever — measured as a lane wedged after the first full out buffer (frames
+frozen while the scheduler dropped segments for a lagging consumer).
 
 The datagram path is still the only one for a remote client, and `NoMediaCarrier`
 is now only the QUIC peer that never advertised DATAGRAM. The zero-copy pipe
@@ -251,7 +255,10 @@ an object is shipped or not shipped. A `Live` report anchors the estimate one
 buffer, not at the edge), and never moves it backward: the window's edge can
 lag what the producer already sent, and re-anchoring to it directly would jump
 the playhead past unsent access units — measured at 540 video AUs dropped at
-the first heartbeat before this fix. Datagram send failures are counted too, on
+the first heartbeat before this fix. The estimate is also seeded from the
+producer's own sent frontier (one buffer behind it) before that max, so a
+lagging window edge cannot balloon `ahead` and pause the producer for the
+whole lag (measured at 20–25 s on the mock; bounded by one buffer after). Datagram send failures are counted too, on
 `ConnStats::lost`, because a carrier that refuses a datagram is the local half of
 "lost" and has to be visible beside the network's half.
 
