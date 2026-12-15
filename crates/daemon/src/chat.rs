@@ -65,6 +65,10 @@ pub struct ChatState {
     pub images: HashMap<String, u128>,
     /// Image downloads in flight, by URL.
     pub images_pending: HashSet<String>,
+    /// The global third-party sets, loaded once for every room.
+    pub globals: emote::GlobalEmotes,
+    /// A global set load is in flight.
+    pub globals_loading: bool,
     /// The signed-in account's login (the IRC `NICK`), from `config.account`.
     pub account_login: Option<String>,
     /// The signed-in account's user id, for `own` flags.
@@ -84,6 +88,8 @@ impl ChatState {
             pending_parts: Vec::new(),
             images: HashMap::new(),
             images_pending: HashSet::new(),
+            globals: emote::GlobalEmotes::default(),
+            globals_loading: false,
             account_login,
             account_id,
         }
@@ -152,15 +158,7 @@ pub struct Room {
     pub pinned: Option<PinnedChatView>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
-    #[allow(
-        dead_code,
-        reason = "provider set loading reads and writes these in the emotes phase"
-    )]
     pub emotes: emote::RoomEmotes,
-    #[allow(
-        dead_code,
-        reason = "set-load completions are generation-checked in the emotes phase"
-    )]
     pub emote_gen: Generation,
 }
 
@@ -204,7 +202,14 @@ impl ChatMsg {
     /// The protocol view, segments resolved against the image ids that have
     /// landed so far.
     #[must_use]
-    pub fn view(&self, channel: u64, images: &HashMap<String, u128>) -> ChatMessageView {
+    pub fn view(
+        &self,
+        channel: u64,
+        images: &HashMap<String, u128>,
+        room: &emote::RoomEmotes,
+        global: &emote::GlobalEmotes,
+        third_party_on: bool,
+    ) -> ChatMessageView {
         ChatMessageView {
             channel,
             id: self.id.clone(),
@@ -219,6 +224,9 @@ impl ChatMsg {
                     .as_ref()
                     .map(|reply| reply.sender_display_name.as_str()),
                 images,
+                room,
+                global,
+                third_party_on,
             ),
             reply: self.reply.clone(),
             bits: self.bits,
@@ -284,7 +292,15 @@ impl App {
                 .rev()
                 .take(CHAT_SNAPSHOT_RECENT)
                 .filter_map(|id| room.messages.get(id))
-                .map(|msg| msg.view(channel, &self.chat.images))
+                .map(|msg| {
+                    msg.view(
+                        channel,
+                        &self.chat.images,
+                        &room.emotes,
+                        &self.chat.globals,
+                        self.config.chat_third_party_emotes,
+                    )
+                })
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
@@ -310,7 +326,13 @@ impl App {
         let Some(msg) = room.messages.get(id) else {
             return;
         };
-        let view = msg.view(channel, &self.chat.images);
+        let view = msg.view(
+            channel,
+            &self.chat.images,
+            &room.emotes,
+            &self.chat.globals,
+            self.config.chat_third_party_emotes,
+        );
         self.bus.publish(Update::ChatMessage(Box::new(view)));
     }
 
@@ -358,6 +380,9 @@ impl App {
             };
             self.chat.rooms.insert(*channel, Room::new(status));
             self.publish_room_state(*channel);
+            if self.config.chat_third_party_emotes && !over_limit {
+                self.start_room_emote_loads(*channel);
+            }
         }
         let mut lost: Vec<u64> = before.difference(&after).copied().collect();
         lost.sort_unstable();
@@ -675,6 +700,8 @@ impl App {
             return;
         };
         self.chat.images.insert(image_url.to_owned(), id);
+        let globals = &self.chat.globals;
+        let third_party_on = self.config.chat_third_party_emotes;
         let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in channels {
             let ids: Vec<String> = self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
@@ -684,7 +711,11 @@ impl App {
                         room.messages.get(*message_id).is_some_and(|msg| {
                             msg.twitch.iter().any(|(_, _, emote_id)| {
                                 emote::twitch_image_url(emote_id) == image_url
-                            })
+                            }) || (third_party_on
+                                && msg.text.split_whitespace().any(|token| {
+                                    emote::resolve_third_party(token, &room.emotes, globals)
+                                        .is_some_and(|def| def.url == image_url)
+                                }))
                         })
                     })
                     .cloned()
@@ -693,6 +724,163 @@ impl App {
             for message_id in ids {
                 self.publish_chat_message(channel, &message_id);
             }
+        }
+    }
+
+    /// Starts the global set load if one is not already running or landed.
+    #[allow(
+        clippy::large_futures,
+        reason = "a cold set-loading job; the future is awaited once in a detached job"
+    )]
+    fn ensure_global_emotes(&mut self) {
+        if self.chat.globals_loading
+            || (self.chat.globals.seven_tv_loaded
+                && self.chat.globals.bttv_loaded
+                && self.chat.globals.ffz_loaded)
+        {
+            return;
+        }
+        self.chat.globals_loading = true;
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let sets = emote::load_global_sets(&client).await;
+            JobDone::ChatGlobalEmotesLoaded(Box::new(sets))
+        });
+    }
+
+    /// Starts one room's set loads, generation-tagged so a parted room's
+    /// late completion is dropped.
+    #[allow(
+        clippy::large_futures,
+        reason = "a cold set-loading job; the future is awaited once in a detached job"
+    )]
+    fn start_room_emote_loads(&mut self, channel: u64) {
+        self.ensure_global_emotes();
+        let generation = self
+            .chat
+            .rooms
+            .get(&channel)
+            .map_or_else(Generation::default, |room| room.emote_gen);
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let sets = emote::load_room_sets(&client, channel).await;
+            JobDone::ChatEmotesLoaded(channel, generation, Box::new(sets))
+        });
+    }
+
+    /// Kicks image downloads for every emote a room's ring messages use
+    /// (third-party ones; Twitch ones were kicked at ingest), then
+    /// republishes the ring so landed sets become image segments.
+    fn republish_room_ring(&mut self, channel: u64) {
+        let urls: Vec<String> = {
+            let Some(room) = self.chat.rooms.get(&channel) else {
+                return;
+            };
+            if self.config.chat_third_party_emotes {
+                let mut urls = Vec::new();
+                for id in &room.ring {
+                    if let Some(msg) = room.messages.get(id) {
+                        for token in msg.text.split_whitespace() {
+                            if let Some(def) =
+                                emote::resolve_third_party(token, &room.emotes, &self.chat.globals)
+                            {
+                                urls.push(def.url.clone());
+                            }
+                        }
+                    }
+                }
+                urls
+            } else {
+                Vec::new()
+            }
+        };
+        for url in urls {
+            self.kick_emote_image(&url);
+        }
+        let ids: Vec<String> = self
+            .chat
+            .rooms
+            .get(&channel)
+            .map_or_else(Vec::new, |room| room.ring.iter().cloned().collect());
+        for id in ids {
+            self.publish_chat_message(channel, &id);
+        }
+    }
+
+    /// One room's set load landed: adopt what arrived and enrich the ring.
+    pub(crate) fn on_chat_emotes_loaded(
+        &mut self,
+        channel: u64,
+        generation: Generation,
+        sets: emote::LoadedSets,
+    ) {
+        let emote::LoadedSets {
+            seven_tv,
+            bttv,
+            ffz,
+        } = sets;
+        {
+            let Some(room) = self.chat.rooms.get_mut(&channel) else {
+                return;
+            };
+            if room.emote_gen != generation {
+                return;
+            }
+            if let Some(map) = seven_tv {
+                room.emotes.seven_tv_channel = map;
+                room.emotes.seven_tv_loaded = true;
+            }
+            if let Some(map) = bttv {
+                room.emotes.bttv_channel = map;
+                room.emotes.bttv_loaded = true;
+            }
+            if let Some(map) = ffz {
+                room.emotes.ffz_channel = map;
+                room.emotes.ffz_loaded = true;
+            }
+        }
+        self.republish_room_ring(channel);
+    }
+
+    /// The global set load landed: adopt what arrived and enrich every ring.
+    pub(crate) fn on_chat_global_emotes_loaded(&mut self, sets: emote::LoadedSets) {
+        self.chat.globals_loading = false;
+        let emote::LoadedSets {
+            seven_tv,
+            bttv,
+            ffz,
+        } = sets;
+        if let Some(map) = seven_tv {
+            self.chat.globals.seven_tv = map;
+            self.chat.globals.seven_tv_loaded = true;
+        }
+        if let Some(map) = bttv {
+            self.chat.globals.bttv = map;
+            self.chat.globals.bttv_loaded = true;
+        }
+        if let Some(map) = ffz {
+            self.chat.globals.ffz = map;
+            self.chat.globals.ffz_loaded = true;
+        }
+        let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
+        for channel in channels {
+            self.republish_room_ring(channel);
+        }
+    }
+
+    /// The third-party toggle moved (config already updated by the caller):
+    /// turning on starts the loads; either way the rings re-segment.
+    pub(crate) fn chat_third_party_toggled(&mut self, on: bool) {
+        if on {
+            self.ensure_global_emotes();
+            let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
+            for channel in channels {
+                self.start_room_emote_loads(channel);
+            }
+        }
+        let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
+        for channel in channels {
+            self.republish_room_ring(channel);
         }
     }
 
@@ -911,6 +1099,21 @@ impl App {
         for (_, _, emote_id) in &twitch {
             let image_url = emote::twitch_image_url(emote_id);
             self.kick_emote_image(&image_url);
+        }
+        if self.config.chat_third_party_emotes {
+            let third_party_urls: Vec<String> =
+                self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
+                    msg.text
+                        .split_whitespace()
+                        .filter_map(|token| {
+                            emote::resolve_third_party(token, &room.emotes, &self.chat.globals)
+                                .map(|def| def.url.clone())
+                        })
+                        .collect()
+                });
+            for image_url in third_party_urls {
+                self.kick_emote_image(&image_url);
+            }
         }
         if let Some(room) = self.chat.rooms.get_mut(&channel) {
             if !room.messages.contains_key(&id) {

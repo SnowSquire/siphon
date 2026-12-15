@@ -212,6 +212,10 @@ pub enum JobDone {
     ChatConnectFinished(Generation, Box<crate::chat::ChatConnectOutcome>),
     /// One emote image download finished: its URL and content id, if any.
     EmoteImageCached(String, Option<u128>),
+    /// One room's third-party emote set load finished.
+    ChatEmotesLoaded(u64, Generation, Box<crate::chat::emote::LoadedSets>),
+    /// The global third-party emote set load finished.
+    ChatGlobalEmotesLoaded(Box<crate::chat::emote::LoadedSets>),
 }
 
 /// One in-flight config save, or the want of one.
@@ -1153,6 +1157,12 @@ impl App {
             JobDone::EmoteImageCached(image_url, cached) => {
                 self.on_emote_image_cached(&image_url, cached);
             }
+            JobDone::ChatEmotesLoaded(channel, generation, sets) => {
+                self.on_chat_emotes_loaded(channel, generation, *sets);
+            }
+            JobDone::ChatGlobalEmotesLoaded(sets) => {
+                self.on_chat_global_emotes_loaded(*sets);
+            }
         }
     }
 
@@ -1262,6 +1272,7 @@ impl App {
                 self.config.chat_third_party_emotes = on;
                 self.publish_config();
                 self.queue_save();
+                self.chat_third_party_toggled(on);
                 Ok(Response::Ack)
             }
         }

@@ -1,21 +1,40 @@
 //! Message -> segments: Twitch emote ranges are authoritative and
-//! positional; the text between them is drawn with mention/link detection.
-//! Third-party provider resolution (7TV/BTTV/FFZ) builds on this in a later
-//! phase: a token that resolves to an emote image becomes an `Emote`
-//! segment instead of text, and a zero-width emote stacks onto the previous
-//! one by carrying `zero_width` (the renderer overlays it).
+//! positional; the text between them is tokenized for third-party codes
+//! (7TV/BTTV/FFZ, in that fixed priority after the channel sets), then
+//! mentions and links. A token that resolves to an emote image becomes an
+//! `Emote` segment instead of text, and a zero-width emote stacks onto the
+//! previous one by carrying `zero_width` (the renderer overlays it).
+//!
+//! Set loading lives here too: provider parsers (pure, fixture-tested),
+//! the fetch+disk-cache jobs, and the resolution order. Failures never
+//! block chat — a provider that cannot be reached just resolves nothing,
+//! and one info log line says which.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::rc::Rc;
 
 use siphon_shared::riffle::ChatSegment;
+use sonic_rs::JsonContainerTrait as _;
+use sonic_rs::JsonValueTrait as _;
+use sonic_rs::Value;
 
-/// One room's third-party emote sets, by provider. Empty until the room's
-/// set loads land (a later phase); Twitch ranges need none of this.
+use crate::http::Client;
+
+/// The global emote sets, loaded once for every room.
 #[derive(Debug, Default)]
-#[allow(
-    dead_code,
-    reason = "provider sets are loaded and read by segment resolution in the emotes phase"
-)]
+pub struct GlobalEmotes {
+    pub seven_tv: HashMap<String, EmoteDef>,
+    pub bttv: HashMap<String, EmoteDef>,
+    pub ffz: HashMap<String, EmoteDef>,
+    pub seven_tv_loaded: bool,
+    pub bttv_loaded: bool,
+    pub ffz_loaded: bool,
+}
+
+/// One room's third-party emote sets, by provider, plus which have landed.
+#[derive(Debug, Default)]
 pub struct RoomEmotes {
     pub seven_tv_channel: HashMap<String, EmoteDef>,
     pub bttv_channel: HashMap<String, EmoteDef>,
@@ -23,6 +42,34 @@ pub struct RoomEmotes {
     pub seven_tv_loaded: bool,
     pub bttv_loaded: bool,
     pub ffz_loaded: bool,
+}
+
+/// The outcome of one set-loading pass: each provider's map when it has
+/// one (fresh from the network, or the disk cache when the network failed
+/// or the cache is still fresh).
+#[derive(Debug, Default)]
+pub struct LoadedSets {
+    pub seven_tv: Option<HashMap<String, EmoteDef>>,
+    pub bttv: Option<HashMap<String, EmoteDef>>,
+    pub ffz: Option<HashMap<String, EmoteDef>>,
+}
+
+/// Resolves one code against the room and global sets, in the fixed
+/// priority order: FFZ channel, BTTV channel, 7TV channel, FFZ global,
+/// BTTV global, 7TV global (7TV personal sets are skipped in v1).
+#[must_use]
+pub fn resolve_third_party<'a>(
+    code: &str,
+    room: &'a RoomEmotes,
+    global: &'a GlobalEmotes,
+) -> Option<&'a EmoteDef> {
+    room.ffz_channel
+        .get(code)
+        .or_else(|| room.bttv_channel.get(code))
+        .or_else(|| room.seven_tv_channel.get(code))
+        .or_else(|| global.ffz.get(code))
+        .or_else(|| global.bttv.get(code))
+        .or_else(|| global.seven_tv.get(code))
 }
 
 /// One third-party emote definition, as a provider set resolves it.
@@ -55,6 +102,9 @@ pub fn build_segments(
     twitch: &[(usize, usize, String)],
     reply_display_name: Option<&str>,
     images: &HashMap<String, u128>,
+    room: &RoomEmotes,
+    global: &GlobalEmotes,
+    third_party_on: bool,
 ) -> Vec<ChatSegment> {
     let mut segments: Vec<ChatSegment> = Vec::new();
     let mut cursor = 0usize;
@@ -69,6 +119,10 @@ pub fn build_segments(
                 &mut segments,
                 &text[cursor..start],
                 first_run.then_some(reply_display_name).flatten(),
+                images,
+                room,
+                global,
+                third_party_on,
             );
             first_run = false;
         }
@@ -90,6 +144,10 @@ pub fn build_segments(
             &mut segments,
             &text[cursor..],
             first_run.then_some(reply_display_name).flatten(),
+            images,
+            room,
+            global,
+            third_party_on,
         );
     }
     if segments.is_empty() {
@@ -110,9 +168,18 @@ fn push_text(segments: &mut Vec<ChatSegment>, text: &str) {
     }
 }
 
-/// Splits one text run on whitespace, classifying each token as a mention or
-/// a link where it plainly is one; everything else stays text (coalesced).
-fn push_text_run(segments: &mut Vec<ChatSegment>, run: &str, strip_mention: Option<&str>) {
+/// Splits one text run on whitespace, classifying each token: a third-party
+/// emote code when one resolves, else a mention or a link where it plainly
+/// is one; everything else stays text (coalesced).
+fn push_text_run(
+    segments: &mut Vec<ChatSegment>,
+    run: &str,
+    strip_mention: Option<&str>,
+    images: &HashMap<String, u128>,
+    room: &RoomEmotes,
+    global: &GlobalEmotes,
+    third_party_on: bool,
+) {
     let run = match strip_mention {
         Some(name) if !name.is_empty() => run.strip_prefix(&format!("@{name} ")).unwrap_or(run),
         _ => run,
@@ -129,7 +196,20 @@ fn push_text_run(segments: &mut Vec<ChatSegment>, run: &str, strip_mention: Opti
         let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token = &rest[..token_len];
         rest = &rest[token_len..];
-        if let Some(host) = link_host(token) {
+        let third_party = third_party_on
+            .then(|| resolve_third_party(token, room, global))
+            .flatten();
+        if let Some(def) = third_party {
+            match images.get(&def.url) {
+                Some(image) => segments.push(ChatSegment::Emote {
+                    image: *image,
+                    code: token.to_owned(),
+                    animated: def.animated,
+                    zero_width: def.zero_width,
+                }),
+                None => push_text(segments, token),
+            }
+        } else if let Some(host) = link_host(token) {
             segments.push(ChatSegment::Link { host });
         } else if let Some((login, display_name)) = mention_parts(token) {
             segments.push(ChatSegment::Mention {
@@ -164,6 +244,340 @@ fn mention_parts(token: &str) -> Option<(String, String)> {
     Some((name.to_lowercase(), name.to_owned()))
 }
 
+/// How long a cached emote set stays fresh before a refetch.
+const SET_TTL_MS: i64 = 3_600_000;
+/// Byte cap on one provider set response (7TV sets run to megabytes).
+const SET_FETCH_LIMIT: usize = 8 * 1024 * 1024;
+
+/// `flags` bit marking a 7TV emote zero-width (stacks on the previous one).
+const SEVEN_TV_ZERO_WIDTH: u64 = 1 << 5;
+
+/// The directory provider set payloads are cached in.
+fn sets_dir() -> Option<PathBuf> {
+    Some(
+        dirs::data_local_dir()?
+            .join(crate::config::APP_ID)
+            .join("emotes")
+            .join("sets"),
+    )
+}
+
+fn set_path(key: &str) -> Option<PathBuf> {
+    Some(sets_dir()?.join(format!("{key}.json")))
+}
+
+/// Reads one cached set payload: `(fetched_at_ms, body)`.
+async fn read_cached_set(key: &str) -> Option<(i64, Value)> {
+    let path = set_path(key)?;
+    let bytes = compio::fs::read(&path).await.ok()?;
+    let wrapper: Value = sonic_rs::from_slice(&bytes).ok()?;
+    let fetched_at = wrapper["fetched_at_ms"].as_i64()?;
+    let payload = wrapper["payload"].clone();
+    if payload.is_null() {
+        return None;
+    }
+    Some((fetched_at, payload))
+}
+
+/// Writes one set payload with its fetched-at stamp.
+async fn write_cached_set(key: &str, body: &Value) {
+    let Some(path) = set_path(key) else {
+        return;
+    };
+    if let Some(dir) = path.parent()
+        && let Err(error) = compio::fs::create_dir_all(dir).await
+    {
+        tracing::info!(target: "chat", "could not create emote set cache {dir:?}: {error}");
+        return;
+    }
+    let wrapper = sonic_rs::json!({
+        "fetched_at_ms": crate::time::now_ms(),
+        "payload": body,
+    });
+    let Ok(bytes) = sonic_rs::to_vec(&wrapper) else {
+        return;
+    };
+    if let Err(error) = compio::fs::write(&path, bytes).await.0 {
+        tracing::info!(target: "chat", "could not cache emote set {key}: {error}");
+    }
+}
+
+/// One JSON GET, `None` on any transport or parse failure.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_json(client: &Client, url: &str) -> Option<Value> {
+    let bytes = crate::gql::fetch_bytes(client, url, SET_FETCH_LIMIT)
+        .await
+        .ok()?;
+    sonic_rs::from_slice(&bytes).ok()
+}
+
+/// One provider set's load: a still-fresh disk cache wins; otherwise fetch,
+/// cache, and fall back to whatever the disk holds when the fetch fails.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn load_provider_set<Fut>(key: &str, provider: &str, fetch: Fut) -> Option<Value>
+where
+    Fut: Future<Output = Option<Value>>,
+{
+    let cached = read_cached_set(key).await;
+    if let Some((fetched_at, body)) = &cached
+        && crate::time::now_ms() - fetched_at < SET_TTL_MS
+    {
+        return Some(body.clone());
+    }
+    if let Some(body) = fetch.await {
+        write_cached_set(key, &body).await;
+        Some(body)
+    } else {
+        tracing::info!(
+            target: "chat",
+            "{provider} emote set {key} unavailable; using the cached copy if there is one"
+        );
+        cached.map(|(_, body)| body)
+    }
+}
+
+/// The 7TV set object a channel's user payload names: embedded in the user
+/// response, or fetched by the id either spelling carries.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_seven_tv_channel_set(client: &Client, channel_id: u64) -> Option<Value> {
+    let user = fetch_json(
+        client,
+        &format!("https://7tv.io/v3/users/twitch/{channel_id}"),
+    )
+    .await?;
+    if user["emote_set"]["emotes"].is_array() {
+        return Some(user["emote_set"].clone());
+    }
+    let set_id = user["emote_set_id"]
+        .as_str()
+        .or_else(|| user["connections"][0]["emote_set_id"].as_str())?;
+    fetch_json(client, &format!("https://7tv.io/v3/emote-sets/{set_id}")).await
+}
+
+/// Loads every global set (7TV, BTTV, FFZ), disk-cached.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+#[allow(
+    clippy::large_futures,
+    reason = "a cold set-loading job; boxing every provider future would churn the loader for no hot-path gain"
+)]
+pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
+    let seven = load_provider_set(
+        "7tv-global",
+        "7TV",
+        fetch_json(client, "https://7tv.io/v3/emote-sets/global"),
+    )
+    .await
+    .map(|body| parse_seven_tv_set(&body));
+    let bttv = load_provider_set(
+        "bttv-global",
+        "BTTV",
+        fetch_json(client, "https://api.betterttv.net/3/cached/emotes/global"),
+    )
+    .await
+    .map(|body| parse_bttv_list(&body));
+    let ffz = load_provider_set(
+        "ffz-global",
+        "FFZ",
+        fetch_json(client, "https://api.frankerfacez.com/v1/set/global"),
+    )
+    .await
+    .map(|body| parse_ffz_global(&body));
+    LoadedSets {
+        seven_tv: seven,
+        bttv,
+        ffz,
+    }
+}
+
+/// Loads one channel's sets (7TV, BTTV, FFZ), disk-cached per channel.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+#[allow(
+    clippy::large_futures,
+    reason = "a cold set-loading job; boxing every provider future would churn the loader for no hot-path gain"
+)]
+pub async fn load_room_sets(client: &Rc<Client>, channel_id: u64) -> LoadedSets {
+    let seven = load_provider_set(
+        &format!("7tv-{channel_id}"),
+        "7TV",
+        fetch_seven_tv_channel_set(client, channel_id),
+    )
+    .await
+    .map(|body| parse_seven_tv_set(&body));
+    let bttv = load_provider_set(
+        &format!("bttv-{channel_id}"),
+        "BTTV",
+        fetch_json(
+            client,
+            &format!("https://api.betterttv.net/3/cached/users/twitch/{channel_id}"),
+        ),
+    )
+    .await
+    .map(|body| {
+        let mut merged = parse_bttv_list(&body["channelEmotes"]);
+        merged.extend(parse_bttv_list(&body["sharedEmotes"]));
+        merged
+    });
+    let ffz = load_provider_set(
+        &format!("ffz-{channel_id}"),
+        "FFZ",
+        fetch_json(
+            client,
+            &format!("https://api.frankerfacez.com/v1/room/id/{channel_id}"),
+        ),
+    )
+    .await
+    .map(|body| parse_ffz_room(&body));
+    LoadedSets {
+        seven_tv: seven,
+        bttv,
+        ffz,
+    }
+}
+
+/// Prefixes a CDN-relative URL (`//cdn…/x`) into an absolute one.
+fn absolute_url(url: &str) -> String {
+    url.strip_prefix("//")
+        .map_or_else(|| url.to_owned(), |rest| format!("https://{rest}"))
+}
+
+/// Parses a 7TV emote-set object (`{emotes: [{name, data: {animated, flags,
+/// tags, host: {url, files}}}]}`) keyed by code. The 2x WebP is the image.
+#[must_use]
+pub fn parse_seven_tv_set(value: &Value) -> HashMap<String, EmoteDef> {
+    let mut out = HashMap::new();
+    let Some(emotes) = value["emotes"].as_array() else {
+        return out;
+    };
+    for entry in emotes {
+        let data = &entry["data"];
+        let Some(code) = entry["name"].as_str().or_else(|| data["name"].as_str()) else {
+            continue;
+        };
+        let Some(host) = data["host"]["url"].as_str() else {
+            continue;
+        };
+        let files = data["host"]["files"].as_array();
+        let file = files.and_then(|list| {
+            list.iter()
+                .find(|f| f["name"].as_str() == Some("2x.webp"))
+                .or_else(|| {
+                    list.iter()
+                        .find(|f| f["name"].as_str().is_some_and(|n| n.ends_with("2x.webp")))
+                })
+                .or_else(|| list.iter().find(|f| f["format"].as_str() == Some("WEBP")))
+                .or_else(|| list.first())
+        });
+        let Some(file_name) = file.and_then(|f| f["name"].as_str()) else {
+            continue;
+        };
+        let flags = data["flags"]
+            .as_u64()
+            .or_else(|| entry["flags"].as_u64())
+            .unwrap_or(0);
+        let zero_width = flags & SEVEN_TV_ZERO_WIDTH != 0
+            || data["tags"].as_array().is_some_and(|tags| {
+                tags.iter().any(|tag| {
+                    tag.as_str().is_some_and(|t| {
+                        t.eq_ignore_ascii_case("zero-width") || t.eq_ignore_ascii_case("zerowidth")
+                    })
+                })
+            });
+        let url = absolute_url(&format!("{host}/{file_name}"));
+        out.insert(
+            code.to_owned(),
+            EmoteDef {
+                code: code.to_owned(),
+                url,
+                animated: data["animated"].as_bool().unwrap_or(false),
+                zero_width,
+            },
+        );
+    }
+    out
+}
+
+/// Parses a BTTV emote list (`[{id, code, animated, …}]`) keyed by code.
+#[must_use]
+pub fn parse_bttv_list(value: &Value) -> HashMap<String, EmoteDef> {
+    let mut out = HashMap::new();
+    let Some(emotes) = value.as_array() else {
+        return out;
+    };
+    for entry in emotes {
+        let (Some(code), Some(id)) = (entry["code"].as_str(), entry["id"].as_str()) else {
+            continue;
+        };
+        let animated = entry["animated"].as_bool().unwrap_or(false);
+        let size = if animated {
+            "2x.webp"
+        } else {
+            "static/2x.webp"
+        };
+        let zero_width = entry["modifier"].as_bool() == Some(true)
+            || entry["modifiers"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty());
+        out.insert(
+            code.to_owned(),
+            EmoteDef {
+                code: code.to_owned(),
+                url: format!("https://cdn.betterttv.net/emote/{id}/{size}"),
+                animated,
+                zero_width,
+            },
+        );
+    }
+    out
+}
+
+/// Parses one FFZ emote list (`[{id, name, animated, modifier, urls}]`).
+fn parse_ffz_list(value: &Value) -> HashMap<String, EmoteDef> {
+    let mut out = HashMap::new();
+    let Some(emotes) = value.as_array() else {
+        return out;
+    };
+    for entry in emotes {
+        let Some(code) = entry["name"].as_str() else {
+            continue;
+        };
+        let urls = &entry["urls"];
+        let Some(url) = urls["2"].as_str().or_else(|| urls["1"].as_str()) else {
+            continue;
+        };
+        let zero_width = entry["modifier"].as_bool() == Some(true)
+            || entry["is_modifier"].as_bool() == Some(true);
+        out.insert(
+            code.to_owned(),
+            EmoteDef {
+                code: code.to_owned(),
+                url: absolute_url(url),
+                animated: entry["animated"].as_bool().unwrap_or(false),
+                zero_width,
+            },
+        );
+    }
+    out
+}
+
+/// Parses the FFZ global set (`{set: {emotes: […]}}`).
+#[must_use]
+pub fn parse_ffz_global(value: &Value) -> HashMap<String, EmoteDef> {
+    parse_ffz_list(&value["set"]["emotes"])
+}
+
+/// Parses an FFZ room payload (`{sets: {<id>: {emotes: […]}}}`): every set
+/// the room lists, merged by code.
+#[must_use]
+pub fn parse_ffz_room(value: &Value) -> HashMap<String, EmoteDef> {
+    let mut out = HashMap::new();
+    if let Some(sets) = value["sets"].as_object() {
+        for (_, set) in sets {
+            out.extend(parse_ffz_list(&set["emotes"]));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -189,12 +603,28 @@ mod tests {
         let text = "hi Kappa bye";
         let ranges = [(3, 8, "25".to_owned())];
         // Before the download: the code as text, nothing lost.
-        let early = build_segments(text, &ranges, None, &HashMap::new());
+        let early = build_segments(
+            text,
+            &ranges,
+            None,
+            &HashMap::new(),
+            &RoomEmotes::default(),
+            &GlobalEmotes::default(),
+            true,
+        );
         assert_eq!(text_of(&early), text);
         // After: the image segment carries the code for fallback/tips.
         let mut images = HashMap::new();
         images.insert(twitch_image_url("25"), 42u128);
-        let late = build_segments(text, &ranges, None, &images);
+        let late = build_segments(
+            text,
+            &ranges,
+            None,
+            &images,
+            &RoomEmotes::default(),
+            &GlobalEmotes::default(),
+            true,
+        );
         assert!(matches!(
             &late[1],
             ChatSegment::Emote { image: 42, code, .. } if code == "Kappa"
@@ -203,7 +633,15 @@ mod tests {
 
     #[test]
     fn a_reply_leading_mention_is_stripped_for_display() {
-        let segments = build_segments("@Bob hello there", &[], Some("Bob"), &HashMap::new());
+        let segments = build_segments(
+            "@Bob hello there",
+            &[],
+            Some("Bob"),
+            &HashMap::new(),
+            &RoomEmotes::default(),
+            &GlobalEmotes::default(),
+            true,
+        );
         assert_eq!(text_of(&segments), "hello there");
     }
 
@@ -214,6 +652,9 @@ mod tests {
             &[],
             None,
             &HashMap::new(),
+            &RoomEmotes::default(),
+            &GlobalEmotes::default(),
+            true,
         );
         assert!(segments.iter().any(|segment| matches!(
             segment,
@@ -223,5 +664,152 @@ mod tests {
             segment,
             ChatSegment::Link { host } if host == "Example.com"
         )));
+    }
+
+    fn def(code: &str, url: &str) -> EmoteDef {
+        EmoteDef {
+            code: code.to_owned(),
+            url: url.to_owned(),
+            animated: false,
+            zero_width: false,
+        }
+    }
+
+    #[test]
+    fn third_party_resolution_follows_the_fixed_priority() {
+        let mut room = RoomEmotes::default();
+        room.seven_tv_channel
+            .insert("X".to_owned(), def("X", "7tv-channel"));
+        room.bttv_channel
+            .insert("X".to_owned(), def("X", "bttv-channel"));
+        room.ffz_channel
+            .insert("X".to_owned(), def("X", "ffz-channel"));
+        let mut global = GlobalEmotes::default();
+        global.ffz.insert("X".to_owned(), def("X", "ffz-global"));
+        global.bttv.insert("X".to_owned(), def("X", "bttv-global"));
+        global
+            .seven_tv
+            .insert("X".to_owned(), def("X", "7tv-global"));
+        assert_eq!(
+            resolve_third_party("X", &room, &global).expect("def").url,
+            "ffz-channel"
+        );
+        room.ffz_channel.clear();
+        assert_eq!(
+            resolve_third_party("X", &room, &global).expect("def").url,
+            "bttv-channel"
+        );
+        room.bttv_channel.clear();
+        assert_eq!(
+            resolve_third_party("X", &room, &global).expect("def").url,
+            "7tv-channel"
+        );
+        room.seven_tv_channel.clear();
+        assert_eq!(
+            resolve_third_party("X", &room, &global).expect("def").url,
+            "ffz-global"
+        );
+        assert_eq!(resolve_third_party("nope", &room, &global), None);
+    }
+
+    #[test]
+    fn third_party_tokens_become_segments_and_zero_width_stacks() {
+        let mut room = RoomEmotes::default();
+        room.seven_tv_channel
+            .insert("wide".to_owned(), def("wide", "https://cdn/wide.webp"));
+        let mut zw = def("zw", "https://cdn/zw.webp");
+        zw.zero_width = true;
+        room.seven_tv_channel.insert("zw".to_owned(), zw);
+        let images: HashMap<String, u128> = [
+            ("https://cdn/wide.webp".to_owned(), 1u128),
+            ("https://cdn/zw.webp".to_owned(), 2u128),
+        ]
+        .into_iter()
+        .collect();
+        let segments = build_segments(
+            "wide zw done",
+            &[],
+            None,
+            &images,
+            &room,
+            &GlobalEmotes::default(),
+            true,
+        );
+        assert!(matches!(
+            &segments[0],
+            ChatSegment::Emote {
+                image: 1,
+                zero_width: false,
+                ..
+            }
+        ));
+        // The zero-width code follows its base emote, flagged for overlay.
+        assert!(segments.iter().any(|segment| matches!(
+            segment,
+            ChatSegment::Emote {
+                image: 2,
+                zero_width: true,
+                ..
+            }
+        )));
+        assert_eq!(text_of(&segments), "wide zw done");
+        // Off means no third-party segments at all (Twitch ranges unaffected).
+        let off = build_segments(
+            "wide zw done",
+            &[],
+            None,
+            &images,
+            &room,
+            &GlobalEmotes::default(),
+            false,
+        );
+        assert_eq!(text_of(&off), "wide zw done");
+    }
+
+    #[test]
+    fn provider_fixtures_parse() {
+        let seven: Value = sonic_rs::from_str(
+            r#"{"emotes":[
+                {"name":"wide","data":{"animated":true,"flags":32,"host":{"url":"//cdn.7tv.app/emote/AAA","files":[{"name":"1x.webp","format":"WEBP"},{"name":"2x.webp","format":"WEBP"},{"name":"2x.gif","format":"GIF"}]}}},
+                {"name":"plain","data":{"animated":false,"flags":0,"host":{"url":"//cdn.7tv.app/emote/BBB","files":[{"name":"1x.webp","format":"WEBP"}]}}}
+            ]}"#,
+        )
+        .expect("fixture");
+        let parsed = parse_seven_tv_set(&seven);
+        let wide = parsed.get("wide").expect("wide");
+        assert_eq!(wide.url, "https://cdn.7tv.app/emote/AAA/2x.webp");
+        assert!(wide.animated && wide.zero_width);
+        assert!(!parsed.get("plain").expect("plain").zero_width);
+
+        let bttv: Value = sonic_rs::from_str(
+            r#"[{"id":"e1","code":"wave","animated":false},{"id":"e2","code":"spin","animated":true,"modifier":true}]"#,
+        )
+        .expect("fixture");
+        let parsed = parse_bttv_list(&bttv);
+        assert_eq!(
+            parsed.get("wave").expect("wave").url,
+            "https://cdn.betterttv.net/emote/e1/static/2x.webp"
+        );
+        let spin = parsed.get("spin").expect("spin");
+        assert_eq!(spin.url, "https://cdn.betterttv.net/emote/e2/2x.webp");
+        assert!(spin.zero_width);
+
+        let ffz_room: Value = sonic_rs::from_str(
+            r#"{"sets":{"1":{"emotes":[{"id":9,"name":"mod","urls":{"1":"//cdn.frankerfacez.com/emote/9/1","2":"//cdn.frankerfacez.com/emote/9/2"},"modifier":true}]}}}"#,
+        )
+        .expect("fixture");
+        let parsed = parse_ffz_room(&ffz_room);
+        let emote = parsed.get("mod").expect("mod");
+        assert_eq!(emote.url, "https://cdn.frankerfacez.com/emote/9/2");
+        assert!(emote.zero_width);
+
+        let ffz_global: Value = sonic_rs::from_str(
+            r#"{"set":{"emotes":[{"id":3,"name":"g","urls":{"1":"//cdn.frankerfacez.com/emote/3/1"}}]}}"#,
+        )
+        .expect("fixture");
+        assert_eq!(
+            parse_ffz_global(&ffz_global).get("g").expect("g").url,
+            "https://cdn.frankerfacez.com/emote/3/1"
+        );
     }
 }
