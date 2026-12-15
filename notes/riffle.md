@@ -279,7 +279,11 @@ lane: object ids are lane-global but completion order across classes is not
 per-lane mark would silently doom in-flight video objects whenever an audio
 object completed first. Delivered and dropped counts and
 the last unit's lane/`pts` live in the UI; they are not the daemon's numbers,
-and `ConnStats` stays the send side.
+and `ConnStats` stays the send side. Completed units queue in the sink and
+the receiver task awaits feed space before reading more, so a decoder-side
+backlog backpressures the carrier instead of dropping whole units (the
+drop-on-full behaviour it replaced lost ~560 packets to the lane-open
+burst; the queue is bounded in practice by the daemon's buffer-ahead cap).
 
 ## Audio
 

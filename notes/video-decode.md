@@ -195,10 +195,14 @@ End to end on this box (ADL-N iGPU): a real Twitch 60 fps stream at 720p60
 realtime with underruns confined to startup. A generated 1920x1080@60 mock
 fixture (120×2 s TS segments through `servermock`) reaches the same steady
 state at release speed — ~60 fps of puts, audio at the nominal packet rate,
-0 late / seek-dropped / producer drops in the steady minute — after a
-~2.5 min convergence from sub-realtime consumption; the startup burst
-costs ring-overflow samples (counted, then frozen) and most of the
-underruns, which is the known residual. What it took, beyond the path
+0 late / seek-dropped / producer / feed / sample drops in steady windows,
+underruns frozen after the startup burst. Two residuals remain measured
+on this box: a startup stall (a ~10 s decode-thread block during the
+initial burst in some runs; underruns spike then freeze), and presented
+frames at ~14–16/s against 60 puts/s — full draws are the pacer (held
+frames bypass the renderer, and the fast tick + animation-frame chain
+only partly lift it), so most puts are overwritten in the slot unseen.
+What it took, beyond the path
 above:
 
 - The VA-API surface pool must be pre-sized (64 surfaces, `sw_format` set —
@@ -223,6 +227,21 @@ above:
 - The audio output stream starts on the first produced samples (and
   pauses across a seek) instead of at thread start: an empty ring waiting
   on the lane open counted as underruns, dozens before the first packet.
+- Decoded frames queue pending and flush to the slot as the audio clock
+  reaches them (one per packet, waiting at a 16-frame bound for the
+  surface pool): putting frames as decoded presents each producer batch
+  seconds early, then freezes — measured as slot pts frozen for seconds,
+  then jumping ~10 s. Sleeping the decode thread to pace puts was tried
+  and rejected: it stalls the audio decoding the clock runs on.
+- The feed into the decoder queues and drains with backpressure instead
+  of dropping on a full channel (and the client's media queue awaits
+  space instead of `try_send`): the lane-open burst overflowed both and
+  dropped ~560 packets / ~118k audio samples that now arrive whole. The
+  ring is sized for the daemon's full buffer-ahead (16 s), not 2 s.
+- The watch tick runs at display cadence (16 ms) while watching and
+  keeps an animation-frame registration pending: without it the
+  damage-driven UI draws only on incidental events and held frames
+  never map new video (~4 presented frames/s at the 250 ms tick).
 - Raw decode capacity of this iGPU (ffmpeg VA-API, looping 1080p60 file):
   aggregate throughput saturates at ~350 fps — 1 stream 171 fps, 2×~127,
   3×~96, 4×~80, 6×~57 (borderline), 9×~38. Four 1080p60 streams are
