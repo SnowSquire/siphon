@@ -25,6 +25,7 @@ use raw_window_handle::HasDisplayHandle as _;
 use raw_window_handle::HasWindowHandle as _;
 use raw_window_handle::RawDisplayHandle;
 use raw_window_handle::RawWindowHandle;
+use tracing::info;
 use tracing::warn;
 use zgui::geom::Device;
 use zgui::geom::Size;
@@ -62,6 +63,10 @@ pub struct Chain {
     /// The present sequence: unavailable, ready to acquire, or one frame
     /// acquired and awaiting submit.
     phase: Cell<PresentPhase>,
+    /// The last swapchain surface colorspace this chain logged, so a
+    /// recreation (or a format the driver swaps under us) is visible in
+    /// the log exactly once instead of per frame.
+    space_note: Cell<Option<String>>,
 }
 
 /// The present lifecycle of one swapchain.
@@ -258,6 +263,7 @@ impl Chain {
             display: Rc::clone(display),
             hwnd: hwnd_raw,
             phase: Cell::new(PresentPhase::Ready),
+            space_note: Cell::new(None),
         };
         this.resize(width, height);
         Ok(this)
@@ -343,6 +349,13 @@ impl Chain {
         // format actually changes; resizing at the same extent is what
         // performs it (and is a no-op when the format stayed the same).
         self.resize(self.width, self.height);
+        info!(
+            target: "ui",
+            "display: HDR hint {} (sdrWhite {:.0} nits, peak {:.0} nits)",
+            if want { "on" } else { "off" },
+            self.sdr_white(),
+            self.peak()
+        );
     }
 
     pub const fn wait_for_frame(&self, _timeout_ms: u32) -> bool {
@@ -394,6 +407,21 @@ impl Chain {
             self.phase.set(phase);
             return None;
         }
+        // Log the container the driver actually picked for this
+        // swapchain, once per change: the colors here are the difference
+        // between the SDR container grading like Windows G22 (piecewise
+        // sRGB) and it grading like something else entirely.
+        let space = sc_frame.color_space;
+        // SAFETY: `sc_frame.fbo` is the live image just acquired.
+        let format = unsafe { (*sc_frame.fbo).params.format };
+        let note = format!(
+            "format {format:?} primaries {:?} transfer {:?} max_luma {:.0} max_cll {:.0}",
+            space.primaries, space.transfer, space.hdr.max_luma, space.hdr.max_cll
+        );
+        if self.space_note.take().as_ref() != Some(&note) {
+            info!(target: "ui", "swapchain surface: {note}");
+        }
+        self.space_note.set(Some(note));
         let mut frame = pl::pl_frame::default();
         // SAFETY: `sc_frame` describes a live image from this swapchain, and
         // the frame borrows only its color metadata and texture handle.
