@@ -169,7 +169,9 @@ Not in a separate crate: the spike is gone (`notes/linux-port.md`). It lands in
 
 Above the seam: demuxer, decoder, the stream clock from `player.rs`, and the
 container-color fix-up (`player.rs` — HEVC overwrites `avctx->color_*` from a VUI
-that says nothing while the container says BT.2020/PQ). Audio stays out of scope.
+that says nothing while the container says BT.2020/PQ). Audio decode plus
+`cpal` output lives in the same module (`AudioDecoder`, the ring and the
+audio-master clock in `player.rs`).
 
 ## Milestones
 
@@ -184,6 +186,34 @@ that says nothing while the container says BT.2020/PQ). Audio stays out of scope
 4. Windows D3D12 Video on the existing device and import path, verified on the
    desktop against the Vulkan Video path it replaces.
 5. Delete `crates/video`. (Done; the crate is gone.)
+
+## Measured live (2026-12-14)
+
+End to end on this box (ADL-N iGPU): a real Twitch 60 fps stream at 720p60
+(anonymous-token variant cap) plays sustained at exactly 60.0 fps of puts
+(300 frames per 5 s), 0 late, 0 seek-dropped, 0 producer drops, audio at
+realtime with underruns confined to startup. What it took, beyond the path
+above:
+
+- The VA-API surface pool must be pre-sized (64 surfaces, `sw_format` set —
+  current FFmpeg's frames init rejects the context without it). At the
+  default pool the decoder stalls on surface exhaustion, coupling decode
+  rate to the present rate (~4 fps of puts with the decode thread blocked
+  in the driver, not computing).
+- The client's read future must never be dropped mid-flight (split
+  reader/writer halves, pinned read): cancelling a submitted socket read
+  loses the bytes the kernel already copied and desyncs the frame stream
+  (measured: garbage 1.24 GB length after ~85 s of media traffic).
+- The TS audio config's `timescale` must be the TS clock (90 kHz), not the
+  AAC sample rate the parser reports — the parser's value inflated the
+  audio clock by 90000/sample_rate and every video frame read as late.
+- Producer replay dedup keys on (segment, per-track index), not scalar-max
+  pts: video pts are non-monotonic in decode order, so a pts frontier
+  falsely skips B-frames behind a P-frame.
+- Raw decode capacity of this iGPU (ffmpeg VA-API, looping 1080p60 file):
+  aggregate throughput saturates at ~350 fps — 1 stream 171 fps, 2×~127,
+  3×~96, 4×~80, 6×~57 (borderline), 9×~38. Four 1080p60 streams are
+  comfortable; nine (540 fps) are not possible on this hardware.
 
 ## Open
 

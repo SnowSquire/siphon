@@ -246,7 +246,12 @@ counted: `dropped_video` in `LaneView`, summed per lane into `ConnStats`, and
 second — an AU that just went by is the one the client is about to present, so
 dropping it would stutter far more often than it saves a byte, and one second of
 slack covers a report interval and a segment's jitter. Nothing else is trimmed:
-an object is shipped or not shipped. Datagram send failures are counted too, on
+an object is shipped or not shipped. A `Live` report anchors the estimate one
+`buffer_ms` behind the live edge (the client consumes from the tail of its
+buffer, not at the edge), and never moves it backward: the window's edge can
+lag what the producer already sent, and re-anchoring to it directly would jump
+the playhead past unsent access units — measured at 540 video AUs dropped at
+the first heartbeat before this fix. Datagram send failures are counted too, on
 `ConnStats::lost`, because a carrier that refuses a datagram is the local half of
 "lost" and has to be visible beside the network's half.
 
@@ -260,8 +265,12 @@ out of order and two objects or two lanes may interleave. An object is never
 delivered partial:
 if a fragment is missing when a newer `obj_id` on the lane completes, or the
 500 ms deadline passes, the whole object is dropped and counted by class. An
-`obj_id` at or below the lane's high-water mark is discarded, which is also what
-makes the duplicated audio object arrive once. Delivered and dropped counts and
+`obj_id` at or below its class's high-water mark is discarded, which is also what
+makes the duplicated audio object arrive once. The mark is per class, not per
+lane: object ids are lane-global but completion order across classes is not
+(the sender drains audio ahead of low-priority, behind-edge video), so a
+per-lane mark would silently doom in-flight video objects whenever an audio
+object completed first. Delivered and dropped counts and
 the last unit's lane/`pts` live in the UI; they are not the daemon's numbers,
 and `ConnStats` stays the send side.
 
