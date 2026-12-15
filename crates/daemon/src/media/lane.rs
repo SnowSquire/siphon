@@ -280,13 +280,24 @@ impl Carrier {
 pub struct MediaSender {
     high: kanal::Sender<Vec<u8>>,
     low: kanal::Sender<Vec<u8>>,
-    /// A datagram was queued: wake the sender task.
-    queued: Rc<WakeList>,
-    /// The sender drained: wake the producers waiting for space.
-    space: Rc<WakeList>,
+    wake: SendWake,
     pool: DatagramPool,
     carrier: Carrier,
     stats: Rc<MediaStats>,
+}
+
+/// The sender task's wake state, shared with every producer clone.
+#[derive(Clone, Default)]
+struct SendWake {
+    /// A datagram was queued: wake the sender task.
+    queued: Rc<WakeList>,
+    /// The pipe out buffer drained: retry the held frame. A flag, not just
+    /// a wake, because the park latch cannot see a `held` item — without
+    /// it a resume wake re-parks forever and the lane wedges after the
+    /// first full buffer.
+    retry: Rc<Cell<bool>>,
+    /// The sender drained: wake the producers waiting for space.
+    space: Rc<WakeList>,
 }
 
 impl MediaSender {
@@ -312,15 +323,13 @@ impl MediaSender {
     fn spawn(carrier: Carrier) -> Self {
         let (high_tx, high_rx) = kanal::bounded(QUEUE_DEPTH);
         let (low_tx, low_rx) = kanal::bounded(QUEUE_DEPTH);
-        let queued = Rc::new(WakeList::default());
-        let space = Rc::new(WakeList::default());
+        let wake = SendWake::default();
         let pool = DatagramPool::default();
         let stats = Rc::new(MediaStats::default());
         compio::runtime::spawn(run(
             high_rx,
             low_rx,
-            Rc::clone(&queued),
-            Rc::clone(&space),
+            wake.clone(),
             carrier.clone(),
             pool.clone(),
             Rc::clone(&stats),
@@ -329,8 +338,7 @@ impl MediaSender {
         Self {
             high: high_tx,
             low: low_tx,
-            queued,
-            space,
+            wake,
             pool,
             carrier,
             stats,
@@ -346,7 +354,8 @@ impl MediaSender {
     /// for QUIC, whose queue is the carrier's rather than the loop's.
     pub fn resume(&self) {
         if self.carrier.is_pipe() {
-            self.queued.wake_all();
+            self.wake.retry.set(true);
+            self.wake.queued.wake_all();
         }
     }
 }
@@ -367,7 +376,7 @@ impl Sink for MediaSender {
             if !queue.is_full() {
                 return Poll::Ready(());
             }
-            self.space.park(context);
+            self.wake.space.park(context);
             if queue.is_full() {
                 Poll::Pending
             } else {
@@ -379,7 +388,7 @@ impl Sink for MediaSender {
         let mut buffer = self.pool.take();
         buffer.extend_from_slice(datagram);
         match queue.try_send(buffer) {
-            Ok(true) => self.queued.wake_all(),
+            Ok(true) => self.wake.queued.wake_all(),
             // `Ok(false)` is a race with another producer filling the last
             // slot; the next `offer` waits again. `Err` is the sender task
             // gone, and that datagram is lost.
@@ -434,8 +443,7 @@ async fn send_priority(
 async fn run(
     high: kanal::Receiver<Vec<u8>>,
     low: kanal::Receiver<Vec<u8>>,
-    queued: Rc<WakeList>,
-    space: Rc<WakeList>,
+    wake: SendWake,
     carrier: Carrier,
     pool: DatagramPool,
     stats: Rc<MediaStats>,
@@ -449,7 +457,7 @@ async fn run(
             | send_priority(&carrier, &pool, &stats, &mut held_low, &low).await;
         if sent {
             // Room was freed: every producer waiting for it may go on.
-            space.wake_all();
+            wake.space.wake_all();
             carrier.notify();
         }
         if high.is_closed() && low.is_closed() {
@@ -459,9 +467,15 @@ async fn run(
         // Park until an offer or a resume wakes us. The queue is the latch:
         // a datagram offered between the drain above and the park is still
         // in it, so this second look is what closes the race. The waker
-        // only saves a poll.
+        // only saves a poll. A `held` frame is invisible to that latch, so
+        // `resume` sets `retry` as well as waking: the flag closes the
+        // same race for the held frame, and is cleared on the retry pass
+        // so a still-full buffer re-parks instead of spinning.
         poll_fn(|context| {
-            queued.park(context);
+            wake.queued.park(context);
+            if wake.retry.replace(false) {
+                return Poll::Ready(());
+            }
             let pending = (held_high.is_none() && !high.is_empty())
                 || (held_low.is_none() && !low.is_empty());
             if pending {

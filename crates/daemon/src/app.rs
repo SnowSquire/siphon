@@ -1585,6 +1585,25 @@ impl App {
                 .buffer_ms
                 .clamp(crate::lane::MIN_BUFFER_MS, crate::lane::MAX_BUFFER_MS),
         );
+        // A live lane's estimate also trails the producer's own sent
+        // frontier by one buffer: the window's edge can lag what the
+        // producer already sent (segments dispatch to consumers before
+        // the window publishes them), and anchoring to the lagging edge
+        // balloons `ahead` and pauses the producer for the whole lag.
+        // `position_of` already never moves the estimate backward, so
+        // seeding `current` with the sent frontier keeps the estimate
+        // glued to `sent - buffer` whenever the window lags behind it.
+        let current_ms = match playback.position {
+            PlaybackPosition::Live => {
+                let sent_ms = conn.lanes.handle(key).map_or(0, |handle| handle.sent_ms());
+                Some(
+                    current_ms
+                        .unwrap_or(0)
+                        .max(sent_ms.saturating_sub(buffer_ms)),
+                )
+            }
+            PlaybackPosition::Absolute { .. } => current_ms,
+        };
         let position_ms = position_of(playback.position, place, current_ms, buffer_ms);
         let live_edge_ms = place.map(|place| place.position_ms);
         let (dropped_video, dropped_audio, sent_ms, ahead_ms) =
