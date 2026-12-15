@@ -196,17 +196,17 @@ realtime with underruns confined to startup. A generated 1920x1080@60 mock
 fixture (120×2 s TS segments through `servermock`) reaches the same steady
 state at release speed — ~60 fps of puts, audio at the nominal packet rate,
 0 late / seek-dropped / producer / feed / sample drops in steady windows,
-underruns frozen after the startup burst. Two residuals remain measured
-on this box: a startup stall (a ~10 s decode-thread block during the
-initial burst in some runs; underruns spike then freeze), and presented
-frames below the put rate (14–60/s across runs — 60/s sustained for 30 s
-in the best run, typically ~15–25/s): full draws are the pacer (held
-frames bypass the renderer; the 16 ms tick lifts it only partly, and an
-animation-frame registration chain made it worse, engaging the present
-pacer's hold), so some puts are overwritten in the slot unseen. Puts are
-spaced by pts gap in wall time (interruptible by ring occupancy) so
-catch-up bursts spread at frame cadence instead of landing between
-draws.
+presented tracking puts at ~60/s, underruns frozen after the startup
+burst. One residual remains measured on this box: a startup stall (a
+~10 s decode-thread block during the initial burst in some runs;
+underruns spike then freeze). The presented gap that preceded the slot
+queue was put bursts landing between draws and overwriting the
+one-deep slot unseen (measured: ~15–25 presented/s against 60 puts/s;
+attempts were only the draws where slot pts had changed). The slot is
+now a bounded queue the renderer pops one frame per draw, which
+absorbed the bursts and brought presented to parity with puts; wider
+spacing sleeps on the decode thread were tried first and only traded
+presented rate against audio starvation.
 What it took, beyond the path
 above:
 
@@ -243,10 +243,15 @@ above:
   space instead of `try_send`): the lane-open burst overflowed both and
   dropped ~560 packets / ~118k audio samples that now arrive whole. The
   ring is sized for the daemon's full buffer-ahead (16 s), not 2 s.
-- The watch tick runs at display cadence (16 ms) while watching and
-  keeps an animation-frame registration pending: without it the
-  damage-driven UI draws only on incidental events and held frames
-  never map new video (~4 presented frames/s at the 250 ms tick).
+- The watch tick runs at display cadence (16 ms) while watching: without
+  it the damage-driven UI draws only on incidental events and held
+  frames never map new video (~4 presented frames/s at the 250 ms tick).
+  An animation-frame registration chain was tried and removed — it
+  engaged the present pacer's hold and lowered presented rate.
+- The slot is a bounded queue (40) the renderer pops one frame per
+  draw, not one-deep latest-wins: bursts absorbed there instead of
+  overwriting unseen frames between draws (presented ≈ puts at 60/s
+  sustained once queued; see the measured paragraph above).
 - Raw decode capacity of this iGPU (ffmpeg VA-API, looping 1080p60 file):
   aggregate throughput saturates at ~350 fps — 1 stream 171 fps, 2×~127,
   3×~96, 4×~80, 6×~57 (borderline), 9×~38. Four 1080p60 streams are
