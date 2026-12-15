@@ -215,12 +215,13 @@ RESULTS:
   by 1.8 s over 900 s) — the tracker corrects the decoded timelines
   either way, which is what playback hears.
 - Speed (release, 900 s pairs): baseline 179 s/pair (5× realtime,
-  69/220 accepted) → **39 s/pair (23× realtime)** with lock retained,
+  69/220 accepted) → **21 s/pair (43× realtime)** with lock retained,
   via 8 kHz decimated GCC measurement, 10-iteration sinc refinement,
-  slice-concat correlation reorder, and iterator FFT butterflies.
-  Per-hop live cost is ~0.2 s against a 4 s hop — seamless with 20×
-  margin. Component baseline (262144-point FFT): ~20 ms/call, the
-  dominant cost; decimation quarters the number of such FFTs.
+  slice-concat correlation reorder, Stockham FFT (below), and pooled
+  scratch buffers (perf showed ~20% of wall time in page faults +
+  zeroing from per-call multi-MB allocations; pooling faulted pages
+  halved end-to-end time again). Per-hop live cost is ~0.1 s against
+  a 4 s hop — seamless with 40× margin.
   SIMD note: the project baseline is now x86-64-v3 in every build
   path (Nix defaults + repo `.cargo/config.toml`), worth ~28% on the
   FFT (14.4 ms vs ~20 ms per 262144-point transform, FMA contraction

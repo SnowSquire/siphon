@@ -50,6 +50,39 @@ impl C64 {
     }
 }
 
+// Reusable scratch buffers. GCC measurement allocates several
+// multi-megabyte spectra per window; handing the allocator fresh
+// mmap'd pages every call costs ~20% of runtime in page faults and
+// zeroing (measured). The pool keeps faulted pages in rotation.
+// Thread-local: the DSP is called from one thread at a time here,
+// and each caller thread simply gets its own pool.
+thread_local! {
+    static BUF_POOL: std::cell::RefCell<Vec<Vec<C64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_buf(n: usize) -> Vec<C64> {
+    BUF_POOL.with(|pool| {
+        pool.borrow_mut().pop().map_or_else(
+            || vec![C64::default(); n],
+            |mut buf| {
+                buf.resize(n, C64::default());
+                buf
+            },
+        )
+    })
+}
+
+fn give_buf(mut buf: Vec<C64>) {
+    buf.clear();
+    BUF_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 8 {
+            pool.push(buf);
+        }
+    });
+}
+
 /// Smallest power of two `>= n` (and at least 1).
 #[must_use]
 pub const fn next_pow2(n: usize) -> usize {
@@ -71,8 +104,9 @@ pub fn fft(data: &mut [C64], inverse: bool) {
     if n <= 1 {
         return;
     }
-    let mut src: Vec<C64> = data.to_vec();
-    let mut dst = vec![C64::default(); n];
+    let mut src = take_buf(n);
+    src[..data.len()].copy_from_slice(data);
+    let mut dst = take_buf(n);
     let mut sub_len = 2;
     while sub_len <= n {
         let half = sub_len / 2;
@@ -90,6 +124,8 @@ pub fn fft(data: &mut [C64], inverse: bool) {
         sub_len <<= 1;
     }
     data.copy_from_slice(&src);
+    give_buf(src);
+    give_buf(dst);
     if inverse {
         let scale = C64::new(1.0 / n as f64, 0.0);
         for value in data.iter_mut() {
@@ -128,9 +164,12 @@ fn stage_twiddles(len: usize, inverse: bool) -> StageTwiddles {
 }
 
 fn spectrum(signal: &[f64], n: usize) -> Vec<C64> {
-    let mut buf = vec![C64::default(); n];
+    let mut buf = take_buf(n);
     for (slot, &value) in buf.iter_mut().zip(signal.iter()) {
         *slot = C64::new(value, 0.0);
+    }
+    for slot in buf.iter_mut().skip(signal.len()) {
+        *slot = C64::default();
     }
     fft(&mut buf, false);
     buf
@@ -144,10 +183,16 @@ pub fn xcorr(a: &[f64], b: &[f64]) -> (i64, Vec<f64>) {
     let n = next_pow2(a.len() + b.len());
     let fa = spectrum(a, n);
     let fb = spectrum(b, n);
-    let mut cross: Vec<C64> = fa.iter().zip(&fb).map(|(&x, &y)| x.conj().mul(y)).collect();
+    let mut cross = take_buf(n);
+    for (slot, (&x, &y)) in cross.iter_mut().zip(fa.iter().zip(&fb)) {
+        *slot = x.conj().mul(y);
+    }
     fft(&mut cross, true);
-    let circular: Vec<f64> = cross.iter().map(|value| value.re).collect();
-    correlation_from_spectrum(&circular, a.len(), b.len())
+    let result = correlation_from_spectrum(&cross, a.len(), b.len());
+    give_buf(cross);
+    give_buf(fa);
+    give_buf(fb);
+    result
 }
 
 /// Reorder a circular correlation spectrum into ascending linear lags.
@@ -159,14 +204,14 @@ pub fn xcorr(a: &[f64], b: &[f64]) -> (i64, Vec<f64>) {
 /// (acquisition). Negative lags live at the tail of the circular
 /// array, positive at the head: two slice copies, no per-element
 /// modular arithmetic.
-fn correlation_from_spectrum(circ: &[f64], a_len: usize, b_len: usize) -> (i64, Vec<f64>) {
+fn correlation_from_spectrum(circ: &[C64], a_len: usize, b_len: usize) -> (i64, Vec<f64>) {
     let n = circ.len();
     let first = -(a_len as i64) + 1;
     let mut out = Vec::with_capacity(a_len + b_len - 1);
     if a_len > 1 {
-        out.extend_from_slice(&circ[n - (a_len - 1)..]);
+        out.extend(circ[n - (a_len - 1)..].iter().map(|value| value.re));
     }
-    out.extend_from_slice(&circ[..b_len]);
+    out.extend(circ[..b_len].iter().map(|value| value.re));
     (first, out)
 }
 
@@ -186,6 +231,7 @@ pub enum Weighting {
 
 /// Whitened cross-spectrum `conj(A)·B` under `weighting`, zeroed outside
 /// `band_hz` (and at DC). Returns `(spectrum, fft_len)`.
+#[allow(clippy::imprecise_flops)] // sqrt(x*x+y*y) over hypot: bounded magnitudes, measured faster
 fn gcc_spectrum(
     a: &[f64],
     b: &[f64],
@@ -196,32 +242,39 @@ fn gcc_spectrum(
     let n = next_pow2(a.len() + b.len());
     let fa = spectrum(a, n);
     let fb = spectrum(b, n);
-    let mut cross: Vec<C64> = Vec::with_capacity(n);
+    let mut cross = take_buf(n);
     for (index, (&x, &y)) in fa.iter().zip(&fb).enumerate() {
         if index == 0 {
-            cross.push(C64::default());
+            cross[index] = C64::default();
             continue;
         }
         if let Some((lo, hi)) = band_hz {
             let bin = index.min(n - index) as f64;
             let hz = bin * sample_rate / n as f64;
             if hz < lo || hz > hi {
-                cross.push(C64::default());
+                cross[index] = C64::default();
                 continue;
             }
         }
         let r = x.conj().mul(y);
+        // sqrt(x*x + y*y) instead of hypot: magnitudes here are FFT
+        // sums of bounded audio (<< 1e150), so overflow is impossible
+        // and hypot's branchy accuracy work is wasted speed (~5%).
         let denominator = match weighting {
-            Weighting::PhAT => r.abs(),
-            Weighting::Scot => x.abs() * y.abs(),
+            Weighting::PhAT => (r.re * r.re + r.im * r.im).sqrt(),
+            Weighting::Scot => {
+                (x.re * x.re + x.im * x.im).sqrt() * (y.re * y.re + y.im * y.im).sqrt()
+            }
             Weighting::Plain => 1.0,
         };
-        if denominator == 0.0 {
-            cross.push(C64::default());
+        cross[index] = if denominator == 0.0 {
+            C64::default()
         } else {
-            cross.push(r.mul(C64::new(1.0 / denominator, 0.0)));
-        }
+            r.mul(C64::new(1.0 / denominator, 0.0))
+        };
     }
+    give_buf(fa);
+    give_buf(fb);
     (cross, n)
 }
 
@@ -322,17 +375,19 @@ pub fn gcc_weighted(
     refine: bool,
 ) -> (f64, f64) {
     let (whitened, n) = gcc_spectrum(a, b, weighting, band_hz, sample_rate);
-    let mut circular_spectrum = whitened.clone();
+    let mut circular_spectrum = take_buf(n);
+    circular_spectrum.copy_from_slice(&whitened);
     fft(&mut circular_spectrum, true);
-    let circular: Vec<f64> = circular_spectrum.iter().map(|value| value.re).collect();
-    drop(circular_spectrum);
-    let (first, values) = correlation_from_spectrum(&circular, a.len(), b.len());
+    let (first, values) = correlation_from_spectrum(&circular_spectrum, a.len(), b.len());
+    give_buf(circular_spectrum);
     let (parabolic_lag, peak) = peak_in_range(&values, first, center, max_lag);
     if !refine {
+        give_buf(whitened);
         return (parabolic_lag, peak);
     }
     let integer_lag = peak_lag(&values, first, center, max_lag);
     let refined = refine_subsample(&whitened, n, integer_lag);
+    give_buf(whitened);
     (refined, peak)
 }
 
