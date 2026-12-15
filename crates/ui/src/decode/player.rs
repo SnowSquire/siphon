@@ -1037,13 +1037,15 @@ impl Runner {
             // due at once; putting it at decode pace lands most of it
             // between draws, overwritten unseen (measured: presented
             // == puts only with this spacing, at any draw rate). Sleep
-            // to the next frame's wall-due moment — waking early the
-            // moment the ring runs low, since this thread decodes the
-            // audio behind the frame and starving it stalls the clock
-            // the spacing follows (measured: underruns climb and late
-            // drops follow when the sleep runs unconditional). Gaps
-            // past 100 ms are discontinuities, not cadence: put now
-            // and re-anchor the spacing at the put below.
+            // to the next frame's wall-due moment, but only when the
+            // ring holds over half a second of audio: this thread
+            // decodes the audio behind the frame, and sleeping on a
+            // low ring starves it and stalls the clock the spacing
+            // follows (checked once, then slept through — waking
+            // early on ring level let catch-up bursts leak past the
+            // spacing and overwrote slots again). Gaps past 100 ms
+            // are discontinuities, not cadence: put now and
+            // re-anchor the spacing at the put below.
             if !force_all
                 && let Some((last_pts, last_wall)) = self.last_put
                 && (0..=100).contains(&(front_pts - last_pts))
@@ -1054,8 +1056,8 @@ impl Runner {
                     usize::try_from(spec.sample_rate).unwrap_or(48_000) / 2
                         * usize::from(spec.channels)
                 });
-                while Instant::now() < target && self.ring.available() > half_second {
-                    std::thread::sleep(Duration::from_millis(2).min(target - Instant::now()));
+                if self.ring.available() > half_second && Instant::now() < target {
+                    std::thread::sleep(target - Instant::now());
                 }
             }
             let frame = self
