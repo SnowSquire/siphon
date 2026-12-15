@@ -533,10 +533,14 @@ pub fn parse_bttv_list(value: &Value) -> HashMap<String, EmoteDef> {
             continue;
         };
         let animated = entry["animated"].as_bool().unwrap_or(false);
+        // An animated BTTV emote has both a live `/2x.webp` and a
+        // `/static/2x.webp` first-frame rendition (the latter is what v1
+        // draws); a static emote only has `/2x.webp` — `/static/2x.webp`
+        // 404s for it. Verified against the CDN live.
         let size = if animated {
-            "2x.webp"
-        } else {
             "static/2x.webp"
+        } else {
+            "2x.webp"
         };
         let zero_width = entry["modifier"].as_bool() == Some(true)
             || entry["modifiers"]
@@ -584,20 +588,45 @@ fn parse_ffz_list(value: &Value) -> HashMap<String, EmoteDef> {
     out
 }
 
-/// Parses the FFZ global set (`{set: {emotes: […]}}`).
+/// Parses the FFZ global sets: `{default_sets: [ids], sets: {id: {emoticons}}}`.
+/// Only the `default_sets` ids are available to every user; sets listed under
+/// the payload's `users` map are restricted to specific channels (the API
+/// docs ask clients that cannot enforce that to leave them out entirely).
 #[must_use]
 pub fn parse_ffz_global(value: &Value) -> HashMap<String, EmoteDef> {
-    parse_ffz_list(&value["set"]["emotes"])
+    let mut out = HashMap::new();
+    let defaults: Vec<String> = value["default_sets"]
+        .as_array()
+        .map_or_else(Vec::new, |list| {
+            list.iter()
+                .filter_map(|id| {
+                    id.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| id.as_u64().map(|id| id.to_string()))
+                })
+                .collect()
+        });
+    if let Some(sets) = value["sets"].as_object() {
+        for (id, set) in sets {
+            if defaults.iter().any(|default| default == id) {
+                out.extend(parse_ffz_list(&set["emoticons"]));
+            }
+        }
+    } else if value["set"].is_object() {
+        // Legacy docs shape `{set: {emoticons: [...]}}`, kept as a fallback.
+        out.extend(parse_ffz_list(&value["set"]["emoticons"]));
+    }
+    out
 }
 
-/// Parses an FFZ room payload (`{sets: {<id>: {emotes: […]}}}`): every set
-/// the room lists, merged by code.
+/// Parses an FFZ room payload (`{sets: {<id>: {emoticons: […]}}}`): every
+/// set the room lists, merged by code.
 #[must_use]
 pub fn parse_ffz_room(value: &Value) -> HashMap<String, EmoteDef> {
     let mut out = HashMap::new();
     if let Some(sets) = value["sets"].as_object() {
         for (_, set) in sets {
-            out.extend(parse_ffz_list(&set["emotes"]));
+            out.extend(parse_ffz_list(&set["emoticons"]));
         }
     }
     out
@@ -793,6 +822,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live: fetches FFZ/BTTV provider endpoints and image URLs"]
+    fn live_provider_sets_parse_and_images_resolve() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let client = Rc::new(Client::new());
+            let ffz_global = fetch_json(&client, "https://api.frankerfacez.com/v1/set/global")
+                .await
+                .expect("ffz global");
+            let ffz_global = parse_ffz_global(&ffz_global);
+            assert!(!ffz_global.is_empty(), "no FFZ default-set emotes parsed");
+            let ffz_room = fetch_json(&client, "https://api.frankerfacez.com/v1/room/id/22484632")
+                .await
+                .expect("ffz room");
+            let ffz_room = parse_ffz_room(&ffz_room);
+            assert!(!ffz_room.is_empty(), "no FFZ room emotes parsed");
+
+            let bttv_global =
+                fetch_json(&client, "https://api.betterttv.net/3/cached/emotes/global")
+                    .await
+                    .expect("bttv global");
+            let bttv_global = parse_bttv_list(&bttv_global);
+            assert!(!bttv_global.is_empty(), "no BTTV global emotes parsed");
+            let bttv_user = fetch_json(
+                &client,
+                "https://api.betterttv.net/3/cached/users/twitch/22484632",
+            )
+            .await
+            .expect("bttv channel");
+            let mut bttv_room = parse_bttv_list(&bttv_user["channelEmotes"]);
+            bttv_room.extend(parse_bttv_list(&bttv_user["sharedEmotes"]));
+            assert!(!bttv_room.is_empty(), "no BTTV channel emotes parsed");
+
+            // Every resolved static URL must actually return image bytes: one
+            // FFZ, one static BTTV and one animated BTTV (static first frame).
+            let ffz_url = ffz_room
+                .values()
+                .find(|def| !def.zero_width)
+                .or_else(|| ffz_room.values().next())
+                .expect("ffz url")
+                .url
+                .clone();
+            let bttv_static = bttv_room
+                .values()
+                .find(|def| !def.animated && !def.zero_width)
+                .expect("bttv static")
+                .url
+                .clone();
+            let bttv_animated = bttv_room
+                .values()
+                .find(|def| def.animated)
+                .expect("bttv animated")
+                .url
+                .clone();
+            for url in [&ffz_url, &bttv_static, &bttv_animated] {
+                let bytes =
+                    crate::gql::fetch_bytes(&client, url, siphon_shared::riffle::MAX_EMOTE_IMAGE)
+                        .await
+                        .unwrap_or_else(|error| panic!("{url}: {error}"));
+                assert!(!bytes.is_empty(), "{url} returned an empty body");
+                println!("image ok: {url} ({} bytes)", bytes.len());
+            }
+            println!(
+                "providers ok: ffz global={} ffz room={} bttv global={} bttv room={}",
+                ffz_global.len(),
+                ffz_room.len(),
+                bttv_global.len(),
+                bttv_room.len()
+            );
+        });
+    }
+
+    #[test]
     fn provider_fixtures_parse() {
         let seven: Value = sonic_rs::from_str(
             r#"{"emotes":[
@@ -812,16 +912,23 @@ mod tests {
         )
         .expect("fixture");
         let parsed = parse_bttv_list(&bttv);
+        // Static emote: `/2x.webp`. Animated: the static first-frame
+        // rendition is `/static/2x.webp` (verified against the CDN).
         assert_eq!(
             parsed.get("wave").expect("wave").url,
-            "https://cdn.betterttv.net/emote/e1/static/2x.webp"
+            "https://cdn.betterttv.net/emote/e1/2x.webp"
         );
         let spin = parsed.get("spin").expect("spin");
-        assert_eq!(spin.url, "https://cdn.betterttv.net/emote/e2/2x.webp");
+        assert_eq!(
+            spin.url,
+            "https://cdn.betterttv.net/emote/e2/static/2x.webp"
+        );
         assert!(spin.zero_width);
 
+        // Real FFZ shapes (2026-12-15): `emoticons`, not `emotes`; global is
+        // `default_sets` + `sets`; user-restricted sets must be skipped.
         let ffz_room: Value = sonic_rs::from_str(
-            r#"{"sets":{"1":{"emotes":[{"id":9,"name":"mod","urls":{"1":"//cdn.frankerfacez.com/emote/9/1","2":"//cdn.frankerfacez.com/emote/9/2"},"modifier":true}]}}}"#,
+            r#"{"sets":{"1":{"emoticons":[{"id":9,"name":"mod","urls":{"1":"https://cdn.frankerfacez.com/emote/9/1","2":"https://cdn.frankerfacez.com/emote/9/2"},"modifier":true}]}}}"#,
         )
         .expect("fixture");
         let parsed = parse_ffz_room(&ffz_room);
@@ -830,12 +937,20 @@ mod tests {
         assert!(emote.zero_width);
 
         let ffz_global: Value = sonic_rs::from_str(
-            r#"{"set":{"emotes":[{"id":3,"name":"g","urls":{"1":"//cdn.frankerfacez.com/emote/3/1"}}]}}"#,
+            r#"{"default_sets":[3],"sets":{
+                "3":{"emoticons":[{"id":3,"name":"g","urls":{"1":"https://cdn.frankerfacez.com/emote/3/1"}}]},
+                "99":{"emoticons":[{"id":4,"name":"restricted","urls":{"1":"https://cdn.frankerfacez.com/emote/4/1"}}]}
+            },"users":{"99":["someone"]}}"#,
         )
         .expect("fixture");
+        let parsed = parse_ffz_global(&ffz_global);
         assert_eq!(
-            parse_ffz_global(&ffz_global).get("g").expect("g").url,
+            parsed.get("g").expect("g").url,
             "https://cdn.frankerfacez.com/emote/3/1"
+        );
+        assert!(
+            !parsed.contains_key("restricted"),
+            "user-restricted global sets must be skipped"
         );
     }
 }
