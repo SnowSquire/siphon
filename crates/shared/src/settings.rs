@@ -159,6 +159,81 @@ impl Default for ChannelPrefs {
     }
 }
 
+/// The id of one [`Connection`]: built in, or derived from a remote
+/// endpoint's text so it survives restarts and re-pairs. Serializes to
+/// the exact strings older files carry (`local`, `remote-<8 hex>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnectionId {
+    Local,
+    /// FNV-1a (truncated to 32 bits) over the endpoint text.
+    Remote(u32),
+}
+
+impl ConnectionId {
+    /// A short, stable id for one remote endpoint: FNV-1a over its text,
+    /// so the id in `activeConnection` survives a restart and a re-pair.
+    #[must_use]
+    pub fn remote_for(endpoint: &str) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in endpoint.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self::Remote((hash & 0xffff_ffff) as u32)
+    }
+}
+
+impl std::fmt::Display for ConnectionId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local => formatter.write_str("local"),
+            Self::Remote(hash) => write!(formatter, "remote-{hash:08x}"),
+        }
+    }
+}
+
+impl Serialize for ConnectionId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for ConnectionId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct IdVisitor;
+        impl serde::de::Visitor<'_> for IdVisitor {
+            type Value = ConnectionId;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a connection id: `local` or `remote-<8 hex>`")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == "local" {
+                    return Ok(ConnectionId::Local);
+                }
+                let hex = value
+                    .strip_prefix("remote-")
+                    .ok_or_else(|| E::custom("connection id is neither local nor remote-"))?;
+                u32::from_str_radix(hex, 16)
+                    .map(ConnectionId::Remote)
+                    .map_err(|_| E::custom("connection id hash is not 8 hex characters"))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                self.visit_str(&value)
+            }
+        }
+        deserializer.deserialize_str(IdVisitor)
+    }
+}
+
 /// One daemon this client can talk to.
 ///
 /// `Local` is this install's pipe or socket. `Remote` is a network daemon;
@@ -169,11 +244,11 @@ impl Default for ChannelPrefs {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Connection {
     Local {
-        id: String,
+        id: ConnectionId,
         label: String,
     },
     Remote {
-        id: String,
+        id: ConnectionId,
         /// `host:port`.
         endpoint: String,
         /// Pinned server key, as printed by the daemon at enrollment.
@@ -184,7 +259,7 @@ pub enum Connection {
 
 impl Connection {
     #[must_use]
-    pub fn id(&self) -> &str {
+    pub const fn id(&self) -> &ConnectionId {
         match self {
             Self::Local { id, .. } | Self::Remote { id, .. } => id,
         }
@@ -206,7 +281,7 @@ impl Connection {
 impl Default for Connection {
     fn default() -> Self {
         Self::Local {
-            id: "local".to_owned(),
+            id: ConnectionId::Local,
             label: "this machine".to_owned(),
         }
     }
@@ -235,7 +310,7 @@ pub struct ClientSettings {
     pub channels: BTreeMap<String, ChannelPrefs>,
     pub connections: Vec<Connection>,
     /// The `id` of the connection in use.
-    pub active_connection: String,
+    pub active_connection: ConnectionId,
 }
 
 impl ClientSettings {
@@ -290,7 +365,7 @@ impl ClientSettings {
     pub fn active(&self) -> &Connection {
         self.connections
             .iter()
-            .find(|connection| connection.id() == self.active_connection)
+            .find(|connection| *connection.id() == self.active_connection)
             .or_else(|| self.connections.first())
             .map_or_else(
                 // `connections` is never empty in a default document, but a
@@ -306,10 +381,15 @@ impl ClientSettings {
     /// Keyed by endpoint: pairing the same daemon again — after its key
     /// changed, or to retry — refreshes the fingerprint and the label rather
     /// than adding a second row that names the same machine twice.
-    pub fn remember_remote(&mut self, endpoint: &str, fingerprint: &Pin, label: &str) -> String {
-        let id = remote_id(endpoint);
+    pub fn remember_remote(
+        &mut self,
+        endpoint: &str,
+        fingerprint: &Pin,
+        label: &str,
+    ) -> ConnectionId {
+        let id = ConnectionId::remote_for(endpoint);
         let connection = Connection::Remote {
-            id: id.clone(),
+            id,
             endpoint: endpoint.to_owned(),
             fingerprint: *fingerprint,
             label: label.to_owned(),
@@ -320,20 +400,9 @@ impl ClientSettings {
             Some(existing) => *existing = connection,
             None => self.connections.push(connection),
         }
-        self.active_connection.clone_from(&id);
+        self.active_connection = id;
         id
     }
-}
-
-/// A short, stable id for one remote endpoint: FNV-1a over its text, so the id
-/// in `activeConnection` survives a restart and a re-pair.
-fn remote_id(endpoint: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in endpoint.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("remote-{:08x}", hash & 0xffff_ffff)
 }
 
 /// A `Connection::Local` for the one case a document cannot supply: an empty
@@ -353,7 +422,7 @@ impl Default for ClientSettings {
             preferred_quality: PreferredQuality::default(),
             notifications: Notifications::default(),
             channels: BTreeMap::new(),
-            active_connection: local.id().to_owned(),
+            active_connection: *local.id(),
             connections: vec![local],
         }
     }
@@ -429,12 +498,12 @@ mod tests {
             },
         );
         written.connections.push(Connection::Remote {
-            id: "c41f0b2e".to_owned(),
+            id: ConnectionId::Remote(0xc41f_0b2e),
             endpoint: "home.example.net:7418".to_owned(),
             fingerprint: Pin::parse(&format!("sha256:{}", "4f9c".repeat(16))).expect("pin"),
             label: "media box".to_owned(),
         });
-        written.active_connection = "c41f0b2e".to_owned();
+        written.active_connection = ConnectionId::Remote(0xc41f_0b2e);
         let json = sonic_rs::to_string(&written).expect("serialize");
         let read_back: ClientSettings = sonic_rs::from_slice(json.as_bytes()).expect("parse");
         assert_eq!(read_back, written);
@@ -488,7 +557,7 @@ mod tests {
         let pin_a = Pin::parse(&"aa".repeat(32)).expect("pin");
         let pin_b = Pin::parse(&"bb".repeat(32)).expect("pin");
         let id = settings.remember_remote("home.example.net:7418", &pin_a, "media box");
-        assert_eq!(settings.active().id(), id);
+        assert_eq!(*settings.active().id(), id);
         assert!(matches!(
             settings.active(),
             Connection::Remote { endpoint, fingerprint, .. }

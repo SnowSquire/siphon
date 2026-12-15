@@ -1550,7 +1550,7 @@ mod tests {
 
         // And back: the local connection is still a row, and choosing it again
         // is what a window that never paired starts with.
-        document.active_connection = Connection::default().id().to_owned();
+        document.active_connection = *Connection::default().id();
         assert_eq!(
             Target::of(document.active(), app_id),
             Target::Local(siphon_shared::riffle::admin_endpoint(app_id))
@@ -1576,7 +1576,7 @@ mod tests {
 
             let document = state.settings.get_untracked();
             assert_eq!(document.connections.len(), 2, "local plus the daemon");
-            assert_eq!(document.active_connection, document.active().id());
+            assert_eq!(document.active_connection, *document.active().id());
             assert!(matches!(
                 document.active(),
                 Connection::Remote { endpoint, fingerprint, label, .. }
