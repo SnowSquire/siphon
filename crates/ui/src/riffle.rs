@@ -1569,6 +1569,14 @@ impl UiState {
         self.feed.borrow_mut().take()
     }
 
+    /// Returns a stopped player's feed receiver (see
+    /// `decode::Player::take_feed_back`) so the next watch on this
+    /// connection can take it again. A reconnect overwrites it with
+    /// the new connection's receiver.
+    pub fn restore_feed(&self, rx: kanal::Receiver<FeedMsg>) {
+        *self.feed.borrow_mut() = Some(rx);
+    }
+
     /// Records a daemon this window just paired with.
     ///
     /// The worker has already switched to it; this is what a later start reads,

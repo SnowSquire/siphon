@@ -139,6 +139,12 @@ mod stub {
 
         pub const fn seek(&self, _target_ms: u64, _start_pts_ms: u64) {}
 
+        /// The stub never takes a feed, so there is nothing to return.
+        #[must_use]
+        pub fn take_feed_back(&self) -> Option<kanal::Receiver<crate::media::FeedMsg>> {
+            None
+        }
+
         pub fn close(&mut self) {}
 
         #[must_use]

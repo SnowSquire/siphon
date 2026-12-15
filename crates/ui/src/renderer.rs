@@ -76,6 +76,13 @@ pub struct UiRenderer {
     /// The frame currently mapped for presenting.
     #[cfg(all(feature = "video", target_os = "linux"))]
     mapped: Option<MappedVideo>,
+    /// The slot `mapped` came from: a swap replaces the slot, and the
+    /// new stream's pts must not be filtered against the old stream's
+    /// last mapped pts (measured: switching channels left the old
+    /// frame frozen while the new player's every frame discarded as
+    /// stale, presented stuck at 0).
+    #[cfg(all(feature = "video", target_os = "linux"))]
+    mapped_slot: Option<Arc<VideoSlot>>,
     /// When the last frame-import refusal was logged. Refusals are
     /// transient at a low rate (measured: a few per minute, the next
     /// frame maps fine), so they retry every frame and warn at most
@@ -131,6 +138,8 @@ impl UiRenderer {
             video_rect,
             #[cfg(all(feature = "video", target_os = "linux"))]
             mapped: None,
+            #[cfg(all(feature = "video", target_os = "linux"))]
+            mapped_slot: None,
             #[cfg(all(feature = "video", target_os = "linux"))]
             last_import_warn: None,
         })
@@ -471,6 +480,17 @@ impl UiRenderer {
         else {
             return;
         };
+        if !self
+            .mapped_slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            if self.mapped.is_some() {
+                self.placebo.finish();
+                self.unmap_mapped();
+            }
+            self.mapped_slot = Some(Arc::clone(&slot));
+        }
         // One queued frame per draw, oldest first: the queue absorbs
         // put bursts instead of the slot overwriting them unseen.
         let after = self.mapped.as_ref().map(|mapped| mapped.pts_ms);

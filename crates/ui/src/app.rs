@@ -124,6 +124,7 @@ fn stop_watch(
     intents: &IntentSender,
     video_slot: &Arc<Mutex<Option<Arc<crate::decode::VideoSlot>>>>,
     watching: RwSignal<Option<StreamKey>, LocalStorage>,
+    state: &UiState,
 ) {
     // The take drops the player after `close` joins its thread: the
     // borrow ends before the intent goes out, so nothing here can
@@ -131,6 +132,13 @@ fn stop_watch(
     let closing = watch.borrow_mut().take();
     if let Some(mut old) = closing {
         old.player.close();
+        // Back to state for the next watch on this connection: the
+        // feed receiver is a single per-connection resource, and a
+        // swap without it never attaches the new lane (measured:
+        // frozen last frame after switching channels).
+        if let Some(rx) = old.player.take_feed_back() {
+            state.restore_feed(rx);
+        }
         intents.send(Request::StreamClose { key: old.key });
     }
     *video_slot
@@ -187,6 +195,10 @@ fn watch_tick(
         return;
     };
     if current.player.is_finished() {
+        current.player.close();
+        if let Some(rx) = current.player.take_feed_back() {
+            state.restore_feed(rx);
+        }
         *video_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -206,6 +218,9 @@ fn watch_tick(
         // arrived within the attach grace (the open failed somewhere).
         let ended = current.saw_lane;
         current.player.close();
+        if let Some(rx) = current.player.take_feed_back() {
+            state.restore_feed(rx);
+        }
         *video_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1086,7 +1101,7 @@ fn App(
             // quality named: the daemon resolves its best variant.
             let key = StreamKey::new(id, None);
             tracing::info!(target: "media", channel = key.channel, "watch start requested");
-            stop_watch(&watch, &intents, &video_slot, watching);
+            stop_watch(&watch, &intents, &video_slot, watching, &state);
             let device = {
                 let mut cell = watch_device.borrow_mut();
                 if cell.is_none() {
@@ -1137,10 +1152,11 @@ fn App(
 
     let stop_player = {
         let intents = Rc::clone(&intents);
+        let state = state.clone();
         let watch = Rc::clone(&watch);
         let video_slot = Arc::clone(&video_slot);
         UnsyncCallback::new(move |()| {
-            stop_watch(&watch, &intents, &video_slot, watching);
+            stop_watch(&watch, &intents, &video_slot, watching, &state);
             watch_status.set(String::new());
         })
     };

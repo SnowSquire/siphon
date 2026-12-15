@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -462,6 +463,15 @@ impl Counters {
 pub struct Player {
     cmd: Option<kanal::Sender<PlayerCmd>>,
     thread: Option<JoinHandle<()>>,
+    /// The feed-forwarder thread (see `start`): joined in `close` so
+    /// the connection's one feed receiver is back in its return slot
+    /// before the caller re-offers it to the next player. Without the
+    /// return, the first watch consumed the only receiver and every
+    /// later swap failed `take_feed` silently (measured: swapping
+    /// channels left the previous channel's last frame frozen).
+    feed_thread: Option<JoinHandle<()>>,
+    feed_stop: Arc<AtomicBool>,
+    feed_return: Arc<Mutex<Option<kanal::Receiver<FeedMsg>>>>,
     slot: Arc<VideoSlot>,
     clock: Arc<Clock>,
     ring: Arc<Ring>,
@@ -526,15 +536,46 @@ impl Player {
         // the runner never busy-waits.
         let (inbox_tx, inbox_rx) = kanal::bounded(256);
         let feed_fwd = inbox_tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("siphon-feed-fwd".to_owned())
-            .spawn(move || {
-                while let Ok(msg) = feed.recv() {
-                    if feed_fwd.send(InMsg::Feed(msg)).is_err() {
-                        break;
+        let feed_stop = Arc::new(AtomicBool::new(false));
+        let feed_return: Arc<Mutex<Option<kanal::Receiver<FeedMsg>>>> = Arc::new(Mutex::new(None));
+        let feed_thread = {
+            let stop = Arc::clone(&feed_stop);
+            let returned = Arc::clone(&feed_return);
+            let give_back =
+                |feed: kanal::Receiver<FeedMsg>,
+                 returned: &Arc<Mutex<Option<kanal::Receiver<FeedMsg>>>>| {
+                    *returned
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(feed);
+                };
+            std::thread::Builder::new()
+                .name("siphon-feed-fwd".to_owned())
+                .spawn(move || {
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            give_back(feed, &returned);
+                            break;
+                        }
+                        match feed.recv_timeout(Duration::from_millis(50)) {
+                            Ok(msg) => {
+                                if feed_fwd.send(InMsg::Feed(msg)).is_err() {
+                                    give_back(feed, &returned);
+                                    break;
+                                }
+                            }
+                            Err(kanal::ReceiveErrorTimeout::Timeout) => {}
+                            Err(
+                                kanal::ReceiveErrorTimeout::Closed
+                                | kanal::ReceiveErrorTimeout::SendClosed,
+                            ) => {
+                                give_back(feed, &returned);
+                                break;
+                            }
+                        }
                     }
-                }
-            });
+                })
+                .ok()
+        };
         let cmd_fwd = inbox_tx;
         let _ = std::thread::Builder::new()
             .name("siphon-cmd-fwd".to_owned())
@@ -571,6 +612,9 @@ impl Player {
         Ok(Self {
             cmd: Some(cmd_tx),
             thread: Some(thread),
+            feed_thread,
+            feed_stop,
+            feed_return,
             slot,
             clock,
             ring,
@@ -591,13 +635,30 @@ impl Player {
     }
 
     /// Stops the decode thread and drops the audio stream with it.
+    /// Also stops and joins the feed forwarder, so the feed receiver
+    /// is back in its return slot (see [`Player::take_feed_back`])
+    /// when this returns.
     pub fn close(&mut self) {
         if let Some(tx) = &self.cmd {
             let _ = tx.try_send(PlayerCmd::Close);
         }
+        self.feed_stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        if let Some(thread) = self.feed_thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    /// The connection's feed receiver, once `close` has joined the
+    /// forwarder, for the next player on the same connection.
+    #[must_use]
+    pub fn take_feed_back(&self) -> Option<kanal::Receiver<FeedMsg>> {
+        self.feed_return
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// The playhead in broadcast milliseconds, when a seek has anchored
