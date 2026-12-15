@@ -1010,6 +1010,7 @@ impl App {
                 room.emotes.ffz_channel = map;
                 room.emotes.ffz_loaded = true;
             }
+            room.emotes.rebuild();
         }
         self.republish_room_ring(channel);
     }
@@ -1035,6 +1036,7 @@ impl App {
             self.chat.globals.ffz = map;
             self.chat.globals.ffz_loaded = true;
         }
+        self.chat.globals.rebuild();
         let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in channels {
             self.republish_room_ring(channel);
@@ -1971,6 +1973,7 @@ impl App {
             if let Some(room) = self.chat.rooms.get_mut(&channel) {
                 room.emotes.bttv_channel = map;
                 room.emotes.bttv_loaded = true;
+                room.emotes.rebuild();
             }
             tracing::info!(target: "chat", "BTTV channel emote set {channel} refreshed");
             self.republish_room_messages(channel, None);
@@ -2331,6 +2334,7 @@ impl App {
                 if let Some(room) = self.chat.rooms.get_mut(&channel) {
                     room.emotes.seven_tv_channel = map;
                     room.emotes.seven_tv_loaded = true;
+                    room.emotes.rebuild();
                 }
                 tracing::info!(
                     target: "chat",

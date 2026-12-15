@@ -388,6 +388,12 @@ Message → segments (`ChatMsg::view`):
    modifiers) stack onto the previous emote segment instead of standing
    alone.
 
+The channel provider sets are merged into one dense priority table per room
+(FFZ > BTTV > 7TV), and the globals into one table with the same order;
+both rebuild whenever a set loads or a live update lands. Resolution is thus
+personal map → room table → global table instead of probing every provider
+per token.
+
 Providers (concrete structs, no trait — the established chat design):
 
 - **Twitch**: no fetch for ranges; images at

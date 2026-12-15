@@ -33,6 +33,28 @@ pub struct GlobalEmotes {
     pub seven_tv_loaded: bool,
     pub bttv_loaded: bool,
     pub ffz_loaded: bool,
+    /// Priority-resolved lookup table (FFZ > BTTV > 7TV); one hash lookup
+    /// per token instead of probing each provider. Rebuilt when a set lands.
+    resolved: HashMap<String, EmoteDef>,
+}
+
+impl GlobalEmotes {
+    /// Rebuilds the merged lookup table: insert lowest priority first so
+    /// later (higher priority) providers overwrite duplicate codes.
+    pub fn rebuild(&mut self) {
+        let mut resolved =
+            HashMap::with_capacity(self.seven_tv.len() + self.bttv.len() + self.ffz.len());
+        for (code, def) in &self.seven_tv {
+            resolved.insert(code.clone(), def.clone());
+        }
+        for (code, def) in &self.bttv {
+            resolved.insert(code.clone(), def.clone());
+        }
+        for (code, def) in &self.ffz {
+            resolved.insert(code.clone(), def.clone());
+        }
+        self.resolved = resolved;
+    }
 }
 
 /// One room's third-party emote sets, by provider, plus which have landed.
@@ -47,6 +69,29 @@ pub struct RoomEmotes {
     pub seven_tv_loaded: bool,
     pub bttv_loaded: bool,
     pub ffz_loaded: bool,
+    /// Priority-resolved channel lookup table (FFZ > BTTV > 7TV). Personal
+    /// emotes and the global table sit outside this one.
+    resolved: HashMap<String, EmoteDef>,
+}
+
+impl RoomEmotes {
+    /// Rebuilds the merged channel lookup table after any provider set
+    /// changes (initial load, 7TV/BTTV live refresh).
+    pub fn rebuild(&mut self) {
+        let mut resolved = HashMap::with_capacity(
+            self.seven_tv_channel.len() + self.bttv_channel.len() + self.ffz_channel.len(),
+        );
+        for (code, def) in &self.seven_tv_channel {
+            resolved.insert(code.clone(), def.clone());
+        }
+        for (code, def) in &self.bttv_channel {
+            resolved.insert(code.clone(), def.clone());
+        }
+        for (code, def) in &self.ffz_channel {
+            resolved.insert(code.clone(), def.clone());
+        }
+        self.resolved = resolved;
+    }
 }
 
 /// The outcome of one set-loading pass: each provider's map when it has
@@ -73,12 +118,8 @@ pub fn resolve_third_party<'a>(
 ) -> Option<&'a EmoteDef> {
     personal
         .and_then(|personal| personal.get(code))
-        .or_else(|| room.ffz_channel.get(code))
-        .or_else(|| room.bttv_channel.get(code))
-        .or_else(|| room.seven_tv_channel.get(code))
-        .or_else(|| global.ffz.get(code))
-        .or_else(|| global.bttv.get(code))
-        .or_else(|| global.seven_tv.get(code))
+        .or_else(|| room.resolved.get(code))
+        .or_else(|| global.resolved.get(code))
 }
 
 /// One third-party emote definition, as a provider set resolves it.
@@ -1017,6 +1058,8 @@ mod tests {
         global
             .seven_tv
             .insert("X".to_owned(), def("X", "7tv-global"));
+        room.rebuild();
+        global.rebuild();
         assert_eq!(
             resolve_third_party("X", &room, &global, None)
                 .expect("def")
@@ -1024,6 +1067,7 @@ mod tests {
             "ffz-channel"
         );
         room.ffz_channel.clear();
+        room.rebuild();
         assert_eq!(
             resolve_third_party("X", &room, &global, None)
                 .expect("def")
@@ -1031,6 +1075,7 @@ mod tests {
             "bttv-channel"
         );
         room.bttv_channel.clear();
+        room.rebuild();
         assert_eq!(
             resolve_third_party("X", &room, &global, None)
                 .expect("def")
@@ -1038,6 +1083,7 @@ mod tests {
             "7tv-channel"
         );
         room.seven_tv_channel.clear();
+        room.rebuild();
         assert_eq!(
             resolve_third_party("X", &room, &global, None)
                 .expect("def")
@@ -1054,6 +1100,8 @@ mod tests {
             .insert("X".to_owned(), def("X", "7tv-channel"));
         let mut global = GlobalEmotes::default();
         global.ffz.insert("X".to_owned(), def("X", "ffz-global"));
+        room.rebuild();
+        global.rebuild();
         let mut personal = HashMap::new();
         personal.insert("X".to_owned(), def("X", "7tv-personal"));
         assert_eq!(
@@ -1154,6 +1202,7 @@ mod tests {
         let mut zw = def("zw", "https://cdn/zw.webp");
         zw.zero_width = true;
         room.seven_tv_channel.insert("zw".to_owned(), zw);
+        room.rebuild();
         let images: HashMap<String, u128> = [
             ("https://cdn/wide.webp".to_owned(), 1u128),
             ("https://cdn/zw.webp".to_owned(), 2u128),
