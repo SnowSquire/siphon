@@ -562,7 +562,6 @@ impl Player {
             discard_before_ms: i64::MIN,
             pending_anchor_ms: None,
             pending: VecDeque::new(),
-            last_put: None,
         };
         let thread = std::thread::Builder::new()
             .name("siphon-decode".to_owned())
@@ -750,17 +749,13 @@ struct Runner {
     /// A seek's start, to anchor the clock offset on the next frame.
     pending_anchor_ms: Option<u64>,
     /// Decoded frames waiting for the audio clock to reach them, in
-    /// pts order. The slot is one-deep latest-wins, so putting frames
-    /// as decoded presents each producer batch seconds early and then
-    /// freezes; holding them here paces presentation to the clock
-    /// without sleeping the thread that must decode the audio the
-    /// clock runs on. Flushed by `flush_pending` on every packet.
+    /// pts order. Putting frames as decoded presents each producer
+    /// batch seconds early and then freezes; holding them here paces
+    /// presentation to the clock without sleeping the thread that
+    /// must decode the audio the clock runs on. Flushed by
+    /// `flush_pending` on every packet into the slot queue, which
+    /// the renderer pops at draw rate.
     pending: VecDeque<SlotFrame>,
-    /// The last put's (pts_ms, wall time): `flush_pending` spaces puts
-    /// by the pts gap between frames, so a burst catch-up (the clock
-    /// jumps after a supply gap, making many frames due at once)
-    /// spreads at frame cadence instead of landing between draws.
-    last_put: Option<(i64, Instant)>,
 }
 
 impl Runner {
@@ -834,7 +829,6 @@ impl Runner {
         self.ring.discard_all();
         self.slot.clear();
         self.pending.clear();
-        self.last_put = None;
         self.reopen_video(false);
         self.reopen_audio(false);
     }
@@ -890,7 +884,6 @@ impl Runner {
         self.ring.discard_all();
         self.slot.clear();
         self.pending.clear();
-        self.last_put = None;
         self.clock.clear();
     }
 
@@ -1009,12 +1002,11 @@ impl Runner {
     /// stalled clock escapes after 300 ms rather than deadlocking the
     /// thread that has to decode the audio behind this frame.
     ///
-    /// One put per call on the audio path, spaced by pts gap in wall
-    /// time (interruptible by ring occupancy, below): when the clock
-    /// jumps (an audio burst re-anchors it after a supply gap), every
-    /// pending frame is suddenly due, and putting them at decode pace
-    /// still lands most between draws — measured at ~12 presented
-    /// frames/s against 60 puts/s, and presented == puts with spacing.
+    /// One put per call on the audio path: when the clock jumps (an
+    /// audio burst re-anchors it after a supply gap), every pending
+    /// frame is suddenly due; putting them all at once would swamp
+    /// the slot queue's surface bound, so they trickle in one per
+    /// packet and the renderer pops them at draw rate.
     fn flush_pending(&mut self) {
         const BOUND: usize = 16;
         let force_all = self.audio.is_none();
@@ -1032,34 +1024,6 @@ impl Runner {
                 // and the surfaces it pins get freed.
                 let _ = self.wait_until_due(front_pts);
             }
-            // Space puts by their pts gap in wall time (see `last_put`):
-            // after a supply gap the clock jumps and a whole backlog is
-            // due at once; putting it at decode pace lands most of it
-            // between draws, overwritten unseen (measured: presented
-            // == puts only with this spacing, at any draw rate). Sleep
-            // to the next frame's wall-due moment, but only when the
-            // ring holds over half a second of audio: this thread
-            // decodes the audio behind the frame, and sleeping on a
-            // low ring starves it and stalls the clock the spacing
-            // follows (checked once, then slept through — waking
-            // early on ring level let catch-up bursts leak past the
-            // spacing and overwrote slots again). Gaps past 100 ms
-            // are discontinuities, not cadence: put now and
-            // re-anchor the spacing at the put below.
-            if !force_all
-                && let Some((last_pts, last_wall)) = self.last_put
-                && (0..=100).contains(&(front_pts - last_pts))
-            {
-                let gap = u64::try_from(front_pts - last_pts).unwrap_or_default();
-                let target = last_wall + Duration::from_millis(gap);
-                let half_second = self.audio_spec.map_or(0, |spec| {
-                    usize::try_from(spec.sample_rate).unwrap_or(48_000) / 2
-                        * usize::from(spec.channels)
-                });
-                if self.ring.available() > half_second && Instant::now() < target {
-                    std::thread::sleep(target - Instant::now());
-                }
-            }
             let frame = self
                 .pending
                 .pop_front()
@@ -1067,7 +1031,6 @@ impl Runner {
             self.slot.put(frame);
             self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
             if !force_all {
-                self.last_put = Some((front_pts, Instant::now()));
                 break;
             }
         }

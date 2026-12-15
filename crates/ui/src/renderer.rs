@@ -470,20 +470,11 @@ impl UiRenderer {
         else {
             return;
         };
-        if self
-            .mapped
-            .as_ref()
-            .is_some_and(|mapped| slot.pts_ms() == Some(mapped.pts_ms))
-        {
+        // One queued frame per draw, oldest first: the queue absorbs
+        // put bursts instead of the slot overwriting them unseen.
+        let after = self.mapped.as_ref().map(|mapped| mapped.pts_ms);
+        let Some(current) = slot.pop_newer_than(after) else {
             return;
-        }
-        let current = match slot.peek() {
-            Ok(Some(current)) => current,
-            Ok(None) => return,
-            Err(failure) => {
-                tracing::warn!(target: "ui", "video slot read failed: {failure}");
-                return;
-            }
         };
         if self.mapped.is_some() {
             self.placebo.finish();
@@ -499,6 +490,7 @@ impl UiRenderer {
                 slot.note_presented();
             }
             Err(failure) => {
+                slot.put_front(current);
                 let now = Instant::now();
                 let stale = self
                     .last_import_warn

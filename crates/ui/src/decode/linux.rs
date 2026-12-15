@@ -6,6 +6,7 @@
 //! proving a decoder can be configured for hardware frames. The decoder
 //! contexts themselves come with the player milestone.
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::raw::c_char;
 use std::os::raw::c_int;
@@ -781,15 +782,24 @@ impl Drop for AudioDecoder {
 
 // ------------------------------------------------------------ video slot
 
-/// The newest decoded frame, for the renderer: a one-deep slot (latest
-/// wins), replacing whatever was there. The decode thread puts; the frame
-/// loop takes a `clone_ref` per present and holds it only for that
-/// present, so the GPU map in the renderer never races the decoder.
+/// Decoded frames waiting to be presented, oldest first: a bounded
+/// queue the decode thread puts to and the renderer pops from, one
+/// frame per draw. A one-deep latest-wins slot overwrote most puts
+/// unseen whenever the decode thread outran the draw rate in bursts
+/// (measured: ~15–25 presented frames/s against 60 puts/s); the queue
+/// absorbs those bursts (bounded at 40 for the 64-surface pool: past
+/// that the oldest is dropped, which the put-side pending bound
+/// makes rare) and the renderer pops at draw rate, so presented
+/// tracks puts. The frame reference travels with the queue entry, so
+/// the GPU map in the renderer never races the decoder.
 pub struct VideoSlot {
-    frame: Mutex<Option<SlotFrame>>,
+    queue: Mutex<VecDeque<SlotFrame>>,
     /// Frames the renderer mapped for presenting (see `Stats`).
     presented: AtomicU64,
 }
+
+/// Most frames the slot queue holds before dropping the oldest.
+const SLOT_BOUND: usize = 40;
 
 /// One frame in the slot, with the presentation time the player stamps on
 /// it (broadcast milliseconds — see `player`).
@@ -804,7 +814,7 @@ impl VideoSlot {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            frame: Mutex::new(None),
+            queue: Mutex::new(VecDeque::new()),
             presented: AtomicU64::new(0),
         }
     }
@@ -821,48 +831,51 @@ impl VideoSlot {
         self.presented.load(Ordering::Relaxed)
     }
 
-    /// Replaces the slot's frame, dropping the previous reference.
+    /// Queues one decoded frame for presenting, dropping the oldest
+    /// queued frame past the bound.
     pub fn put(&self, frame: SlotFrame) {
-        *self
-            .frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame);
-    }
-
-    /// Drops the slot's frame (a seek, a close).
-    pub fn clear(&self) {
-        *self
-            .frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    /// A cloned reference to the current frame, for presenting. The slot
-    /// keeps its own reference; the caller's drops after the present.
-    pub fn peek(&self) -> eros::Result<Option<SlotFrame>> {
-        let guard = self
-            .frame
+        let mut queue = self
+            .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*guard {
-            Some(current) => Ok(Some(SlotFrame {
-                frame: current.frame.clone_ref()?,
-                pts_ms: current.pts_ms,
-                width: current.width,
-                height: current.height,
-            })),
-            None => Ok(None),
+        queue.push_back(frame);
+        while queue.len() > SLOT_BOUND {
+            queue.pop_front();
         }
+        drop(queue);
     }
 
-    /// The current frame's presentation time, if any.
-    #[must_use]
-    pub fn pts_ms(&self) -> Option<i64> {
-        self.frame
+    /// Returns a frame whose map failed to the front, for a retry on
+    /// the next draw.
+    pub fn put_front(&self, frame: SlotFrame) {
+        self.queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|frame| frame.pts_ms)
+            .push_front(frame);
+    }
+
+    /// Drops every queued frame (a seek, a close).
+    pub fn clear(&self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Pops the oldest queued frame newer than `after_ms` (the last
+    /// mapped frame's pts), discarding stale entries at or before it.
+    /// `None` when nothing newer is queued.
+    pub fn pop_newer_than(&self, after_ms: Option<i64>) -> Option<SlotFrame> {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(after) = after_ms {
+            while queue.front().is_some_and(|front| front.pts_ms <= after) {
+                queue.pop_front();
+            }
+        }
+        queue.pop_front()
     }
 }
 
