@@ -17,17 +17,14 @@ use std::time::Instant;
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use siphon_shared::riffle::ArenaSummary;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::ConnStats;
-use siphon_shared::riffle::DownloaderSummary;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MAX_AVATAR;
-use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
@@ -285,9 +282,9 @@ pub struct App {
     /// its handlers live in `update.rs`.
     pub(crate) updates: update::Updates,
 
-    last_arena: ArenaSummary,
-    last_downloader: DownloaderSummary,
-    last_pipelines: HashMap<StreamKey, PipelineView>,
+    /// Telemetry diff state: the last arena/downloader/pipeline views
+    /// published, so unchanged summaries are not re-published per tick.
+    last_published: crate::metrics::LastPublished,
 
     save: Save,
     /// The allowlist and pairing window a `PairConfirm` is checked against.
@@ -413,9 +410,7 @@ impl App {
                     }),
             ),
             updates: update::Updates::default(),
-            last_arena: ArenaSummary::default(),
-            last_downloader: DownloaderSummary::default(),
-            last_pipelines: HashMap::new(),
+            last_published: crate::metrics::LastPublished::default(),
             save: Save::Idle,
             trust,
             trust_shared,
@@ -1552,36 +1547,38 @@ impl App {
     pub(crate) fn publish_telemetry(&mut self) {
         self.telemetry_at = Instant::now() + crate::constants::TELEMETRY_INTERVAL;
         let arena = self.registry.arena_summary();
-        if arena != self.last_arena {
-            self.last_arena = arena;
+        if arena != self.last_published.arena {
+            self.last_published.arena = arena;
             self.bus.publish(Update::Arena(arena));
         }
         let downloader = self.registry.downloader_summary();
-        if downloader != self.last_downloader {
-            self.last_downloader = downloader;
+        if downloader != self.last_published.downloader {
+            self.last_published.downloader = downloader;
             self.bus.publish(Update::Downloader(downloader));
         }
         let views = self.registry.views();
         let mut seen = Vec::with_capacity(views.len());
         for view in views {
             let changed = self
-                .last_pipelines
+                .last_published
+                .pipelines
                 .get(&view.key)
                 .is_none_or(|old| old != &view);
             if changed {
                 self.bus.publish(Update::PipelineUpsert(view.clone()));
             }
             seen.push(view.key.clone());
-            self.last_pipelines.insert(view.key.clone(), view);
+            self.last_published.pipelines.insert(view.key.clone(), view);
         }
         let removed: Vec<StreamKey> = self
-            .last_pipelines
+            .last_published
+            .pipelines
             .keys()
             .filter(|key| !seen.contains(key))
             .cloned()
             .collect();
         for key in removed {
-            self.last_pipelines.remove(&key);
+            self.last_published.pipelines.remove(&key);
             self.bus.publish(Update::PipelineRemove(key));
         }
     }

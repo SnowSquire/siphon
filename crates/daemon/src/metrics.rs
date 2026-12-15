@@ -3,11 +3,14 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use siphon_shared::riffle::ArenaSummary;
 use siphon_shared::riffle::DiskView;
 use siphon_shared::riffle::DownloaderSummary;
+use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::SegmentRecord;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::Update;
@@ -16,6 +19,16 @@ use crate::bus::Bus;
 /// Segments kept per pipeline for `ListSegments` and the UI ring.
 use crate::constants::SEGMENT_RING as RING;
 use crate::media::SegmentMeta;
+
+/// The last telemetry views the loop published, per surface: the diff
+/// state for the arena/downloader/pipeline publishers in `app.rs`, so
+/// an unchanged summary is not re-published every tick.
+#[derive(Debug, Default)]
+pub struct LastPublished {
+    pub arena: ArenaSummary,
+    pub downloader: DownloaderSummary,
+    pub pipelines: HashMap<StreamKey, PipelineView>,
+}
 
 /// One running pipeline's counters and segment ring.
 pub struct StreamMetrics {
