@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Write as _;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
@@ -356,12 +357,12 @@ async fn fetch_streaks(
 /// The fields one `minute-watched` event needs, snapshotted off the
 /// channel row at spawn time (the job never borrows app state).
 struct HeartbeatInput {
-    channel_id: u64,
+    channel_id: NonZeroU64,
     login: String,
-    broadcast_id: String,
+    broadcast_id: NonZeroU64,
     game: String,
-    game_id: String,
-    user_id: String,
+    game_id: Option<NonZeroU64>,
+    user_id: Option<NonZeroU64>,
 }
 
 /// Sends one Spade `minute-watched` heartbeat and reports the status
@@ -377,12 +378,12 @@ async fn send_minute_watched(
     let payload = json!([{
         "event": "minute-watched",
         "properties": {
-            "broadcast_id": event.broadcast_id,
-            "channel_id": event.channel_id.to_string(),
+            "broadcast_id": event.broadcast_id.get().to_string(),
+            "channel_id": event.channel_id.get().to_string(),
             "channel": event.login,
             "client_time": crate::time::now_iso(),
             "game": event.game,
-            "game_id": event.game_id,
+            "game_id": event.game_id.map_or_else(String::new, |id| id.get().to_string()),
             "hidden": false,
             "is_live": true,
             "live": true,
@@ -390,7 +391,7 @@ async fn send_minute_watched(
             "minutes_logged": 1,
             "muted": false,
             "player": "site",
-            "user_id": event.user_id,
+            "user_id": event.user_id.map_or_else(String::new, |id| id.get().to_string()),
         },
     }]);
     let raw = sonic_rs::to_vec(&payload).map_err(|error| error.to_string())?;
@@ -589,7 +590,7 @@ impl App {
             .config
             .account
             .as_ref()
-            .map_or(0, |account| account.user_id);
+            .and_then(|account| NonZeroU64::new(account.user_id));
         let mut heartbeats: Vec<HeartbeatInput> = Vec::new();
         let mut attempts_changed = false;
         for channel_id in &desired {
@@ -607,10 +608,13 @@ impl App {
             let (Some(broadcast_id), true) = (detail.stream_id, detail.live) else {
                 continue;
             };
+            let Some(channel) = NonZeroU64::new(*channel_id) else {
+                continue;
+            };
             heartbeats.push(HeartbeatInput {
-                channel_id: *channel_id,
+                channel_id: channel,
                 login: detail.login.clone(),
-                broadcast_id: broadcast_id.get().to_string(),
+                broadcast_id,
                 game: detail
                     .game
                     .as_ref()
@@ -618,8 +622,8 @@ impl App {
                 game_id: detail
                     .game
                     .as_ref()
-                    .map_or_else(String::new, |game| game.id.to_string()),
-                user_id: account_id.to_string(),
+                    .and_then(|game| NonZeroU64::new(game.id)),
+                user_id: account_id,
             });
             self.watchpoints.slots.insert(
                 *channel_id,
@@ -775,10 +779,10 @@ impl App {
         let input = HeartbeatInput {
             channel_id: event.channel_id,
             login: event.login.clone(),
-            broadcast_id: event.broadcast_id.clone(),
+            broadcast_id: event.broadcast_id,
             game: event.game.clone(),
-            game_id: event.game_id.clone(),
-            user_id: event.user_id.clone(),
+            game_id: event.game_id,
+            user_id: event.user_id,
         };
         self.spawn_job(async move {
             let ok = send_minute_watched(&client, &access, device_id, session_id, &input)
@@ -791,7 +795,7 @@ impl App {
                     );
                 })
                 .is_ok();
-            JobDone::HeartbeatDone(input.channel_id, ok)
+            JobDone::HeartbeatDone(input.channel_id.get(), ok)
         });
     }
 
