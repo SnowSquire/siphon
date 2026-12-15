@@ -1402,6 +1402,26 @@ impl Datagrams {
             })
     }
 
+    /// Queues one datagram, waiting for buffer space instead of discarding
+    /// older queued datagrams to make room (which [`Self::send`] may do
+    /// under a burst). A whole segment is far larger than the send buffer,
+    /// so burst-through-intact needs the wait.
+    pub async fn send_wait(&self, payload: &[u8]) -> Result<(), DatagramError> {
+        self.connection
+            .send_datagram_wait(Bytes::copy_from_slice(payload))
+            .await
+            .map_err(|error| match error {
+                SendDatagramError::TooLarge => DatagramError::TooLarge {
+                    len: payload.len(),
+                    max: self.connection.max_datagram_size().unwrap_or(0),
+                },
+                SendDatagramError::UnsupportedByPeer | SendDatagramError::Disabled => {
+                    DatagramError::Unsupported
+                }
+                SendDatagramError::ConnectionLost(_) => DatagramError::Closed,
+            })
+    }
+
     /// The largest payload [`Self::send`] accepts right now, or `None` when the
     /// peer did not advertise DATAGRAM.
     ///

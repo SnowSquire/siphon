@@ -3,7 +3,12 @@
 //! One task owns the connection and both directions. Request sends never
 //! consume a completed socket read: a queued request only wakes the task, and
 //! the biased select polls the read first. Dropping the wake waiter loses
-//! nothing; dropping a pending read consumes no bytes.
+//! nothing. The read future itself is pinned for a frame's whole read and
+//! never dropped mid-flight: a submitted socket read whose future is dropped
+//! loses the bytes the kernel already copied into its buffer, desyncing
+//! every later frame (measured: a garbage 1.24 GB length after ~85 s of
+//! media traffic). The halves are separate values so writes never borrow
+//! the read half while that future lives.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -14,6 +19,9 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
+use compio::buf::BufResult;
+use compio::buf::IoBuf;
+use compio::buf::IoBufMut;
 use compio::io::AsyncRead;
 use compio::io::AsyncWrite;
 use futures_util::FutureExt as _;
@@ -43,6 +51,72 @@ use crate::wake::CellWake as Wake;
 
 /// How long one request may wait for its response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The local pipe/socket transport, client side.
+#[cfg(unix)]
+type PlatformStream = compio::net::UnixStream;
+#[cfg(windows)]
+type PlatformStream = compio::fs::named_pipe::NamedPipeClient;
+
+/// The read half of a client connection. Mirrors the daemon's split: the
+/// halves are separate owned values so a read can be armed (and pinned)
+/// while a write is in flight.
+enum ClientReader {
+    /// A pipe or domain socket. The two halves share one `Rc`.
+    Pipe(Rc<PlatformStream>),
+    /// One direction of a QUIC bidirectional stream.
+    Quic(quic::Reader),
+}
+
+impl AsyncRead for ClientReader {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        match self {
+            Self::Pipe(stream) => {
+                let mut stream: &PlatformStream = stream;
+                stream.read(buf).await
+            }
+            Self::Quic(stream) => stream.read(buf).await,
+        }
+    }
+}
+
+/// The write half of a client connection.
+enum ClientWriter {
+    Pipe(Rc<PlatformStream>),
+    Quic(quic::Writer),
+}
+
+impl AsyncWrite for ClientWriter {
+    async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        match self {
+            Self::Pipe(stream) => {
+                let mut stream: &PlatformStream = stream;
+                stream.write(buf).await
+            }
+            Self::Quic(stream) => stream.write(buf).await,
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Pipe(stream) => {
+                let mut stream: &PlatformStream = stream;
+                stream.flush().await
+            }
+            Self::Quic(stream) => stream.flush().await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Pipe(stream) => {
+                let mut stream: &PlatformStream = stream;
+                stream.shutdown().await
+            }
+            Self::Quic(stream) => stream.shutdown().await,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ConnectError {
@@ -110,8 +184,14 @@ impl Client {
         endpoint: &str,
         app_version: &str,
     ) -> Result<(Self, Snapshot), ConnectError> {
-        let stream = endpoint::connect(endpoint).await?;
-        Self::connect_over(stream, Self::hello(app_version), None).await
+        let stream = Rc::new(endpoint::connect(endpoint).await?);
+        Self::connect_over(
+            ClientReader::Pipe(Rc::clone(&stream)),
+            ClientWriter::Pipe(stream),
+            Self::hello(app_version),
+            None,
+        )
+        .await
     }
 
     /// Connects over QUIC, checking the daemon's SPKI against `pin`.
@@ -132,8 +212,10 @@ impl Client {
     ) -> Result<(Self, Snapshot), ConnectError> {
         let session = quic::connect(endpoint, pin, identity).await?;
         let datagrams = session.datagrams();
+        let (reader, writer) = session.into_stream().split();
         Self::connect_over(
-            session.into_stream(),
+            ClientReader::Quic(reader),
+            ClientWriter::Quic(writer),
             Self::hello(app_version),
             Some(datagrams),
         )
@@ -151,15 +233,16 @@ impl Client {
     /// The handshake both carriers share. From here on the transport is just
     /// bytes: framing, the snapshot and the update task do not know which one
     /// they are on.
-    async fn connect_over<S: AsyncRead + AsyncWrite + Unpin + 'static>(
-        mut stream: S,
+    async fn connect_over(
+        mut rd: ClientReader,
+        mut wr: ClientWriter,
         first: ClientMessage,
         datagrams: Option<quic::Datagrams>,
     ) -> Result<(Self, Snapshot), ConnectError> {
-        write(&mut stream, &first).await?;
+        write(&mut wr, &first).await?;
 
         let mut reader = FrameReader::new();
-        let welcome: ServerMessage = reader.read(&mut stream).await?;
+        let welcome: ServerMessage = reader.read(&mut rd).await?;
         let protocol = match welcome {
             ServerMessage::Welcome {
                 protocol,
@@ -175,7 +258,7 @@ impl Client {
             });
         }
 
-        let first: ServerMessage = reader.read(&mut stream).await?;
+        let first: ServerMessage = reader.read(&mut rd).await?;
         let ServerMessage::Snapshot(snapshot) = first else {
             return Err(ConnectError::Unexpected);
         };
@@ -202,7 +285,8 @@ impl Client {
         let task_out = Rc::clone(&out);
         compio::runtime::spawn(async move {
             drive(
-                stream,
+                rd,
+                wr,
                 reader,
                 task_out,
                 task_pending,
@@ -233,8 +317,8 @@ impl Client {
     /// channel and does not need one: its media is class-1 frames on the same
     /// stream ([`Self::frames`]).
     #[must_use]
-    pub const fn datagrams(&self) -> Option<&quic::Datagrams> {
-        self.datagrams.as_ref()
+    pub fn datagrams(&self) -> Option<quic::Datagrams> {
+        self.datagrams.clone()
     }
 
     /// The class-1 media frames of a pipe connection, or `None` on QUIC.
@@ -348,9 +432,10 @@ impl Pairing {
     pub async fn confirm(self, name: &str) -> Result<(Client, Snapshot), ConnectError> {
         let sas = *self.stream.sas();
         let datagrams = self.stream.datagrams();
-        let stream = self.stream.into_stream();
+        let (reader, writer) = self.stream.into_stream().split();
         Client::connect_over(
-            stream,
+            ClientReader::Quic(reader),
+            ClientWriter::Quic(writer),
             ClientMessage::PairConfirm {
                 sas,
                 name: name.to_owned(),
@@ -361,69 +446,91 @@ impl Pairing {
     }
 }
 
-async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
+async fn drive(
+    mut rd: ClientReader,
+    mut wr: ClientWriter,
     mut reader: FrameReader,
     out: Rc<Outbox>,
     pending: Pending,
     events: AsyncSender<ClientEvent>,
     frames: Option<Sender<RiffleFrame>>,
 ) {
-    loop {
+    // One read future per frame, pinned across wake iterations: recreating
+    // (and dropping) it on every wake used to cancel submitted socket reads
+    // mid-flight, losing the bytes already copied and desyncing the stream.
+    // A completed future dropped at the break below has consumed its frame
+    // whole, so recreating it there is safe. The halves are separate
+    // values, so the writes in the inner loop never borrow the read half.
+    'read: loop {
+        let incoming = reader.read_frame(&mut rd).fuse();
+        futures_util::pin_mut!(incoming);
         loop {
-            let message = out.queue.borrow_mut().pop_front();
-            let Some(message) = message else { break };
-            if write(&mut stream, &message).await.is_err() {
-                fail(&out, &pending);
-                return;
+            loop {
+                let message = out.queue.borrow_mut().pop_front();
+                let Some(message) = message else { break };
+                if write(&mut wr, &message).await.is_err() {
+                    fail(&out, &pending);
+                    return;
+                }
             }
-        }
-        if events.is_closed() {
-            break;
-        }
+            if events.is_closed() {
+                break 'read;
+            }
 
-        let incoming = reader.read_frame(&mut stream).fuse();
-        let woken = wait_wake(&out.wake).fuse();
-        futures_util::pin_mut!(incoming, woken);
-        // The read is polled first: a completed frame is never dropped for a
-        // queued request. The wake waiter is non-consuming.
-        let selected = futures_util::select_biased! {
-            message = incoming => message,
-            () = woken => continue,
-        };
-        let Ok(frame) = selected else { break };
-        match frame.class() {
-            // Media is not a message and never becomes one: it goes to the
-            // assembler, whole, on its own task.
-            FrameClass::Media => {
-                if let Some(frames) = &frames {
-                    let _ = frames.try_send(frame);
+            let woken = wait_wake(&out.wake).fuse();
+            futures_util::pin_mut!(woken);
+            // The read is polled first: a completed frame is never dropped
+            // for a queued request. The wake waiter is non-consuming, and
+            // losing it (below, when the read wins) costs nothing.
+            let selected = futures_util::select_biased! {
+                message = &mut incoming => message,
+                () = woken => continue,
+            };
+            let frame = match selected {
+                Ok(frame) => frame,
+                Err(error) => {
+                    tracing::warn!(target: "riffle", "backend read: {error}");
+                    break 'read;
                 }
+            };
+            match frame.class() {
+                // Media is not a message and never becomes one: it goes to the
+                // assembler, whole, on its own task.
+                FrameClass::Media => {
+                    if let Some(frames) = &frames {
+                        let _ = frames.try_send(frame);
+                    }
+                }
+                FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
+                    Ok(ServerMessage::Update(update)) => {
+                        if events
+                            .send(ClientEvent::Update(Box::new(update)))
+                            .await
+                            .is_err()
+                        {
+                            break 'read;
+                        }
+                    }
+                    Ok(ServerMessage::Snapshot(snapshot)) => {
+                        if events.send(ClientEvent::Snapshot(snapshot)).await.is_err() {
+                            break 'read;
+                        }
+                    }
+                    Ok(ServerMessage::Response { id, result }) => {
+                        if let Some(waiter) = pending.borrow_mut().remove(&id) {
+                            let _ = waiter.try_send(result);
+                        }
+                    }
+                    // The handshake already consumed the only welcome.
+                    Ok(ServerMessage::Welcome { .. } | ServerMessage::Rejected(_)) => {}
+                    Err(error) => {
+                        tracing::warn!(target: "riffle", "backend message decode: {error}");
+                        break 'read;
+                    }
+                },
             }
-            FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
-                Ok(ServerMessage::Update(update)) => {
-                    if events
-                        .send(ClientEvent::Update(Box::new(update)))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(ServerMessage::Snapshot(snapshot)) => {
-                    if events.send(ClientEvent::Snapshot(snapshot)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(ServerMessage::Response { id, result }) => {
-                    if let Some(waiter) = pending.borrow_mut().remove(&id) {
-                        let _ = waiter.try_send(result);
-                    }
-                }
-                // The handshake already consumed the only welcome.
-                Ok(ServerMessage::Welcome { .. } | ServerMessage::Rejected(_)) => {}
-                Err(_) => break,
-            },
+            // The frame is consumed whole; arm the next read.
+            break;
         }
     }
     fail(&out, &pending);
