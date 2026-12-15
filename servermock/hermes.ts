@@ -175,6 +175,65 @@ function handleSubscribe(
       client.timers.add(timer);
       continue;
     }
+    if (sub.topic.startsWith("predictions-channel-v1.")) {
+      const timer = setTimeout(() => {
+        client.timers.delete(timer);
+        if (client.closed) {
+          return;
+        }
+        const now = new Date().toISOString();
+        notifyPayload(client, sub, {
+          type: "event-created",
+          data: {
+            timestamp: now,
+            event: {
+              id: "mock-prediction-1",
+              channel_id: sub.topic.split(".")[1],
+              created_at: now,
+              ended_at: null,
+              locked_at: null,
+              prediction_window_seconds: 300,
+              status: "ACTIVE",
+              title: "mock prediction",
+              winning_outcome_id: null,
+              outcomes: [
+                { id: "mock-outcome-yes", color: "BLUE", title: "yes", total_points: 0, total_users: 0, top_predictors: [], badge: { version: "blue-1", set_id: "predictions" } },
+                { id: "mock-outcome-no", color: "PINK", title: "no", total_points: 0, total_users: 0, top_predictors: [], badge: { version: "pink-2", set_id: "predictions" } },
+              ],
+            },
+          },
+        });
+      }, 800);
+      client.timers.add(timer);
+      continue;
+    }
+    if (sub.topic.startsWith("polls.")) {
+      const timer = setTimeout(() => {
+        client.timers.delete(timer);
+        if (client.closed) {
+          return;
+        }
+        notifyPayload(client, sub, {
+          type: "poll-created",
+          poll: {
+            id: "mock-poll-1",
+            title: "mock poll",
+            status: "ACTIVE",
+            duration_seconds: 60,
+            multi_choice: false,
+            started_at: new Date().toISOString(),
+            ended_at: null,
+            total_votes: 0,
+            choices: [
+              { id: "mock-choice-a", title: "A", total_votes: 0, votes_bits: 0, votes_channel_points: 0, voters: 0 },
+              { id: "mock-choice-b", title: "B", total_votes: 0, votes_bits: 0, votes_channel_points: 0, voters: 0 },
+            ],
+          },
+        });
+      }, 800);
+      client.timers.add(timer);
+      continue;
+    }
     if (!sub.video) {
       continue;
     }

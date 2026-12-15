@@ -267,6 +267,12 @@ pub enum Topic {
     ViewerMilestones(u64),
     /// A channel's pinned-chat updates (`pinned-chat-updates-v1`).
     PinnedChatUpdates(u64),
+    /// A channel's prediction events (`predictions-channel-v1`).
+    PredictionsChannel(u64),
+    /// A channel's poll events (`polls`).
+    Polls(u64),
+    /// The signed-in account's own prediction bets (`predictions-user-v1`).
+    PredictionsUser(u64),
 }
 
 impl Topic {
@@ -282,7 +288,7 @@ impl Topic {
     pub const fn is_oauth(&self) -> bool {
         matches!(
             self,
-            Self::CommunityPointsUser(_) | Self::ViewerMilestones(_)
+            Self::CommunityPointsUser(_) | Self::ViewerMilestones(_) | Self::PredictionsUser(_)
         )
     }
 }
@@ -295,6 +301,9 @@ impl core::fmt::Display for Topic {
             Self::CommunityPointsUser(id) => write!(f, "community-points-user-v1.{id}"),
             Self::ViewerMilestones(id) => write!(f, "viewer-milestones.{id}"),
             Self::PinnedChatUpdates(id) => write!(f, "pinned-chat-updates-v1.{id}"),
+            Self::PredictionsChannel(id) => write!(f, "predictions-channel-v1.{id}"),
+            Self::Polls(id) => write!(f, "polls.{id}"),
+            Self::PredictionsUser(id) => write!(f, "predictions-user-v1.{id}"),
         }
     }
 }
@@ -1628,6 +1637,15 @@ impl App {
             }
             Topic::PinnedChatUpdates(id) => {
                 self.on_pinned_chat(id, &pubsub);
+            }
+            Topic::PredictionsChannel(id) => {
+                self.on_prediction_event(id, &pubsub);
+            }
+            Topic::Polls(id) => {
+                self.on_poll_event(id, &pubsub);
+            }
+            Topic::PredictionsUser(_) => {
+                self.on_prediction_user(&pubsub);
             }
         }
     }

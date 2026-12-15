@@ -398,7 +398,7 @@ impl App {
                 self.queue_save();
                 self.bus
                     .log(LogLevel::Info, "auth", format!("signed in as {login}"));
-                self.chat_on_login();
+                self.chat_on_login().await;
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
             }
@@ -552,7 +552,7 @@ impl App {
                     self.publish_config();
                     self.queue_save();
                 }
-                self.chat_on_login();
+                self.chat_on_login().await;
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
                 self.request_account_avatar_backfill();
@@ -642,7 +642,7 @@ impl App {
                     .clone_from(&self.config.account);
                 self.publish_auth();
                 // The rotated token is the one chat's `PASS` must carry.
-                self.chat_on_login();
+                self.chat_on_login().await;
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
             }

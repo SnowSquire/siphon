@@ -220,6 +220,10 @@ pub enum JobDone {
     ChatPinSnapshot(u64, Option<Box<siphon_shared::riffle::PinnedChatView>>),
     /// A pin mutation finished; the error rides along for the composer notice.
     ChatPinActionDone(u64, Result<(), String>),
+    /// A prediction snapshot fetch finished.
+    ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
+    /// A `makePrediction` bet finished.
+    ChatPredictionBetDone(u64, Result<(), String>),
 }
 
 /// One in-flight config save, or the want of one.
@@ -1173,6 +1177,18 @@ impl App {
             JobDone::ChatPinSnapshot(channel, pinned) => {
                 self.on_chat_pin_snapshot(channel, pinned);
             }
+            JobDone::ChatPredictionSnapshot(channel, prediction) => {
+                self.on_chat_prediction_snapshot(channel, prediction);
+            }
+            JobDone::ChatPredictionBetDone(channel, result) => {
+                if let Err(error) = result {
+                    tracing::info!(target: "chat", "bet in {channel}: {error}");
+                    self.bus.publish(Update::ChatNotice {
+                        channel,
+                        message: error,
+                    });
+                }
+            }
             JobDone::ChatPinActionDone(channel, result) => {
                 if let Err(error) = result {
                     tracing::info!(target: "chat", "pin action in {channel}: {error}");
@@ -1300,7 +1316,12 @@ impl App {
                 duration_secs,
             } => self.handle_chat_pin_set_duration(channel, duration_secs),
             Request::ChatUnpin { channel } => self.handle_chat_unpin(channel),
-            Request::PredictionPlaceBet { .. } => Err(RpcError::Unsupported),
+            Request::PredictionPlaceBet {
+                channel,
+                prediction_id,
+                outcome_id,
+                points,
+            } => self.handle_prediction_bet(channel, &prediction_id, &outcome_id, points),
             Request::SetThirdPartyEmotes(on) => {
                 self.config.chat_third_party_emotes = on;
                 self.publish_config();

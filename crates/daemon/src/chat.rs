@@ -441,7 +441,12 @@ impl App {
             if !over_limit {
                 self.register_topic(crate::hermes::Topic::PinnedChatUpdates(*channel))
                     .await;
+                self.register_topic(crate::hermes::Topic::PredictionsChannel(*channel))
+                    .await;
+                self.register_topic(crate::hermes::Topic::Polls(*channel))
+                    .await;
                 self.start_pin_snapshot(*channel);
+                self.start_prediction_snapshot(*channel);
             }
         }
         let mut lost: Vec<u64> = before.difference(&after).copied().collect();
@@ -469,6 +474,8 @@ impl App {
         if self.chat.rooms.remove(&channel).is_some() {
             self.chat.pending_parts.push(channel);
             self.unregister_topic(crate::hermes::Topic::PinnedChatUpdates(channel));
+            self.unregister_topic(crate::hermes::Topic::PredictionsChannel(channel));
+            self.unregister_topic(crate::hermes::Topic::Polls(channel));
         }
     }
 
@@ -675,7 +682,7 @@ impl App {
 
     /// A sign-in landed: adopt the login, and reconnect the socket so the
     /// new token is the one `PASS` carries.
-    pub(crate) fn chat_on_login(&mut self) {
+    pub(crate) async fn chat_on_login(&mut self) {
         self.chat.account_login = self
             .config
             .account
@@ -705,6 +712,12 @@ impl App {
             }
             self.publish_room_state(channel);
         }
+        // Own-bet live events ride the OAuth-gated user topic.
+        if self.chat.account_id != 0 {
+            let account_id = self.chat.account_id;
+            self.register_topic(crate::hermes::Topic::PredictionsUser(account_id))
+                .await;
+        }
     }
 
     /// Sign-out teardown: the socket closes, rooms clear to `SignedOut`.
@@ -717,6 +730,10 @@ impl App {
             retry_at: Instant::now() + Duration::from_secs(3600),
             attempt: 0,
         };
+        if self.chat.account_id != 0 {
+            let account_id = self.chat.account_id;
+            self.unregister_topic(crate::hermes::Topic::PredictionsUser(account_id));
+        }
         self.chat.account_login = None;
         self.chat.account_id = 0;
         self.chat.pending_parts.clear();
@@ -1423,6 +1440,206 @@ impl App {
         Ok(Response::Ack)
     }
 
+    fn publish_prediction(&self, channel: u64) {
+        let prediction = self
+            .chat
+            .rooms
+            .get(&channel)
+            .and_then(|room| room.prediction.clone());
+        self.bus.publish(Update::ChatPrediction {
+            channel,
+            prediction,
+        });
+    }
+
+    fn publish_poll(&self, channel: u64) {
+        let poll = self
+            .chat
+            .rooms
+            .get(&channel)
+            .and_then(|room| room.poll.clone());
+        self.bus.publish(Update::ChatPoll { channel, poll });
+    }
+
+    /// One Hermes prediction-channel payload: whole-object upsert, keeping
+    /// the own bet the user topic merged in.
+    pub(crate) fn on_prediction_event(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        let Some(mut view) = prediction_from_hermes(&pubsub["data"]["event"]) else {
+            return;
+        };
+        if let Some(room) = self.chat.rooms.get_mut(&channel) {
+            if let Some(existing) = &room.prediction
+                && existing.id == view.id
+            {
+                view.your_bet.clone_from(&existing.your_bet);
+            }
+            room.prediction = Some(view);
+        }
+        self.publish_prediction(channel);
+    }
+
+    /// One own-bet payload (`predictions-user-v1`): merge into the room's
+    /// current prediction when it is the same event.
+    pub(crate) fn on_prediction_user(&mut self, pubsub: &sonic_rs::Value) {
+        use sonic_rs::JsonValueTrait as _;
+
+        let prediction = &pubsub["data"]["prediction"];
+        let Some(channel) = prediction["channel_id"]
+            .as_str()
+            .and_then(|text| text.parse::<u64>().ok())
+            .or_else(|| prediction["channel_id"].as_u64())
+        else {
+            return;
+        };
+        let Some(event_id) = prediction["event_id"].as_str() else {
+            return;
+        };
+        let result = &prediction["result"];
+        let bet = siphon_shared::riffle::YourBet {
+            outcome_id: prediction["outcome_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            points: prediction["points"].as_u64().unwrap_or(0),
+            points_won: result["points_won"].as_u64(),
+            result: result["type"].as_str().map(str::to_owned),
+        };
+        let changed = if let Some(room) = self.chat.rooms.get_mut(&channel)
+            && room
+                .prediction
+                .as_ref()
+                .is_some_and(|current| current.id == event_id)
+        {
+            if let Some(current) = room.prediction.as_mut() {
+                current.your_bet = Some(bet);
+            }
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.publish_prediction(channel);
+        }
+    }
+
+    /// One Hermes poll payload: whole-object upsert (display-only in v1).
+    pub(crate) fn on_poll_event(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        let view = poll_from_value(&pubsub["poll"])
+            .or_else(|| poll_from_value(&pubsub["data"]["poll"]))
+            .or_else(|| poll_from_value(pubsub));
+        let Some(view) = view else {
+            return;
+        };
+        if let Some(room) = self.chat.rooms.get_mut(&channel) {
+            room.poll = Some(view);
+        }
+        self.publish_poll(channel);
+    }
+
+    /// Starts the prediction snapshot fetch for a newly gained room.
+    fn start_prediction_snapshot(&mut self, channel: u64) {
+        let Some(access) = self.login_state.access.clone() else {
+            return;
+        };
+        let device_id = self.ensure_device_id();
+        let session_id = self.ensure_session_id();
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let prediction =
+                fetch_prediction_snapshot(&client, &access, device_id, session_id, channel).await;
+            JobDone::ChatPredictionSnapshot(channel, prediction)
+        });
+    }
+
+    /// A prediction snapshot landed: adopt it unless Hermes already moved
+    /// a prediction into the room.
+    pub(crate) fn on_chat_prediction_snapshot(
+        &mut self,
+        channel: u64,
+        prediction: Option<Box<PredictionView>>,
+    ) {
+        let Some(prediction) = prediction else {
+            return;
+        };
+        let adopt = if let Some(room) = self.chat.rooms.get_mut(&channel)
+            && room.prediction.is_none()
+        {
+            room.prediction = Some(*prediction);
+            true
+        } else {
+            false
+        };
+        if adopt {
+            self.publish_prediction(channel);
+        }
+    }
+
+    /// Places a channel-points bet (`makePrediction` on the TV identity;
+    /// live-probed 2026-12-15). The user topic confirms it afterwards.
+    pub(crate) fn handle_prediction_bet(
+        &mut self,
+        channel: u64,
+        prediction_id: &str,
+        outcome_id: &str,
+        points: u64,
+    ) -> Result<siphon_shared::riffle::Response, siphon_shared::riffle::RpcError> {
+        use siphon_shared::riffle::PredictionStatus;
+        use siphon_shared::riffle::Response;
+        use siphon_shared::riffle::RpcError;
+
+        if self.login_state.access.is_none() {
+            return Err(RpcError::BadRequest(
+                "chat needs a sign-in first".to_owned(),
+            ));
+        }
+        if points == 0 {
+            return Err(RpcError::BadRequest(
+                "bet must be over zero points".to_owned(),
+            ));
+        }
+        let live = self
+            .chat
+            .rooms
+            .get(&channel)
+            .and_then(|room| room.prediction.as_ref())
+            .is_some_and(|prediction| {
+                prediction.id == prediction_id && prediction.status == PredictionStatus::Active
+            });
+        if !live {
+            return Err(RpcError::BadRequest(
+                "that prediction is not accepting bets".to_owned(),
+            ));
+        }
+        let transaction_id = format!("{}-{}", self.rng.nano_id(), self.rng.nano_id());
+        let query = format!(
+            "mutation {{ makePrediction(input: {{eventID: {}, outcomeID: {}, points: {points}, transactionID: {}}}) {{ __typename error }} }}",
+            gql_quote(prediction_id),
+            gql_quote(outcome_id),
+            gql_quote(&transaction_id),
+        );
+        let Some(access) = self.login_state.access.clone() else {
+            return Err(RpcError::BadRequest(
+                "chat needs a sign-in first".to_owned(),
+            ));
+        };
+        let device_id = self.ensure_device_id();
+        let session_id = self.ensure_session_id();
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let result = run_gql_mutation(
+                &client,
+                &access,
+                device_id,
+                session_id,
+                "makePrediction",
+                &query,
+            )
+            .await;
+            JobDone::ChatPredictionBetDone(channel, result)
+        });
+        Ok(Response::Ack)
+    }
+
     /// Handles one text frame: many CRLF lines, in order.
     pub(crate) async fn handle_chat_text(&mut self, text: &str) {
         if let ChatSocket::Open(open) = &mut self.chat.socket {
@@ -2070,13 +2287,295 @@ async fn run_gql_mutation(
         return Err(format!("{field} was refused"));
     }
     if !payload["error"].is_null() {
-        let detail = payload["error"]["code"]
+        let detail = payload["error"]
             .as_str()
+            .or_else(|| payload["error"]["code"].as_str())
             .or_else(|| payload["error"]["message"].as_str())
             .unwrap_or("refused");
         return Err(format!("{field}: {detail}"));
     }
     Ok(())
+}
+
+/// One numeric field under any of its spellings (snake/camel), as `u64`.
+fn num_any(value: &sonic_rs::Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|key| {
+            value[*key]
+                .as_u64()
+                .or_else(|| value[*key].as_str().and_then(|text| text.parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+/// One timestamp field as ms epoch (Hermes seconds or GQL ISO, either key).
+fn ts_any(value: &sonic_rs::Value, snake: &str, camel: &str) -> Option<i64> {
+    epoch_ms(&value[snake])
+        .or_else(|| epoch_ms(&value[camel]))
+        .or_else(|| iso_ms(&value[snake]))
+        .or_else(|| iso_ms(&value[camel]))
+}
+
+fn prediction_status(text: &str) -> siphon_shared::riffle::PredictionStatus {
+    use siphon_shared::riffle::PredictionStatus;
+
+    match text {
+        "LOCKED" => PredictionStatus::Locked,
+        "RESOLVE_PENDING" => PredictionStatus::ResolvePending,
+        "RESOLVED" => PredictionStatus::Resolved,
+        "CANCEL_PENDING" => PredictionStatus::CancelPending,
+        "CANCELED" => PredictionStatus::Canceled,
+        _ => PredictionStatus::Active,
+    }
+}
+
+const fn outcome_color(text: &str) -> siphon_shared::riffle::OutcomeColor {
+    use siphon_shared::riffle::OutcomeColor;
+
+    if text.eq_ignore_ascii_case("blue") {
+        OutcomeColor::Blue
+    } else if text.eq_ignore_ascii_case("pink") {
+        OutcomeColor::Pink
+    } else {
+        OutcomeColor::Other
+    }
+}
+
+/// Builds a prediction view from one Hermes event object (`snake_case`, the
+/// shape captured live 2026-12-15). `your_bet` is merged by the caller.
+fn prediction_from_hermes(event: &sonic_rs::Value) -> Option<PredictionView> {
+    use siphon_shared::riffle::PredictionOutcomeView;
+    use siphon_shared::riffle::PredictionView;
+    use siphon_shared::riffle::TopPredictor;
+
+    let started = ts_any(event, "created_at", "createdAt").unwrap_or(0);
+    let window = num_any(
+        event,
+        &["prediction_window_seconds", "predictionWindowSeconds"],
+    );
+    let locked = ts_any(event, "locked_at", "lockedAt");
+    let locks_at = locked.or_else(|| {
+        (window > 0 && started > 0).then(|| started + i64::try_from(window).unwrap_or(0) * 1000)
+    });
+    let outcomes = event["outcomes"].as_array().map_or_else(Vec::new, |list| {
+        list.iter()
+            .filter_map(|outcome| {
+                let top_predictors =
+                    outcome["top_predictors"]
+                        .as_array()
+                        .map_or_else(Vec::new, |predictors| {
+                            predictors
+                                .iter()
+                                .map(|predictor| TopPredictor {
+                                    display_name: predictor["user_display_name"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    points: predictor["points"].as_u64().unwrap_or(0),
+                                    points_won: predictor["result"]["points_won"].as_u64(),
+                                })
+                                .collect()
+                        });
+                Some(PredictionOutcomeView {
+                    id: outcome["id"].as_str()?.to_owned(),
+                    title: outcome["title"].as_str().unwrap_or_default().to_owned(),
+                    color: outcome_color(outcome["color"].as_str().unwrap_or_default()),
+                    points: num_any(outcome, &["total_points", "totalPoints"]),
+                    users: num_any(outcome, &["total_users", "totalUsers"]),
+                    top_predictors,
+                })
+            })
+            .collect()
+    });
+    Some(PredictionView {
+        id: event["id"].as_str()?.to_owned(),
+        title: event["title"].as_str().unwrap_or_default().to_owned(),
+        status: prediction_status(event["status"].as_str().unwrap_or_default()),
+        outcomes,
+        winning_outcome_id: event["winning_outcome_id"].as_str().map(str::to_owned),
+        started_at_ms: started,
+        locks_at_ms: locks_at,
+        ended_at_ms: ts_any(event, "ended_at", "endedAt"),
+        window_seconds: u32::try_from(window).unwrap_or(u32::MAX),
+        your_bet: None,
+    })
+}
+
+/// Builds a prediction view from one GQL snapshot node (`camelCase`),
+/// including the snapshot's own-bet (`self.prediction`).
+fn prediction_from_gql(node: &sonic_rs::Value) -> Option<PredictionView> {
+    use siphon_shared::riffle::PredictionOutcomeView;
+    use siphon_shared::riffle::PredictionView;
+    use siphon_shared::riffle::TopPredictor;
+    use siphon_shared::riffle::YourBet;
+
+    let started = ts_any(node, "created_at", "createdAt").unwrap_or(0);
+    let window = num_any(
+        node,
+        &["prediction_window_seconds", "predictionWindowSeconds"],
+    );
+    let locked = ts_any(node, "locked_at", "lockedAt");
+    let locks_at = locked.or_else(|| {
+        (window > 0 && started > 0).then(|| started + i64::try_from(window).unwrap_or(0) * 1000)
+    });
+    let outcomes = node["outcomes"].as_array().map_or_else(Vec::new, |list| {
+        list.iter()
+            .filter_map(|outcome| {
+                let top_predictors =
+                    outcome["topPredictors"]
+                        .as_array()
+                        .map_or_else(Vec::new, |predictors| {
+                            predictors
+                                .iter()
+                                .map(|predictor| TopPredictor {
+                                    display_name: predictor["user"]["displayName"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    points: predictor["points"].as_u64().unwrap_or(0),
+                                    points_won: predictor["pointsWon"].as_u64(),
+                                })
+                                .collect()
+                        });
+                Some(PredictionOutcomeView {
+                    id: outcome["id"].as_str()?.to_owned(),
+                    title: outcome["title"].as_str().unwrap_or_default().to_owned(),
+                    color: outcome_color(outcome["color"].as_str().unwrap_or_default()),
+                    points: num_any(outcome, &["total_points", "totalPoints"]),
+                    users: num_any(outcome, &["total_users", "totalUsers"]),
+                    top_predictors,
+                })
+            })
+            .collect()
+    });
+    let self_prediction = &node["self"]["prediction"];
+    let your_bet = if self_prediction.is_null() {
+        None
+    } else {
+        let result = &self_prediction["result"];
+        Some(YourBet {
+            outcome_id: self_prediction["outcome"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            points: self_prediction["points"].as_u64().unwrap_or(0),
+            points_won: self_prediction["pointsWon"].as_u64(),
+            result: result
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| result["type"].as_str().map(str::to_owned)),
+        })
+    };
+    Some(PredictionView {
+        id: node["id"].as_str()?.to_owned(),
+        title: node["title"].as_str().unwrap_or_default().to_owned(),
+        status: prediction_status(node["status"].as_str().unwrap_or_default()),
+        outcomes,
+        winning_outcome_id: node["winningOutcome"]["id"].as_str().map(str::to_owned),
+        started_at_ms: started,
+        locks_at_ms: locks_at,
+        ended_at_ms: ts_any(node, "ended_at", "endedAt"),
+        window_seconds: u32::try_from(window).unwrap_or(u32::MAX),
+        your_bet,
+    })
+}
+
+/// Builds a poll view from any of the spellings the polls topic uses.
+/// Display-only in v1 (no join snapshot exists for polls).
+fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
+    use siphon_shared::riffle::PollChoiceView;
+    use siphon_shared::riffle::PollView;
+
+    let choices = value["choices"].as_array()?;
+    let choices: Vec<PollChoiceView> = choices
+        .iter()
+        .filter_map(|choice| {
+            let id = choice["id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| choice["id"].as_i64().map(|n| n.to_string()))?;
+            Some(PollChoiceView {
+                id,
+                title: choice["title"].as_str().unwrap_or_default().to_owned(),
+                votes_total: num_any(choice, &["total_votes", "totalVotes", "votes"]),
+                votes_bits: num_any(choice, &["votes_bits", "votesBits", "bit_votes"]),
+                votes_channel_points: num_any(
+                    choice,
+                    &[
+                        "votes_channel_points",
+                        "votesChannelPoints",
+                        "channel_points_votes",
+                    ],
+                ),
+                voters: num_any(choice, &["voters", "total_voters", "totalVoters"]),
+            })
+        })
+        .collect();
+    let summed: u64 = choices.iter().map(|choice| choice.votes_total).sum();
+    let total = num_any(value, &["total_votes", "totalVotes"]);
+    Some(PollView {
+        id: value["id"].as_str()?.to_owned(),
+        title: value["title"].as_str().unwrap_or_default().to_owned(),
+        status: value["status"]
+            .as_str()
+            .or_else(|| value["state"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        choices,
+        total_votes: if total > 0 { total } else { summed },
+        started_at_ms: ts_any(value, "started_at", "startedAt")
+            .or_else(|| ts_any(value, "created_at", "createdAt"))
+            .unwrap_or(0),
+        ended_at_ms: ts_any(value, "ended_at", "endedAt"),
+        duration_seconds: u32::try_from(num_any(
+            value,
+            &["duration_seconds", "durationSeconds", "duration"],
+        ))
+        .unwrap_or(u32::MAX),
+        multi_choice: value["multi_choice"].as_bool().unwrap_or(false)
+            || value["multiChoice"].as_bool().unwrap_or(false),
+    })
+}
+
+/// The prediction snapshot fields, asked for both lists.
+const PREDICTION_FIELDS: &str = "id title status predictionWindowSeconds createdAt lockedAt endedAt winningOutcome { id } outcomes { id title color totalPoints totalUsers topPredictors { points pointsWon predictedAt user { id displayName } outcome { id } } } self { prediction { id points pointsWon result predictedAt outcome { id } isResultAcknowledged } }";
+
+/// Fetches the channel's active (else locked) prediction: the join
+/// snapshot, whose `self.prediction` is the own-bet snapshot too.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_prediction_snapshot(
+    client: &crate::http::Client,
+    access: &str,
+    device_id: u128,
+    session_id: u128,
+    channel: u64,
+) -> Option<Box<PredictionView>> {
+    let query = format!(
+        "query PredictionSnapshot($id: ID!) {{ channel(id: $id) {{ activePredictionEvents {{ {PREDICTION_FIELDS} }} lockedPredictionEvents {{ {PREDICTION_FIELDS} }} }} }}"
+    );
+    let body = sonic_rs::json!({
+        "operationName": "PredictionSnapshot",
+        "variables": { "id": channel.to_string() },
+        "query": query,
+    });
+    let (status, value) =
+        crate::watchpoints::post_authed(client, access, device_id, session_id, &body)
+            .await
+            .ok()?;
+    if status != 200 {
+        tracing::info!(target: "chat", "prediction snapshot for {channel} returned {status}");
+        return None;
+    }
+    let channel_value = &value["data"]["channel"];
+    let node = channel_value["activePredictionEvents"]
+        .as_array()
+        .and_then(|list| list.first())
+        .or_else(|| {
+            channel_value["lockedPredictionEvents"]
+                .as_array()
+                .and_then(|list| list.first())
+        })?;
+    prediction_from_gql(node).map(Box::new)
 }
 
 /// Builds one outbound `PRIVMSG` line. A reply names the direct parent's
@@ -2238,6 +2737,53 @@ mod tests {
             fragment_twitch_ranges(&content),
             [(2, 7, "25".to_owned()), (10, 14, "303".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_hermes_prediction_event_builds_the_card() {
+        // Trimmed from the live capture on pooshy1k (2026-12-15), LOCKED.
+        let event: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"id":"5215da76-edfc-4051-9873-35634bc62a84","channel_id":"906639435",
+              "created_at":"2026-12-15T07:30:42.036186233Z","locked_at":"2026-12-15T07:35:42.163060805Z",
+              "ended_at":null,"winning_outcome_id":null,"prediction_window_seconds":300,
+              "status":"LOCKED","title":"test 2",
+              "outcomes":[
+                {"id":"8ead6df5-12c6-4fdd-ad3e-d1b6c1f66406","color":"BLUE","title":"yes","total_points":10,"total_users":1,
+                 "top_predictors":[{"points":10,"result":{"type":"REFUND","points_won":null,"is_acknowledged":false},"user_display_name":"snyozeniken"}]},
+                {"id":"918f3c03-0c2a-4d44-b0ae-d175c244201c","color":"PINK","title":"no","total_points":0,"total_users":0,"top_predictors":[]}
+              ]}"#,
+        )
+        .expect("fixture");
+        let view = prediction_from_hermes(&event).expect("prediction");
+        assert_eq!(view.title, "test 2");
+        assert_eq!(view.status, siphon_shared::riffle::PredictionStatus::Locked);
+        assert_eq!(view.outcomes.len(), 2);
+        assert_eq!(
+            view.outcomes[0].color,
+            siphon_shared::riffle::OutcomeColor::Blue
+        );
+        assert_eq!(view.outcomes[0].points, 10);
+        assert_eq!(view.outcomes[0].top_predictors.len(), 1);
+        assert_eq!(
+            view.outcomes[0].top_predictors[0].display_name,
+            "snyozeniken"
+        );
+        assert!(view.locks_at_ms.is_some());
+        assert!(view.your_bet.is_none(), "the user topic owns that merge");
+    }
+
+    #[test]
+    fn a_poll_payload_builds_display_only() {
+        let poll: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"id":"p1","title":"this or that","status":"ACTIVE","duration_seconds":60,"multi_choice":false,
+              "choices":[{"id":"c1","title":"this","total_votes":7,"votes_bits":2,"votes_channel_points":5,"voters":4},
+                          {"id":"c2","title":"that","total_votes":3,"votes_bits":0,"votes_channel_points":3,"voters":3}]}"#,
+        )
+        .expect("fixture");
+        let view = poll_from_value(&poll).expect("poll");
+        assert_eq!(view.choices.len(), 2);
+        assert_eq!(view.total_votes, 10);
+        assert_eq!(view.choices[0].votes_channel_points, 5);
     }
 
     #[test]
