@@ -659,10 +659,13 @@ fn audio_spec() -> eros::Result<AudioSpec> {
     })
 }
 
-/// Builds and starts the output stream at `spec`, pulling from `ring`
+/// Builds the output stream at `spec`, pulling from `ring`
 /// (the callback owns clones; silence fills an underrun and freezes the
-/// clock by not counting it — see `Clock`). Called on the decode thread:
-/// `cpal::Stream` is not `Send` and must live where it was created.
+/// clock by not counting it — see `Clock`). The stream is left paused:
+/// the decode loop starts it once the first samples exist, so an empty
+/// ring waiting on the lane open is not counted as underruns. Called on
+/// the decode thread: `cpal::Stream` is not `Send` and must live where
+/// it was created.
 fn build_stream(
     spec: AudioSpec,
     ring: &Arc<Ring>,
@@ -697,9 +700,6 @@ fn build_stream(
             None,
         )
         .map_err(|failure| eros::error!("audio stream: {failure}"))?;
-    stream
-        .play()
-        .map_err(|failure| eros::error!("start the audio stream: {failure}"))?;
     Ok(stream)
 }
 
@@ -740,7 +740,7 @@ impl Runner {
     fn run(mut self) {
         // The output stream lives here, on this thread, for the thread's
         // life (dropping it stops the output).
-        let _stream = match self.audio_spec {
+        let stream = match self.audio_spec {
             Some(spec) => match build_stream(spec, &self.ring, &self.counters) {
                 Ok(stream) => Some(stream),
                 Err(failure) => {
@@ -750,20 +750,42 @@ impl Runner {
             },
             None => None,
         };
+        // The stream starts on the first produced samples and pauses on a
+        // seek: an empty ring before either is waiting, not an underrun.
+        let mut stream_started = false;
         while let Ok(msg) = self.inbox.recv() {
             match msg {
                 InMsg::Cmd(PlayerCmd::Close) => break,
                 InMsg::Cmd(PlayerCmd::Seek {
                     target_ms,
                     start_pts_ms,
-                }) => self.on_seek(target_ms, start_pts_ms),
+                }) => {
+                    self.on_seek(target_ms, start_pts_ms);
+                    if stream_started {
+                        stream_started = false;
+                        if let Some(out) = &stream
+                            && let Err(failure) = out.pause()
+                        {
+                            self.note_error(format!("pause the audio stream: {failure}"));
+                        }
+                    }
+                }
                 InMsg::Feed(FeedMsg::Config { lane, key, config }) => {
                     if key == self.key {
                         self.bound_lane = Some(lane);
                         self.on_config(config);
                     }
                 }
-                InMsg::Feed(FeedMsg::Packet(packet)) => self.on_packet(&packet),
+                InMsg::Feed(FeedMsg::Packet(packet)) => {
+                    if self.on_packet(&packet) && !stream_started {
+                        stream_started = true;
+                        if let Some(out) = &stream
+                            && let Err(failure) = out.play()
+                        {
+                            self.note_error(format!("start the audio stream: {failure}"));
+                        }
+                    }
+                }
             }
         }
         tracing::debug!(target: "media", channel = self.key.channel, "decode thread stopped");
@@ -849,14 +871,18 @@ impl Runner {
         Some(ticks_to_ms(ticks, timescale).saturating_add(offset))
     }
 
-    fn on_packet(&mut self, packet: &Packet) {
+    /// Handles one packet; `true` when it produced audio samples.
+    fn on_packet(&mut self, packet: &Packet) -> bool {
         if self.bound_lane != Some(packet.lane) {
-            return;
+            return false;
         }
         match packet.class {
-            Class::Video => self.on_video(packet),
+            Class::Video => {
+                self.on_video(packet);
+                false
+            }
             Class::Audio => self.on_audio(packet),
-            _ => {}
+            _ => false,
         }
     }
 
@@ -931,7 +957,9 @@ impl Runner {
         self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn on_audio(&mut self, packet: &Packet) {
+    /// Decodes one audio packet into the ring; `true` when it produced
+    /// samples (the loop starts the output stream on the first of those).
+    fn on_audio(&mut self, packet: &Packet) -> bool {
         if self.audio.is_none() {
             self.reopen_audio(false);
         }
@@ -941,13 +969,15 @@ impl Runner {
         let clock = Arc::clone(&self.clock);
         let counters = Arc::clone(&self.counters);
         let Some(spec) = self.audio_spec else {
-            return;
+            return false;
         };
         let Some(decoder) = &mut self.audio else {
-            return;
+            return false;
         };
         let timescale = decoder.timescale;
+        let mut emitted = false;
         let mut emit = |pts: i64, samples: &[f32]| {
+            emitted = emitted || !samples.is_empty();
             let before = ring.pushed_total();
             let written = ring.push(samples);
             if written < samples.len() {
@@ -968,5 +998,6 @@ impl Runner {
                 self.reopen_audio(true);
             }
         }
+        emitted
     }
 }

@@ -260,11 +260,12 @@ fn watch_tick(
         status.set(failure);
     } else {
         status.set(format!(
-            "playing — {} frames, {} late, {} seek-dropped, {} audio pkts, {} underruns",
+            "playing — {} frames, {} late, {} seek-dropped, {} audio pkts, {} samples dropped, {} underruns",
             counters.video_frames,
             counters.video_dropped_late,
             counters.video_dropped_seek,
             counters.audio_packets,
+            counters.audio_samples_dropped,
             counters.underruns,
         ));
     }
