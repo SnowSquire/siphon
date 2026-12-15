@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use sonic_rs::Deserialize;
 use sonic_rs::Serialize;
 
+use crate::riffle::quic::Pin;
 use crate::store;
 
 /// The file under the app id's configuration directory.
@@ -176,7 +177,7 @@ pub enum Connection {
         /// `host:port`.
         endpoint: String,
         /// Pinned server key, as printed by the daemon at enrollment.
-        fingerprint: String,
+        fingerprint: Pin,
         label: String,
     },
 }
@@ -305,12 +306,12 @@ impl ClientSettings {
     /// Keyed by endpoint: pairing the same daemon again — after its key
     /// changed, or to retry — refreshes the fingerprint and the label rather
     /// than adding a second row that names the same machine twice.
-    pub fn remember_remote(&mut self, endpoint: &str, fingerprint: &str, label: &str) -> String {
+    pub fn remember_remote(&mut self, endpoint: &str, fingerprint: &Pin, label: &str) -> String {
         let id = remote_id(endpoint);
         let connection = Connection::Remote {
             id: id.clone(),
             endpoint: endpoint.to_owned(),
-            fingerprint: fingerprint.to_owned(),
+            fingerprint: *fingerprint,
             label: label.to_owned(),
         };
         match self.connections.iter_mut().find(|existing| {
@@ -430,7 +431,7 @@ mod tests {
         written.connections.push(Connection::Remote {
             id: "c41f0b2e".to_owned(),
             endpoint: "home.example.net:7418".to_owned(),
-            fingerprint: "sha256:4f9c".to_owned(),
+            fingerprint: Pin::parse(&format!("sha256:{}", "4f9c".repeat(16))).expect("pin"),
             label: "media box".to_owned(),
         });
         written.active_connection = "c41f0b2e".to_owned();
@@ -484,25 +485,28 @@ mod tests {
     #[test]
     fn re_pairing_one_endpoint_updates_its_row_and_activates_it() {
         let mut settings = ClientSettings::default();
-        let id = settings.remember_remote("home.example.net:7418", "sha256:aa", "media box");
+        let pin_a = Pin::parse(&"aa".repeat(32)).expect("pin");
+        let pin_b = Pin::parse(&"bb".repeat(32)).expect("pin");
+        let id = settings.remember_remote("home.example.net:7418", &pin_a, "media box");
         assert_eq!(settings.active().id(), id);
         assert!(matches!(
             settings.active(),
             Connection::Remote { endpoint, fingerprint, .. }
-                if endpoint == "home.example.net:7418" && fingerprint == "sha256:aa"
+                if endpoint == "home.example.net:7418" && *fingerprint == pin_a
         ));
 
         // A second pairing of the same daemon is a refresh, not a second row.
-        settings.remember_remote("home.example.net:7418", "sha256:bb", "media box 2");
+        settings.remember_remote("home.example.net:7418", &pin_b, "media box 2");
         assert_eq!(settings.connections.len(), 2, "local plus one remote");
         assert!(matches!(
             settings.active(),
             Connection::Remote { fingerprint, label, .. }
-                if fingerprint == "sha256:bb" && label == "media box 2"
+                if *fingerprint == pin_b && label == "media box 2"
         ));
 
         // A different daemon is its own row.
-        let other = settings.remember_remote("10.0.0.2:7418", "sha256:cc", "attic");
+        let pin_c = Pin::parse(&"cc".repeat(32)).expect("pin");
+        let other = settings.remember_remote("10.0.0.2:7418", &pin_c, "attic");
         assert_ne!(other, id);
         assert_eq!(settings.connections.len(), 3);
         assert_eq!(settings.active_connection, other);

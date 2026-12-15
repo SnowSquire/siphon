@@ -152,7 +152,7 @@ fn transport_config() -> Arc<TransportConfig> {
 pub struct Identity {
     cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
-    pin: String,
+    pin: Pin,
 }
 
 impl Identity {
@@ -219,39 +219,101 @@ impl Identity {
         Ok(Self { cert, key, pin })
     }
 
-    /// The SPKI SHA-256 as lowercase hex: what the other side pins.
+    /// The SPKI SHA-256: what the other side pins.
     #[must_use]
-    pub fn pin(&self) -> &str {
+    pub const fn pin(&self) -> &Pin {
         &self.pin
     }
 }
 
-/// Parses a pin: exactly 32 bytes as 64 hex characters, with an optional
-/// `sha256:` prefix (the spelling a UI may write next to the key).
-fn parse_pin(pin: &str) -> Result<[u8; 32], Error> {
-    let pin = pin.trim();
-    if pin.is_empty() {
-        return Err(Error::PinMissing);
+/// One pinned SPKI SHA-256. The byte array is the type; hex is only its
+/// written form (files, logs, the pairing screen), rendered by `Display`
+/// and accepted (with an optional `sha256:` prefix) by `parse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Pin([u8; 32]);
+
+impl Pin {
+    /// Parses a pin: exactly 32 bytes as 64 hex characters, with an
+    /// optional `sha256:` prefix (the spelling a UI may write next to
+    /// the key).
+    pub fn parse(pin: &str) -> Result<Self, Error> {
+        let pin = pin.trim();
+        if pin.is_empty() {
+            return Err(Error::PinMissing);
+        }
+        let hex = pin.strip_prefix("sha256:").unwrap_or(pin);
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64 {
+            return Err(Error::PinMalformed(pin.to_owned()));
+        }
+        let mut out = [0u8; 32];
+        for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            let pair =
+                std::str::from_utf8(pair).map_err(|_| Error::PinMalformed(pin.to_owned()))?;
+            *slot =
+                u8::from_str_radix(pair, 16).map_err(|_| Error::PinMalformed(pin.to_owned()))?;
+        }
+        Ok(Self(out))
     }
-    let hex = pin.strip_prefix("sha256:").unwrap_or(pin);
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return Err(Error::PinMalformed(pin.to_owned()));
+
+    /// The raw SHA-256 bytes.
+    #[must_use]
+    pub const fn bytes(&self) -> &[u8; 32] {
+        &self.0
     }
-    let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        let pair = std::str::from_utf8(pair).map_err(|_| Error::PinMalformed(pin.to_owned()))?;
-        *slot = u8::from_str_radix(pair, 16).map_err(|_| Error::PinMalformed(pin.to_owned()))?;
+
+    /// The first eight bytes as hex: the stable short id `peers.json`
+    /// entries carry beside the full pin.
+    #[must_use]
+    pub fn short_hex(&self) -> String {
+        lower_hex(&self.0[..8])
     }
-    Ok(out)
+}
+
+impl std::fmt::Display for Pin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&lower_hex(&self.0))
+    }
+}
+
+impl Serialize for Pin {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Pin {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PinVisitor;
+        impl serde::de::Visitor<'_> for PinVisitor {
+            type Value = Pin;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 64-character hex SPKI pin")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Pin::parse(value).map_err(|error| E::custom(error.to_string()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                self.visit_str(&value)
+            }
+        }
+        deserializer.deserialize_str(PinVisitor)
+    }
 }
 
 /// The SPKI's SHA-256, from a certificate anybody presented.
-fn pin_of(cert: &CertificateDer<'_>) -> Result<String, Error> {
+fn pin_of(cert: &CertificateDer<'_>) -> Result<Pin, Error> {
     let parsed = rustls::server::ParsedCertificate::try_from(cert)?;
-    Ok(lower_hex(&sha256(
-        parsed.subject_public_key_info().as_ref(),
-    )))
+    Ok(Pin(sha256(parsed.subject_public_key_info().as_ref())))
 }
 
 /// SHA-256 of the SPKI. The hash comes from the TLS provider already in use,
@@ -317,7 +379,7 @@ pub struct Peer {
     /// What the client called itself when it paired. Display only.
     pub name: String,
     /// The SPKI SHA-256 as 64 lowercase hex characters.
-    pub spki: String,
+    pub spki: Pin,
     /// Unix milliseconds.
     pub added_ms: u64,
     /// Unix milliseconds, refreshed at most once a minute per peer.
@@ -352,7 +414,7 @@ impl Peers {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, Error> {
         let path = path.into();
         let file = crate::store::read::<PeersFile>(&path)?;
-        Self::from_file(path, file)
+        Ok(Self::from_file(path, file))
     }
 
     /// [`Self::load`] with `compio::fs`: the way anything on the reactor reads
@@ -360,25 +422,18 @@ impl Peers {
     pub async fn load_async(path: impl Into<PathBuf>) -> Result<Self, Error> {
         let path = path.into();
         let file = crate::store::read_async::<PeersFile>(&path).await?;
-        Self::from_file(path, file)
+        Ok(Self::from_file(path, file))
     }
 
-    fn from_file(path: PathBuf, file: Option<PeersFile>) -> Result<Self, Error> {
-        let Some(file) = file else {
-            return Ok(Self {
-                path,
-                peers: Vec::new(),
-            });
-        };
-        // Normalize every pin so a hand-written `sha256:` prefix — the spelling
-        // `ui.json` stores — matches a presented one, and reject an entry that
-        // could never match rather than carrying it around.
-        let mut peers = Vec::with_capacity(file.peers.len());
-        for mut peer in file.peers {
-            peer.spki = lower_hex(&parse_pin(&peer.spki)?);
-            peers.push(peer);
+    fn from_file(path: PathBuf, file: Option<PeersFile>) -> Self {
+        // Pins parse (and validate) as they deserialize: a hand-written
+        // `sha256:` prefix — the spelling `ui.json` stores — is accepted
+        // and normalized on the next write, and an entry that could never
+        // match fails the load rather than riding along.
+        Self {
+            path,
+            peers: file.map_or_else(Vec::new, |file| file.peers),
         }
-        Ok(Self { path, peers })
     }
 
     /// The file this allowlist is read from and written to.
@@ -395,48 +450,46 @@ impl Peers {
 
     /// Whether one presented key is allowed to connect.
     #[must_use]
-    pub fn allows(&self, spki: &str) -> bool {
-        self.peers.iter().any(|peer| peer.spki == spki)
+    pub fn allows(&self, spki: &Pin) -> bool {
+        self.peers.iter().any(|peer| peer.spki == *spki)
     }
 
     /// Adds a key, or refreshes the name of one that is already allowed.
-    pub fn add(&mut self, name: &str, spki: &str) -> Result<(), Error> {
-        self.insert(name, spki)?;
+    pub fn add(&mut self, name: &str, spki: &Pin) -> Result<(), Error> {
+        self.insert(name, spki);
         Self::write(&self.path, &self.peers)
     }
 
     /// [`Self::add`] with `compio::fs`.
-    pub async fn add_async(&mut self, name: &str, spki: &str) -> Result<(), Error> {
-        self.insert(name, spki)?;
+    pub async fn add_async(&mut self, name: &str, spki: &Pin) -> Result<(), Error> {
+        self.insert(name, spki);
         Self::write_async(&self.path, &self.peers).await
     }
 
     /// Adds one entry to this in-memory list without writing it.
-    fn insert(&mut self, name: &str, spki: &str) -> Result<(), Error> {
-        let spki = lower_hex(&parse_pin(spki)?);
+    fn insert(&mut self, name: &str, spki: &Pin) {
         let now = now_ms();
-        if let Some(index) = self.peers.iter().position(|peer| peer.spki == spki) {
+        if let Some(index) = self.peers.iter().position(|peer| peer.spki == *spki) {
             let peer = &mut self.peers[index];
             name.clone_into(&mut peer.name);
             peer.last_seen_ms = now;
-            return Ok(());
+            return;
         }
-        let id = spki.get(..16).unwrap_or(&spki).to_owned();
+        let id = spki.short_hex();
         self.peers.push(Peer {
             id,
             name: name.to_owned(),
-            spki,
+            spki: *spki,
             added_ms: now,
             last_seen_ms: now,
         });
-        Ok(())
     }
 
     /// Records that one peer connected, at most once a minute.
     ///
     /// The throttle is what keeps a reconnect loop from rewriting the file on
     /// every retry: the field is "roughly when it last connected", not a log.
-    pub fn touch(&mut self, spki: &str) -> Result<(), Error> {
+    pub fn touch(&mut self, spki: &Pin) -> Result<(), Error> {
         if self.mark_seen(spki) {
             Self::write(&self.path, &self.peers)?;
         }
@@ -444,7 +497,7 @@ impl Peers {
     }
 
     /// [`Self::touch`] with `compio::fs`.
-    pub async fn touch_async(&mut self, spki: &str) -> Result<(), Error> {
+    pub async fn touch_async(&mut self, spki: &Pin) -> Result<(), Error> {
         if self.mark_seen(spki) {
             Self::write_async(&self.path, &self.peers).await?;
         }
@@ -452,10 +505,10 @@ impl Peers {
     }
 
     /// Whether `spki` was due a `last_seen_ms`, and stamps it when it was.
-    fn mark_seen(&mut self, spki: &str) -> bool {
+    fn mark_seen(&mut self, spki: &Pin) -> bool {
         const TOUCH_MS: u64 = 60_000;
         let now = now_ms();
-        let Some(peer) = self.peers.iter_mut().find(|peer| peer.spki == spki) else {
+        let Some(peer) = self.peers.iter_mut().find(|peer| peer.spki == *spki) else {
             return false;
         };
         if now.saturating_sub(peer.last_seen_ms) < TOUCH_MS {
@@ -493,7 +546,7 @@ pub struct PairingAttempt {
     /// The code the daemon derived for this handshake, as `XXX-XXX`.
     pub sas: String,
     /// The client's key, waiting to be added.
-    pub spki: String,
+    pub spki: Pin,
     pub at_ms: u64,
     /// The operator's answer for this attempt. It lives with the attempt so an
     /// answer can never outlive the code it answered.
@@ -578,7 +631,7 @@ impl PairingWindow {
     /// "One attempt at a time" is the file's own shape: a second handshake
     /// during the same window replaces the attempt, and its code is what the
     /// daemon will compare against — so the earlier approval cannot be reused.
-    pub fn record_attempt(path: &Path, sas: &str, spki: &str) -> Result<Self, Error> {
+    pub fn record_attempt(path: &Path, sas: &str, spki: &Pin) -> Result<Self, Error> {
         let Some(mut pairing) = Self::read(path) else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
@@ -588,7 +641,7 @@ impl PairingWindow {
     }
 
     /// [`Self::record_attempt`] with `compio::fs`.
-    pub async fn record_attempt_async(path: &Path, sas: &str, spki: &str) -> Result<Self, Error> {
+    pub async fn record_attempt_async(path: &Path, sas: &str, spki: &Pin) -> Result<Self, Error> {
         let Some(mut pairing) = Self::read_async(path).await else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
@@ -597,12 +650,12 @@ impl PairingWindow {
         Ok(pairing)
     }
 
-    fn set_attempt(&mut self, sas: &str, spki: &str) -> Result<(), Error> {
+    fn set_attempt(&mut self, sas: &str, spki: &Pin) -> Result<(), Error> {
         match self {
             Self::Open { attempt, .. } => {
                 *attempt = Some(PairingAttempt {
                     sas: sas.to_owned(),
-                    spki: spki.to_owned(),
+                    spki: *spki,
                     at_ms: now_ms(),
                     decision: None,
                 });
@@ -773,8 +826,8 @@ impl Trust {
 /// same value is a no-op rather than a wake-up for nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustSnapshot {
-    /// Every allowed client key, normalized to 64 lowercase hex characters.
-    peers: Vec<String>,
+    /// Every allowed client key.
+    peers: Vec<Pin>,
     /// When the pairing window closes, in Unix milliseconds, if one was open
     /// and unanswered at the last refresh.
     pairing_open_until_ms: Option<u64>,
@@ -783,7 +836,7 @@ pub struct TrustSnapshot {
 impl TrustSnapshot {
     fn new(peers: &[Peer], window: Option<&PairingWindow>) -> Self {
         Self {
-            peers: peers.iter().map(|peer| peer.spki.clone()).collect(),
+            peers: peers.iter().map(|peer| peer.spki).collect(),
             pairing_open_until_ms: window
                 .filter(|window| {
                     window.is_open()
@@ -797,7 +850,7 @@ impl TrustSnapshot {
 
     /// Whether the allowlist names this key.
     #[must_use]
-    pub fn allows(&self, spki: &str) -> bool {
+    pub fn allows(&self, spki: &Pin) -> bool {
         self.peers.iter().any(|peer| peer == spki)
     }
 
@@ -843,7 +896,7 @@ impl SharedTrust {
     }
 
     /// What the snapshot says about one presented key.
-    fn judge(&self, spki: &str) -> Verdict {
+    fn judge(&self, spki: &Pin) -> Verdict {
         // A poisoned lock means something else panicked, and every panic is
         // fatal here, so there is no healthy state to recover to: fail closed.
         let Ok(snapshot) = self.0.lock() else {
@@ -900,11 +953,11 @@ enum Verdict {
 /// between an honest pair and a swapped key, but it would be *identical* on
 /// both of a MITM's legs, so it detects a wrong key and never an active
 /// attacker. The exporter is what makes the code proof rather than comparison.
-fn sas(seed: &[u8], server_spki: &str, client_spki: &str) -> String {
-    let mut material = Vec::with_capacity(seed.len() + server_spki.len() + client_spki.len());
+fn sas(seed: &[u8], server_spki: &Pin, client_spki: &Pin) -> String {
+    let mut material = Vec::with_capacity(seed.len() + 64);
     material.extend_from_slice(seed);
-    material.extend_from_slice(server_spki.as_bytes());
-    material.extend_from_slice(client_spki.as_bytes());
+    material.extend_from_slice(server_spki.bytes());
+    material.extend_from_slice(client_spki.bytes());
     let digest = sha256(&material);
     let packed = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
     let mut out = String::with_capacity(7);
@@ -923,7 +976,7 @@ fn sas(seed: &[u8], server_spki: &str, client_spki: &str) -> String {
 ///
 /// Both sides call the same exporter with the same label, so they get the same
 /// seed; the pin order is fixed (daemon first) so the two arguments agree.
-fn session_sas(connection: &Connection, local_pin: &str, peer_pin: &str) -> Result<String, Error> {
+fn session_sas(connection: &Connection, local_pin: &Pin, peer_pin: &Pin) -> Result<String, Error> {
     let mut seed = [0u8; 32];
     connection
         .export_keying_material(&mut seed, SAS_LABEL, SAS_CONTEXT)
@@ -937,7 +990,7 @@ fn session_sas(connection: &Connection, local_pin: &str, peer_pin: &str) -> Resu
 }
 
 /// The peer's SPKI pin, from the certificate chain the handshake exchanged.
-fn peer_pin(connection: &Connection) -> Result<String, Error> {
+fn peer_pin(connection: &Connection) -> Result<Pin, Error> {
     let chain = connection.peer_identity().ok_or(Error::NoPeerCertificate)?;
     let cert = chain.first().ok_or(Error::NoPeerCertificate)?;
     pin_of(cert)
@@ -1090,7 +1143,7 @@ impl Refusal {
 /// Accepts one certificate only if its SPKI hashes to the pin.
 #[derive(Debug)]
 struct Pinned {
-    pin: [u8; 32],
+    pin: Pin,
     algorithms: WebPkiSupportedAlgorithms,
     refusal: Arc<Refusal>,
 }
@@ -1105,10 +1158,10 @@ impl ServerCertVerifier for Pinned {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
-        let presented = sha256(parsed.subject_public_key_info().as_ref());
+        let presented = Pin(sha256(parsed.subject_public_key_info().as_ref()));
         if presented != self.pin {
-            let expected = lower_hex(&self.pin);
-            let seen = lower_hex(&presented);
+            let expected = self.pin.to_string();
+            let seen = presented.to_string();
             self.refusal.record(expected.clone(), seen.clone());
             return Err(rustls::Error::General(format!(
                 "siphon: the pinned key is {expected}, the daemon presented {seen}"
@@ -1141,7 +1194,7 @@ impl ServerCertVerifier for Pinned {
 }
 
 fn client_config(
-    pin: [u8; 32],
+    pin: Pin,
     identity: &Identity,
 ) -> Result<(compio_quic::ClientConfig, Arc<Refusal>), Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -1294,14 +1347,14 @@ impl Datagrams {
 pub struct Session {
     datagrams: Datagrams,
     stream: Stream,
-    pin: String,
+    pin: Pin,
     sas: String,
 }
 
 impl Session {
-    /// The peer's SPKI SHA-256 as lowercase hex.
+    /// The peer's SPKI SHA-256.
     #[must_use]
-    pub fn pin(&self) -> &str {
+    pub const fn pin(&self) -> &Pin {
         &self.pin
     }
 
@@ -1359,14 +1412,14 @@ impl Session {
 /// deadlock the one thing pairing needs.
 pub struct Handshake {
     connection: Connection,
-    pin: String,
+    pin: Pin,
     sas: String,
 }
 
 impl Handshake {
-    /// The peer's SPKI SHA-256 as lowercase hex.
+    /// The peer's SPKI SHA-256.
     #[must_use]
-    pub fn pin(&self) -> &str {
+    pub const fn pin(&self) -> &Pin {
         &self.pin
     }
 
@@ -1433,15 +1486,12 @@ pub async fn establish(incoming: Incoming, identity: &Identity) -> Result<Sessio
 /// The returned [`Session`] carries both halves of the connection: the control
 /// stream and the datagram channel.
 ///
-/// `pin` is the daemon's SPKI SHA-256 as 64 hex characters (either case, with
-/// or without a `sha256:` prefix). It is a parameter here on purpose: where a
-/// UI keeps it (`ui.json`'s `Connection::Remote`) is the pairing screen's
-/// business, and a missing pin is [`Error::PinMissing`] rather than a
-/// connection. `identity` is this client's key, which the daemon either has in
-/// `peers.json` or is about to add.
-pub async fn connect(addr: &str, pin: &str, identity: &Identity) -> Result<Session, Error> {
-    let pin = parse_pin(pin)?;
-    let (config, refusal) = client_config(pin, identity)?;
+/// `pin` is the daemon's SPKI SHA-256. It is a parameter here on purpose:
+/// where a UI keeps it (`ui.json`'s `Connection::Remote`) is the pairing
+/// screen's business. `identity` is this client's key, which the daemon
+/// either has in `peers.json` or is about to add.
+pub async fn connect(addr: &str, pin: &Pin, identity: &Identity) -> Result<Session, Error> {
+    let (config, refusal) = client_config(*pin, identity)?;
     let remote = resolve(addr).await?;
     let bind = if remote.is_ipv4() {
         "0.0.0.0:0"
@@ -1621,7 +1671,7 @@ mod tests {
 
     /// An allowlist with one key in it, at the path a daemon would read, and
     /// the snapshot a listener would consult.
-    fn allow(dir: &Path, pin: &str) -> SharedTrust {
+    fn allow(dir: &Path, pin: &Pin) -> SharedTrust {
         let trust = Trust::new(dir);
         let mut peers = Peers::load(trust.peers()).expect("empty allowlist");
         peers.add("test client", pin).expect("add the client");
@@ -1644,10 +1694,11 @@ mod tests {
         let first = Identity::load_or_create(&dir).expect("first identity");
         let second = Identity::load_or_create(&dir).expect("second identity");
         assert_eq!(first.pin(), second.pin());
-        assert_eq!(first.pin().len(), 64);
+        assert_eq!(first.pin().to_string().len(), 64);
         assert!(
             first
                 .pin()
+                .to_string()
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         );
@@ -1709,7 +1760,7 @@ mod tests {
                 .await
                 .expect("bind");
             let addr = listener.local_addr().expect("local addr").to_string();
-            let wrong = "00".repeat(32);
+            let wrong = Pin::parse(&"00".repeat(32)).expect("wrong pin");
             // The server has to complete its side of the handshake, or the
             // client would time out before it ever sees the certificate.
             let accept = async {
@@ -1724,8 +1775,8 @@ mod tests {
                     expected,
                     presented,
                 }) => {
-                    assert_eq!(expected, wrong);
-                    assert_eq!(presented, identity.pin());
+                    assert_eq!(expected, wrong.to_string());
+                    assert_eq!(presented, identity.pin().to_string());
                 }
                 Err(other) => panic!("expected a pin mismatch, got {other}"),
             }
@@ -1735,22 +1786,13 @@ mod tests {
 
     #[test]
     fn a_missing_or_malformed_pin_never_reaches_the_network() {
-        let dir = scratch("no-pin");
-        let identity = Identity::load_or_create_client(&dir).expect("client identity");
-        let runtime = compio::runtime::Runtime::new().expect("runtime");
-        runtime.block_on(async {
-            match connect("127.0.0.1:1", "", &identity).await {
-                Err(Error::PinMissing) => {}
-                Ok(_) => panic!("an empty pin must not connect"),
-                Err(other) => panic!("expected a missing pin, got {other}"),
-            }
-            match connect("127.0.0.1:1", "not-a-pin", &identity).await {
-                Err(Error::PinMalformed(_)) => {}
-                Ok(_) => panic!("a malformed pin must not connect"),
-                Err(other) => panic!("expected a malformed pin, got {other}"),
-            }
-        });
-        let _ = std::fs::remove_dir_all(dir);
+        // Parsing is the gate now: `connect` only ever sees a `Pin`, so a
+        // missing or malformed spelling fails here, before any network.
+        assert!(matches!(Pin::parse(""), Err(Error::PinMissing)));
+        assert!(matches!(
+            Pin::parse("not-a-pin"),
+            Err(Error::PinMalformed(_))
+        ));
     }
 
     #[test]
@@ -1767,7 +1809,7 @@ mod tests {
             let client_identity = Identity::load_or_create_client(&dir.join("ui")).expect("client");
             let trust = allow(&dir, client_identity.pin());
             // The `sha256:` spelling is what a UI may persist beside the key.
-            let pin = format!("sha256:{}", identity.pin());
+            let pin = Pin::parse(&format!("sha256:{}", identity.pin())).expect("pin");
             let listener = Listener::bind("127.0.0.1:0", &identity, trust)
                 .await
                 .expect("bind");
@@ -1868,8 +1910,8 @@ mod tests {
     #[test]
     fn the_code_is_deterministic_and_bound_to_both_keys() {
         let seed = [7u8; 32];
-        let daemon = "aa".repeat(32);
-        let client = "bb".repeat(32);
+        let daemon = Pin::parse(&"aa".repeat(32)).expect("pin");
+        let client = Pin::parse(&"bb".repeat(32)).expect("pin");
         let first = sas(&seed, &daemon, &client);
         assert_eq!(first, sas(&seed, &daemon, &client));
         assert_eq!(first.len(), 7);
@@ -1882,8 +1924,14 @@ mod tests {
         );
 
         // Either key, either order, and the seed itself: all four change it.
-        assert_ne!(first, sas(&seed, &daemon, &"cc".repeat(32)));
-        assert_ne!(first, sas(&seed, &"cc".repeat(32), &client));
+        assert_ne!(
+            first,
+            sas(&seed, &daemon, &Pin::parse(&"cc".repeat(32)).expect("pin"))
+        );
+        assert_ne!(
+            first,
+            sas(&seed, &Pin::parse(&"cc".repeat(32)).expect("pin"), &client)
+        );
         assert_ne!(first, sas(&seed, &client, &daemon));
         assert_ne!(first, sas(&[8u8; 32], &daemon, &client));
     }
@@ -1899,7 +1947,7 @@ mod tests {
             []
         );
 
-        let key = "ab".repeat(32);
+        let key = Pin::parse(&"ab".repeat(32)).expect("pin");
         Peers::load(trust.peers())
             .expect("empty")
             .add("laptop", &key)
@@ -1907,9 +1955,9 @@ mod tests {
         let peers = Peers::load(trust.peers()).expect("read back");
         assert!(peers.allows(&key));
         assert_eq!(peers.entries()[0].spki, key);
-        assert_eq!(peers.entries()[0].id, key[..16]);
+        assert_eq!(peers.entries()[0].id, key.to_string()[..16]);
         assert!(peers.entries()[0].added_ms > 0);
-        assert!(!peers.allows(&"cd".repeat(32)));
+        assert!(!peers.allows(&Pin::parse(&"cd".repeat(32)).expect("pin")));
         // The file is the operator's, so it is the documented shape.
         let text = std::fs::read_to_string(trust.peers()).expect("read");
         assert!(text.contains("\"peers\""));
@@ -1947,8 +1995,12 @@ mod tests {
         let window = PairingWindow::open(trust.pairing(), Duration::from_secs(1)).expect("open");
         assert!(window.is_open());
 
-        PairingWindow::record_attempt(trust.pairing(), "ABC-123", &"ee".repeat(32))
-            .expect("attempt");
+        PairingWindow::record_attempt(
+            trust.pairing(),
+            "ABC-123",
+            &Pin::parse(&"ee".repeat(32)).expect("pin"),
+        )
+        .expect("attempt");
         let attempt = PairingWindow::read(trust.pairing())
             .expect("read")
             .attempt()
@@ -1965,8 +2017,12 @@ mod tests {
 
         // A second attempt during the same window clears the first answer, so
         // an old `y` cannot admit it.
-        PairingWindow::record_attempt(trust.pairing(), "XYZ-789", &"ff".repeat(32))
-            .expect("attempt");
+        PairingWindow::record_attempt(
+            trust.pairing(),
+            "XYZ-789",
+            &Pin::parse(&"ff".repeat(32)).expect("pin"),
+        )
+        .expect("attempt");
         let pairing = PairingWindow::read(trust.pairing()).expect("read");
         assert!(!pairing.approved("XYZ-789"));
         assert!(!pairing.approved("ABC-123"));
@@ -2077,7 +2133,7 @@ mod tests {
 
     /// The client half of one loopback connection, with a `Hello` written so the
     /// server's `accept_bi` completes; the server has to be driven alongside.
-    async fn client_session(addr: &str, pin: &str, identity: &Identity) -> Session {
+    async fn client_session(addr: &str, pin: &Pin, identity: &Identity) -> Session {
         use crate::riffle::codec;
         use crate::riffle::protocol::ClientMessage;
         use crate::riffle::protocol::MAGIC;
@@ -2225,7 +2281,12 @@ mod tests {
         PairingWindow::close(trust.pairing()).expect("close");
 
         assert!(
-            PairingWindow::record_attempt(trust.pairing(), "ABC-123", &"ee".repeat(32)).is_err(),
+            PairingWindow::record_attempt(
+                trust.pairing(),
+                "ABC-123",
+                &Pin::parse(&"ee".repeat(32)).expect("pin")
+            )
+            .is_err(),
             "a closed window takes no attempt"
         );
         assert!(PairingWindow::decide(trust.pairing(), "ABC-123", true).is_err());

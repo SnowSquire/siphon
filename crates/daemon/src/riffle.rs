@@ -142,7 +142,7 @@ pub struct Provisional {
     /// The code the daemon derived; a `PairConfirm` must repeat it exactly.
     pub sas: String,
     /// The client's key, to add on a match.
-    pub spki: String,
+    pub spki: quic::Pin,
     /// The pairing window's expiry, in the same Unix-millisecond clock as the
     /// file it came from. This is a wake-up deadline only: `PairingWindow` is
     /// re-read and decides whether a confirmation is allowed.
@@ -564,7 +564,7 @@ fn spawn_quic_listener(
             }
         };
         match listener.local_addr() {
-            Ok(local) => info!(%local, pin = identity.pin(), "quic: listening"),
+            Ok(local) => info!(%local, pin = %identity.pin(), "quic: listening"),
             Err(error) => warn!(%error, %addr, "quic: bound but the local address is unknown"),
         }
         loop {
@@ -650,7 +650,7 @@ enum Admission {
 /// again here because this is where the attempt is recorded and the operator's
 /// answer is the authority.
 async fn admit(handshake: &quic::Handshake, trust: &Trust) -> Option<Admission> {
-    let pin = handshake.pin().to_owned();
+    let pin = *handshake.pin();
     let sas = handshake.sas().to_owned();
     let mut peers = match Peers::load_async(trust.peers()).await {
         Ok(peers) => peers,
@@ -786,7 +786,7 @@ mod tests {
             let mut stream = AdminStream::pipe(server);
             stream.provisional = Some(Provisional {
                 sas: "ABC-123".to_owned(),
-                spki: "ee".repeat(32),
+                spki: quic::Pin::parse(&"ee".repeat(32)).expect("pin"),
                 expires_ms: 1,
             });
             let mut conn = Conn::new(stream);
@@ -985,7 +985,7 @@ mod tests {
     /// the tests need.
     struct QuicDaemon {
         endpoint: String,
-        pin: String,
+        pin: quic::Pin,
         identity: quic::Identity,
         trust: Trust,
         /// The snapshot the listener's verifier reads; the app loop refreshes it
@@ -1144,7 +1144,7 @@ mod tests {
 
         QuicDaemon {
             endpoint,
-            pin: identity.pin().to_owned(),
+            pin: *identity.pin(),
             identity: client_identity,
             trust,
             shared,
@@ -1711,7 +1711,7 @@ mod tests {
 
             let peers = Peers::load(daemon.trust.peers()).unwrap();
             assert_eq!(peers.entries().len(), 1, "the key was written");
-            assert_eq!(peers.entries()[0].spki, daemon.identity.pin());
+            assert_eq!(peers.entries()[0].spki, *daemon.identity.pin());
             assert_eq!(peers.entries()[0].name, "test-ui");
             assert!(peers.entries()[0].added_ms > 0);
             assert!(

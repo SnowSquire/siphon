@@ -2498,8 +2498,17 @@ fn RemoteDaemon(
                 if address.is_empty() || key.is_empty() {
                     return;
                 }
-                phase.set(PairPhase::Connecting);
-                intents.pair_begin(address, key);
+                match siphon_shared::riffle::quic::Pin::parse(&key) {
+                    Ok(pin) => {
+                        phase.set(PairPhase::Connecting);
+                        intents.pair_begin(address, pin);
+                    }
+                    Err(error) => {
+                        phase.set(PairPhase::Failed(format!(
+                            "that is not a daemon key: {error}"
+                        )));
+                    }
+                }
             }
         })
     };

@@ -126,7 +126,7 @@ impl Client {
     /// from [`Self::datagrams`] for the media lane.
     pub async fn connect_quic(
         endpoint: &str,
-        pin: &str,
+        pin: &quic::Pin,
         identity: &quic::Identity,
         app_version: &str,
     ) -> Result<(Self, Snapshot), ConnectError> {
@@ -322,7 +322,7 @@ impl Pairing {
     /// connection that has said nothing.
     pub async fn begin(
         endpoint: &str,
-        pin: &str,
+        pin: &quic::Pin,
         identity: &quic::Identity,
     ) -> Result<Self, ConnectError> {
         Ok(Self {
@@ -339,7 +339,7 @@ impl Pairing {
     /// The daemon's key: what `ui.json`'s `Connection::Remote::fingerprint`
     /// keeps once this succeeds.
     #[must_use]
-    pub fn pin(&self) -> &str {
+    pub const fn pin(&self) -> &quic::Pin {
         self.stream.pin()
     }
 

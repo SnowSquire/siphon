@@ -862,7 +862,7 @@ impl App {
             warn!(target: "rpc", "quic: the pairing code was not approved by an operator");
             return false;
         }
-        let spki = provisional.spki.clone();
+        let spki = provisional.spki;
         let mut peers = match Peers::load_async(trust.peers()).await {
             Ok(peers) => peers,
             Err(error) => {

@@ -75,7 +75,7 @@ pub enum UiEvent {
     /// window is told so it can write the connection down.
     Paired {
         endpoint: String,
-        fingerprint: String,
+        fingerprint: siphon_shared::riffle::quic::Pin,
         label: String,
     },
     /// A pairing step failed, or the typed code was not the one the handshake
@@ -126,7 +126,7 @@ pub enum Intent {
     /// Completes a provisional handshake with a daemon's pairing window.
     PairBegin {
         endpoint: String,
-        pin: String,
+        pin: siphon_shared::riffle::quic::Pin,
     },
     /// Sends the code back, if it is the one this handshake derived.
     PairConfirm {
@@ -163,7 +163,7 @@ impl IntentSender {
     /// The code is not known yet: it exists once the handshake has completed, so
     /// the worker answers it as [`UiEvent::PairCode`] and waits for
     /// [`Self::pair_confirm`].
-    pub fn pair_begin(&self, endpoint: String, pin: String) {
+    pub fn pair_begin(&self, endpoint: String, pin: siphon_shared::riffle::quic::Pin) {
         self.queue(Intent::PairBegin { endpoint, pin });
     }
 
@@ -241,7 +241,10 @@ enum Target {
     Local(String),
     /// A daemon this client paired with: where it is, and the key it must
     /// present before a byte is trusted.
-    Remote { endpoint: String, pin: String },
+    Remote {
+        endpoint: String,
+        pin: siphon_shared::riffle::quic::Pin,
+    },
 }
 
 impl Target {
@@ -255,7 +258,7 @@ impl Target {
                 ..
             } => Self::Remote {
                 endpoint: endpoint.clone(),
-                pin: fingerprint.clone(),
+                pin: *fingerprint,
             },
         }
     }
@@ -355,19 +358,22 @@ struct Provisional {
     endpoint: String,
     /// The daemon's key as the handshake presented it: what `ui.json` keeps,
     /// rather than the text a person typed.
-    pin: String,
+    pin: siphon_shared::riffle::quic::Pin,
 }
 
 /// Completes a provisional handshake with a daemon whose window is open.
 ///
 /// Nothing is sent yet, so the daemon is holding a connection that has said
 /// nothing until the code comes back.
-async fn begin_pairing(endpoint: String, pin: String) -> Result<Provisional, String> {
+async fn begin_pairing(
+    endpoint: String,
+    pin: siphon_shared::riffle::quic::Pin,
+) -> Result<Provisional, String> {
     let identity = crate::service::identity().map_err(|error| error.to_string())?;
     let pairing = Pairing::begin(&endpoint, &pin, &identity)
         .await
         .map_err(|error| error.to_string())?;
-    let pin = pairing.pin().to_owned();
+    let pin = *pairing.pin();
     Ok(Provisional {
         pairing,
         endpoint,
@@ -561,7 +567,7 @@ async fn serve_connection(
                             let _ = events.try_send(UiEvent::Paired {
                                 label: endpoint.clone(),
                                 endpoint: endpoint.clone(),
-                                fingerprint: pin.clone(),
+                                fingerprint: pin,
                             });
                             return End::Paired(Target::Remote { endpoint, pin });
                         }
@@ -1270,7 +1276,12 @@ impl UiState {
     /// so the document is written as well as updated. Nothing here can fail the
     /// pairing: a connection that could not be remembered still works until the
     /// window closes.
-    fn pair_succeeded(&self, endpoint: &str, fingerprint: &str, label: &str) {
+    fn pair_succeeded(
+        &self,
+        endpoint: &str,
+        fingerprint: &siphon_shared::riffle::quic::Pin,
+        label: &str,
+    ) {
         let mut document = self.settings.get_untracked();
         document.remember_remote(endpoint, fingerprint, label);
         self.settings.set(document.clone());
@@ -1527,7 +1538,7 @@ mod tests {
         );
 
         let mut document = ClientSettings::default();
-        let pin = "ab".repeat(32);
+        let pin = siphon_shared::riffle::quic::Pin::parse(&"ab".repeat(32)).expect("pin");
         document.remember_remote("home.example.net:7418", &pin, "media box");
         assert_eq!(
             Target::of(document.active(), app_id),
@@ -1556,10 +1567,10 @@ mod tests {
             let state = unpersisted();
             assert!(state.settings.get_untracked().active().is_local());
 
-            let pin = "cd".repeat(32);
+            let pin = siphon_shared::riffle::quic::Pin::parse(&"cd".repeat(32)).expect("pin");
             state.apply_event(UiEvent::Paired {
                 endpoint: "10.0.0.2:7418".to_owned(),
-                fingerprint: pin.clone(),
+                fingerprint: pin,
                 label: "attic".to_owned(),
             });
 
