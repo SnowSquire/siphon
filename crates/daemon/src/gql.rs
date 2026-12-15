@@ -3,8 +3,11 @@
 //! This is Siphon's typed decoder on the daemon's own HTTP client and
 //! `sonic_rs`, so the backend keeps one TLS/connection stack.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::time::Duration;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Deserializer;
@@ -18,6 +21,42 @@ use crate::constants::MAX_JSON;
 use crate::http::Client;
 use crate::http::StatusCode;
 use crate::time::parse_iso_ms;
+
+/// The GQL baseline's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Baseline {
+    /// Nothing owed: the last fetch succeeded, or there is nothing to fetch.
+    #[default]
+    Idle,
+    /// A fetch is owed at `at`.
+    Due { at: Instant },
+    /// One is running; its completion decides whether it becomes `Idle` or
+    /// `Due` again.
+    Fetching,
+}
+
+impl Baseline {
+    /// Whether the minute clock is due. Pure so the decision is testable
+    /// without a reactor or a live GQL request.
+    pub fn due(self, connecting: bool, now: Instant) -> bool {
+        matches!(self, Self::Due { at } if !connecting && now >= at)
+    }
+}
+
+/// The channel-tracking state, owned by `App` as one field: resolved
+/// channel details by id, avatar downloads in flight, login resolves
+/// pending admission, and the baseline clock.
+#[derive(Debug, Default)]
+pub struct Channels {
+    pub by_id: HashMap<u64, ChannelDetail>,
+    /// Avatar downloads in flight, so a refresh does not start a second one.
+    pub avatars_pending: HashSet<u64>,
+    pub pending: Vec<String>,
+    /// The GQL baseline: owed at startup and after every welcome,
+    /// retried on a minute clock until it succeeds, and never fetched
+    /// twice at once.
+    pub baseline: Baseline,
+}
 
 const GQL_TIMEOUT: Duration = Duration::from_secs(15);
 

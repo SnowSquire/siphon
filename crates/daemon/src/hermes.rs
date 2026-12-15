@@ -21,9 +21,9 @@ use sonic_rs::Value;
 use sonic_rs::json;
 
 use crate::app::App;
-use crate::app::Baseline;
 use crate::app::JobDone;
 use crate::gql;
+use crate::gql::Baseline;
 use crate::gql::ChannelDetail;
 use crate::gql::GqlError;
 use crate::gql::StreamGame;
@@ -76,6 +76,9 @@ pub struct HermesState {
     pub retries: HashMap<u64, LiveRetry>,
     pub sub_ids: HashMap<Topic, SubEntry>,
     pub sub_gen: Generation,
+    /// Subscription handles the server told us already exist (SUB004),
+    /// awaiting their unsubscribe acks before fresh subscribes.
+    pub pending_unsubscribes: Vec<(NanoId, Topic)>,
     /// Whether the socket should connect (off in debug unless a stand-in
     /// endpoint is configured).
     pub enabled: bool,
@@ -369,7 +372,7 @@ impl App {
     /// until it succeeds, even across a healthy socket. Once it succeeds the
     /// clock parks, so a stable connection is never polled.
     pub(crate) fn start_baseline_refresh(&mut self) {
-        if matches!(self.baseline, Baseline::Fetching) {
+        if matches!(self.channels_state.baseline, Baseline::Fetching) {
             return;
         }
         let mut ids: Vec<u64> = self
@@ -378,16 +381,16 @@ impl App {
             .iter()
             .map(|channel| channel.id)
             .collect();
-        for id in self.channels.keys() {
+        for id in self.channels_state.by_id.keys() {
             if !ids.contains(id) {
                 ids.push(*id);
             }
         }
         if ids.is_empty() {
-            self.baseline = Baseline::Idle;
+            self.channels_state.baseline = Baseline::Idle;
             return;
         }
-        self.baseline = Baseline::Fetching;
+        self.channels_state.baseline = Baseline::Fetching;
         let client = std::rc::Rc::clone(&self.client);
         let client_id = self.client_id.clone();
         self.spawn_job(async move {
@@ -397,7 +400,7 @@ impl App {
     }
 
     pub(crate) fn schedule_baseline_retry(&mut self) {
-        self.baseline = Baseline::Due {
+        self.channels_state.baseline = Baseline::Due {
             at: Instant::now() + crate::constants::HERMES_BASELINE_RETRY,
         };
         tracing::info!(
@@ -410,7 +413,7 @@ impl App {
     /// Called from the loop's tick: a required baseline is retried on its
     /// minute deadline until one fetch succeeds.
     pub(crate) fn maybe_baseline_refresh(&mut self) {
-        if self.baseline.due(
+        if self.channels_state.baseline.due(
             matches!(self.hermes_state.socket, Hermes::Connecting { .. }),
             Instant::now(),
         ) {
@@ -428,7 +431,7 @@ impl App {
         };
         let ConnectOutcome { socket } = outcome;
         let mut socket = socket;
-        if self.channels.is_empty() {
+        if self.channels_state.by_id.is_empty() {
             if let Some(mut stray) = socket.take() {
                 let _ = stray.close(1000, "").await;
             }
@@ -440,7 +443,7 @@ impl App {
             self.publish_no_channels();
             return;
         }
-        let ids: Vec<u64> = self.channels.keys().copied().collect();
+        let ids: Vec<u64> = self.channels_state.by_id.keys().copied().collect();
         for id in ids {
             self.ensure_subs(id);
         }
@@ -468,7 +471,7 @@ impl App {
     /// minute deadline rather than at the socket reconnect's backoff.
     pub(crate) async fn complete_baseline(&mut self, outcome: BaselineOutcome) {
         let BaselineOutcome { ids, result } = outcome;
-        self.baseline = Baseline::Idle;
+        self.channels_state.baseline = Baseline::Idle;
         match result {
             Ok(fetched) => {
                 let gql::FetchedChannels {
@@ -536,7 +539,8 @@ impl App {
             .iter()
             .filter(|channel| channel.record)
             .filter(|channel| {
-                self.channels
+                self.channels_state
+                    .by_id
                     .get(&channel.id)
                     .is_some_and(|detail| detail.live)
             })
@@ -582,7 +586,7 @@ impl App {
 
     /// Starts one avatar download, if this channel does not have one.
     fn ensure_avatar(&mut self, id: u64, url: &str) {
-        if url.is_empty() || !self.avatars_pending.insert(id) {
+        if url.is_empty() || !self.channels_state.avatars_pending.insert(id) {
             return;
         }
         let client = std::rc::Rc::clone(&self.client);
@@ -595,7 +599,7 @@ impl App {
     /// Tracks a fresh resolve, logging stream identity when it moved.
     pub fn track_channel(&mut self, mut user: ChannelDetail) {
         let id = user.id;
-        let old = self.channels.get(&id);
+        let old = self.channels_state.by_id.get(&id);
         let last_seen = old.and_then(|detail| detail.last_stream_id);
         let was_announced = old.is_some_and(|detail| detail.live_announced);
         let old_announced_id = old.and_then(|detail| detail.announced_stream_id);
@@ -656,7 +660,7 @@ impl App {
         let view = user.view(config.as_ref());
         self.bus
             .publish(Update::ChannelUpsert(Box::new(view.clone())));
-        self.channels.insert(id, user);
+        self.channels_state.by_id.insert(id, user);
         if announce {
             self.publish_event(StreamEventKind::Live, None, view);
         }
@@ -690,7 +694,7 @@ impl App {
                 removed.push((entry.sub_id, topic));
             }
         }
-        self.channels.remove(&id);
+        self.channels_state.by_id.remove(&id);
         removed
     }
 
@@ -1313,7 +1317,7 @@ impl App {
         tracing::info!(
             target: "hermes",
             "{summary}, watching {} channel(s)",
-            self.channels.len()
+            self.channels_state.by_id.len()
         );
         if resumed {
             tracing::info!(
@@ -1335,7 +1339,7 @@ impl App {
         // cannot refresh a title that went stale while we were away, and a
         // resumed session's replay has no equivalent here. The minute clock
         // stays armed until one fetch succeeds, even on a healthy socket.
-        self.baseline = Baseline::Due { at: Instant::now() };
+        self.channels_state.baseline = Baseline::Due { at: Instant::now() };
         self.maybe_baseline_refresh();
     }
 
@@ -1400,7 +1404,7 @@ impl App {
             target: "hermes",
             "replacement socket welcomed; swapped over ({}), watching {} channel(s)",
             if resumed { "session resumed" } else { "new session" },
-            self.channels.len()
+            self.channels_state.by_id.len()
         );
         self.publish_conn_health();
         if !resumed {
@@ -1410,7 +1414,7 @@ impl App {
             self.hermes_state.authenticated = false;
             self.send_authenticate().await;
             self.resubscribe_all().await;
-            self.baseline = Baseline::Due { at: Instant::now() };
+            self.channels_state.baseline = Baseline::Due { at: Instant::now() };
             self.maybe_baseline_refresh();
         }
         if let Some(mut old) = old_socket {
@@ -1506,10 +1510,12 @@ impl App {
 
     /// Sends the queued unsubscribe frames now that a socket is available.
     pub(crate) async fn flush_unsubscribes(&mut self) {
-        if self.hermes_state.socket.open().is_none() || self.pending_unsubscribes.is_empty() {
+        if self.hermes_state.socket.open().is_none()
+            || self.hermes_state.pending_unsubscribes.is_empty()
+        {
             return;
         }
-        let pending = std::mem::take(&mut self.pending_unsubscribes);
+        let pending = std::mem::take(&mut self.hermes_state.pending_unsubscribes);
         for (sub_id, topic) in pending {
             tracing::info!(target: "hermes", "unsubscribing from {topic}");
             let id = self.rng.nano_id();
@@ -1595,7 +1601,7 @@ impl App {
             .map(str::to_owned);
         let old_game = pubsub["old_game"].as_str().unwrap_or_default().to_owned();
         let channel = self.channel_config(id);
-        let Some(user) = self.channels.get(&id) else {
+        let Some(user) = self.channels_state.by_id.get(&id) else {
             self.impossible(
                 "broadcast settings update for an untracked channel",
                 None,
@@ -1630,7 +1636,7 @@ impl App {
         if game_changed {
             changes.push(format!("game → {}", game.as_deref().unwrap_or("none")));
         }
-        let Some(user) = self.channels.get_mut(&id) else {
+        let Some(user) = self.channels_state.by_id.get_mut(&id) else {
             return;
         };
         user.stream_title = Some(status).filter(|title| !title.is_empty());
@@ -1674,7 +1680,7 @@ impl App {
         match pubsub["type"].as_str() {
             Some("viewcount") => {
                 let channel = self.channel_config(id);
-                let Some(user) = self.channels.get_mut(&id) else {
+                let Some(user) = self.channels_state.by_id.get_mut(&id) else {
                     self.impossible("viewcount for an untracked channel", None, None);
                     return;
                 };
@@ -1692,7 +1698,7 @@ impl App {
             }
             Some("stream-up") => {
                 let channel = self.channel_config(id);
-                let Some(user) = self.channels.get(&id) else {
+                let Some(user) = self.channels_state.by_id.get(&id) else {
                     self.impossible("stream-up for an untracked channel", None, None);
                     return;
                 };
@@ -1705,7 +1711,7 @@ impl App {
                         stream_id,
                     );
                 }
-                let Some(user) = self.channels.get_mut(&id) else {
+                let Some(user) = self.channels_state.by_id.get_mut(&id) else {
                     return;
                 };
                 // This broadcast was already announced — by an earlier
@@ -1742,7 +1748,7 @@ impl App {
             }
             Some("stream-down") => {
                 let channel = self.channel_config(id);
-                let Some(user) = self.channels.get(&id) else {
+                let Some(user) = self.channels_state.by_id.get(&id) else {
                     self.impossible("stream-down for an untracked channel", None, None);
                     return;
                 };
@@ -1755,7 +1761,7 @@ impl App {
                         stream_id,
                     );
                 }
-                if let Some(user) = self.channels.get_mut(&id) {
+                if let Some(user) = self.channels_state.by_id.get_mut(&id) {
                     user.live = false;
                     // The episode is over: the next broadcast must announce
                     // again, and any delayed identity retry still pending
@@ -1814,7 +1820,7 @@ impl App {
     /// `HERMES_LIVE_RETRY_DELAYS`. Each schedule bumps the generation, so
     /// only the latest timer may fire a fetch.
     fn schedule_live_refresh_retry(&mut self, id: u64) {
-        let unidentified = self.channels.get(&id).is_some_and(|detail| {
+        let unidentified = self.channels_state.by_id.get(&id).is_some_and(|detail| {
             detail.live_announced
                 && detail.announced_stream_id.is_none()
                 && detail.stream_id.is_none()
@@ -1866,7 +1872,7 @@ impl App {
         if !current {
             return;
         }
-        let unidentified = self.channels.get(&id).is_some_and(|detail| {
+        let unidentified = self.channels_state.by_id.get(&id).is_some_and(|detail| {
             detail.live_announced
                 && detail.announced_stream_id.is_none()
                 && detail.stream_id.is_none()
@@ -1885,7 +1891,7 @@ impl App {
         id: u64,
         result: Result<gql::FetchedChannels, GqlError>,
     ) {
-        let wanted = self.channels.contains_key(&id)
+        let wanted = self.channels_state.by_id.contains_key(&id)
             || self.config.channels.iter().any(|channel| channel.id == id);
         if !wanted {
             return;
@@ -1948,7 +1954,7 @@ impl App {
                 // next successful refresh clears it (the GQL detail carries
                 // no error of its own).
                 let config = self.channel_config(id);
-                if let Some(user) = self.channels.get_mut(&id) {
+                if let Some(user) = self.channels_state.by_id.get_mut(&id) {
                     user.error = Some(format!("refresh failed: {error}"));
                     let view = user.view(config.as_ref());
                     self.bus.publish(Update::ChannelUpsert(Box::new(view)));

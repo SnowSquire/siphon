@@ -52,7 +52,7 @@ use crate::bus::Bus;
 use crate::config;
 use crate::config::ConfigError;
 use crate::gql;
-use crate::gql::ChannelDetail;
+use crate::gql::Baseline;
 use crate::gql::GqlError;
 use crate::hermes::BaselineOutcome;
 use crate::hermes::ConnectOutcome;
@@ -211,27 +211,6 @@ pub enum JobDone {
     Registry(Job),
 }
 
-/// The GQL baseline's state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Baseline {
-    /// Nothing owed: the last fetch succeeded, or there is nothing to fetch.
-    #[default]
-    Idle,
-    /// A fetch is owed at `at`.
-    Due { at: Instant },
-    /// One is running; its completion decides whether it becomes `Idle` or
-    /// `Due` again.
-    Fetching,
-}
-
-impl Baseline {
-    /// Whether the minute clock is due. Pure so the decision is testable
-    /// without a reactor or a live GQL request.
-    pub(crate) fn due(self, connecting: bool, now: Instant) -> bool {
-        matches!(self, Self::Due { at } if !connecting && now >= at)
-    }
-}
-
 /// One in-flight config save, or the want of one.
 ///
 /// `Running { dirty }` means the write is in flight and `dirty` says whether a
@@ -282,15 +261,12 @@ pub struct App {
     frame: Vec<u8>,
     /// When the next counter flush is due, while a UI is connected.
     telemetry_at: Instant,
-    /// The GQL baseline: owed at startup and after every welcome, retried on a
-    /// minute clock until it succeeds, and never fetched twice at once.
-    pub(crate) baseline: Baseline,
     pub(crate) client_id: Option<String>,
 
-    pub(crate) channels: HashMap<u64, ChannelDetail>,
-    /// Avatar downloads in flight, so a refresh does not start a second one.
-    pub(crate) avatars_pending: HashSet<u64>,
-    pub(crate) pending: Vec<String>,
+    /// The channel-tracking state (resolved details, pending logins and
+    /// avatar downloads, baseline clock); its handlers live across
+    /// `gql.rs` and `hermes.rs`.
+    pub(crate) channels_state: gql::Channels,
     pub(crate) conn: ConnHealth,
     pub(crate) error: Option<String>,
 
@@ -312,8 +288,6 @@ pub struct App {
     last_arena: ArenaSummary,
     last_downloader: DownloaderSummary,
     last_pipelines: HashMap<StreamKey, PipelineView>,
-
-    pub(crate) pending_unsubscribes: Vec<(NanoId, Topic)>,
 
     save: Save,
     /// The allowlist and pairing window a `PairConfirm` is checked against.
@@ -361,7 +335,6 @@ impl App {
                 .as_ref()
                 .is_none_or(|id| !crate::avatar::cached(*id))
         });
-        let channels: HashMap<u64, ChannelDetail> = HashMap::new();
         // Seed the signed-in identity from the config cache only when a
         // credential is actually stored to validate at startup. With
         // neither half stored (an older build cleared it, or a logout
@@ -391,13 +364,15 @@ impl App {
             jobs_tx,
             frame: Vec::new(),
             telemetry_at: Instant::now() + crate::constants::TELEMETRY_INTERVAL,
+            client_id,
             // Due at startup: the first tick fetches the baseline before the
             // socket has anything to subscribe to.
-            baseline: Baseline::Due { at: Instant::now() },
-            client_id,
-            channels,
-            avatars_pending: HashSet::new(),
-            pending: Vec::new(),
+            channels_state: gql::Channels {
+                by_id: HashMap::new(),
+                avatars_pending: HashSet::new(),
+                pending: Vec::new(),
+                baseline: Baseline::Due { at: Instant::now() },
+            },
             conn,
             error: None,
             hermes_state: crate::hermes::HermesState {
@@ -416,6 +391,7 @@ impl App {
                 retries: HashMap::new(),
                 sub_ids: HashMap::new(),
                 sub_gen: Generation::default(),
+                pending_unsubscribes: Vec::new(),
                 enabled: hermes_enabled,
             },
             login_state: crate::login::LoginState {
@@ -440,7 +416,6 @@ impl App {
             last_arena: ArenaSummary::default(),
             last_downloader: DownloaderSummary::default(),
             last_pipelines: HashMap::new(),
-            pending_unsubscribes: Vec::new(),
             save: Save::Idle,
             trust,
             trust_shared,
@@ -612,7 +587,7 @@ impl App {
     fn next_deadline(&self, conns: &[Option<riffle::Conn>]) -> Duration {
         let now = Instant::now();
         let mut at = now + Duration::from_mins(1);
-        if let Baseline::Due { at: due } = self.baseline
+        if let Baseline::Due { at: due } = self.channels_state.baseline
             && !matches!(
                 self.hermes_state.socket,
                 crate::hermes::Hermes::Connecting { .. }
@@ -1098,7 +1073,7 @@ impl App {
                 self.complete_baseline(*outcome).await;
             }
             JobDone::AvatarCached(id, avatar) => {
-                self.avatars_pending.remove(&id);
+                self.channels_state.avatars_pending.remove(&id);
                 let Some(avatar) = avatar else {
                     return;
                 };
@@ -1108,7 +1083,7 @@ impl App {
                     .iter()
                     .find(|channel| channel.id == id)
                     .cloned();
-                if let Some(user) = self.channels.get_mut(&id) {
+                if let Some(user) = self.channels_state.by_id.get_mut(&id) {
                     user.avatar = Some(avatar);
                     let view = user.view(flags.as_ref());
                     self.bus.publish(Update::ChannelUpsert(Box::new(view)));
@@ -1452,7 +1427,7 @@ impl App {
     pub fn snapshot(&self, lanes: &Lanes, stats: ConnStats) -> Snapshot {
         let mut channels = Vec::with_capacity(self.config.channels.len());
         for channel in &self.config.channels {
-            let view = self.channels.get(&channel.id).map_or_else(
+            let view = self.channels_state.by_id.get(&channel.id).map_or_else(
                 || ChannelView {
                     id: channel.id,
                     login: channel.login.clone(),
@@ -1484,7 +1459,7 @@ impl App {
             conn: self.conn,
             conn_stats: stats,
             channels,
-            pending: self.pending.clone(),
+            pending: self.channels_state.pending.clone(),
             pipelines: self.registry.views(),
             lanes: lanes.views(Instant::now(), |key| self.registry.window_start_ms(key)),
             arena: self.registry.arena_summary(),
@@ -1502,7 +1477,8 @@ impl App {
     }
 
     pub fn publish_pending(&self) {
-        self.bus.publish(Update::Pending(self.pending.clone()));
+        self.bus
+            .publish(Update::Pending(self.channels_state.pending.clone()));
     }
 
     pub fn set_error(&mut self, message: impl Into<String>) {
@@ -1522,14 +1498,15 @@ impl App {
         // explicit clear takes it off. Publishing the view without clearing
         // would leave a warning stuck on an otherwise healthy channel.
         let stale: Vec<u64> = self
-            .channels
+            .channels_state
+            .by_id
             .iter()
             .filter(|(_, detail)| detail.error.is_some())
             .map(|(&id, _)| id)
             .collect();
         for id in stale {
             let config = self.channel_config(id);
-            if let Some(detail) = self.channels.get_mut(&id) {
+            if let Some(detail) = self.channels_state.by_id.get_mut(&id) {
                 detail.error = None;
                 self.bus.publish(Update::ChannelUpsert(Box::new(
                     detail.view(config.as_ref()),
@@ -1670,13 +1647,14 @@ impl App {
                 .iter()
                 .any(|channel| channel.login.eq_ignore_ascii_case(&login))
             || self
+                .channels_state
                 .pending
                 .iter()
                 .any(|pending| pending.eq_ignore_ascii_case(&login))
         {
             return None;
         }
-        self.pending.push(login.clone());
+        self.channels_state.pending.push(login.clone());
         self.clear_error();
         self.publish_pending();
         let client = Rc::clone(&self.client);
@@ -1695,13 +1673,15 @@ impl App {
         result: Result<gql::FetchedChannel, GqlError>,
     ) {
         if !self
+            .channels_state
             .pending
             .iter()
             .any(|pending| pending.eq_ignore_ascii_case(&login))
         {
             return;
         }
-        self.pending
+        self.channels_state
+            .pending
             .retain(|pending| !pending.eq_ignore_ascii_case(&login));
         self.publish_pending();
         match result {
@@ -1777,7 +1757,7 @@ impl App {
             format!("removed {} ({})", removed.login, removed.id),
         );
         let removed = self.drop_channel(channel);
-        self.pending_unsubscribes.extend(removed);
+        self.hermes_state.pending_unsubscribes.extend(removed);
         self.publish_config();
         self.bus.publish(Update::ChannelRemove(channel));
         self.queue_save();
@@ -1883,7 +1863,7 @@ impl App {
     /// Re-sends one channel row after a switch moved, so a controlled toggle
     /// in the UI follows the backend rather than snapping back.
     fn publish_channel_flags(&self, flags: &siphon_shared::riffle::Channel) {
-        if let Some(detail) = self.channels.get(&flags.id) {
+        if let Some(detail) = self.channels_state.by_id.get(&flags.id) {
             self.bus
                 .publish(Update::ChannelUpsert(Box::new(detail.view(Some(flags)))));
         }
@@ -1918,6 +1898,7 @@ mod tests {
 
     use super::*;
     use crate::arena::ArenaSet;
+    use crate::gql::ChannelDetail;
     use crate::metrics::DownloaderMetrics;
     use crate::registry::Options as RegistryOptions;
     use crate::registry::Recording;
@@ -2030,7 +2011,7 @@ mod tests {
             use crate::hermes::Hermes;
 
             let mut app = app();
-            app.channels.insert(1, channel(1, "one"));
+            app.channels_state.by_id.insert(1, channel(1, "one"));
             assert!(matches!(app.hermes_state.socket, Hermes::Down { .. }));
 
             app.hermes_state.socket = Hermes::Connecting { attempt: 2 };
@@ -2078,14 +2059,14 @@ mod tests {
     fn a_failed_baseline_retries_on_a_minute_clock() {
         let mut app = app();
         app.schedule_baseline_retry();
-        let Baseline::Due { at } = app.baseline else {
+        let Baseline::Due { at } = app.channels_state.baseline else {
             panic!("a failure arms a retry");
         };
         assert!(at >= Instant::now() + Duration::from_secs(59));
         assert!(at <= Instant::now() + Duration::from_secs(61));
         // A failure does not discharge the owe: the retry must end in a
         // successful fetch, even while a Hermes socket is up.
-        assert!(!matches!(app.baseline, Baseline::Idle));
+        assert!(!matches!(app.channels_state.baseline, Baseline::Idle));
     }
 
     /// Lanes are per connection, so the snapshot is built from the asking

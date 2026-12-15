@@ -594,7 +594,7 @@ impl App {
             if !slot_gate_open(slot_last, now_ms) {
                 continue;
             }
-            let Some(detail) = self.channels.get(channel_id) else {
+            let Some(detail) = self.channels_state.by_id.get(channel_id) else {
                 continue;
             };
             let (Some(broadcast_id), true) = (detail.stream_id, detail.live) else {
@@ -647,7 +647,8 @@ impl App {
             .map(|(index, channel)| (channel.id, index))
             .collect();
         let live = |id: u64| {
-            self.channels
+            self.channels_state
+                .by_id
                 .get(&id)
                 .is_some_and(|detail| detail.live && detail.stream_id.is_some())
         };
@@ -697,7 +698,8 @@ impl App {
             .genuine_channels()
             .into_iter()
             .filter(|id| {
-                self.channels
+                self.channels_state
+                    .by_id
                     .get(id)
                     .is_some_and(|detail| detail.live && detail.stream_id.is_some())
             })
@@ -708,14 +710,16 @@ impl App {
             .iter()
             .copied()
             .filter(|id| {
-                self.channels
+                self.channels_state
+                    .by_id
                     .get(id)
                     .is_some_and(|detail| detail.live && detail.stream_id.is_some())
             })
             .collect();
         for channel in &self.config.channels {
             let live = self
-                .channels
+                .channels_state
+                .by_id
                 .get(&channel.id)
                 .is_some_and(|detail| detail.live && detail.stream_id.is_some());
             if live && !farm.contains(&channel.id) {
@@ -813,7 +817,8 @@ impl App {
             );
         }
         let logins: HashMap<u64, String> = self
-            .channels
+            .channels_state
+            .by_id
             .iter()
             .map(|(id, detail)| (*id, detail.login.clone()))
             .collect();
@@ -874,7 +879,8 @@ impl App {
             return;
         }
         let Some(login) = self
-            .channels
+            .channels_state
+            .by_id
             .get(&channel_id)
             .map(|detail| detail.login.clone())
         else {
@@ -964,7 +970,8 @@ impl App {
             self.watchpoints.claim_in_flight.remove(claim_id);
         }
         let login = self
-            .channels
+            .channels_state
+            .by_id
             .get(&channel_id)
             .map_or_else(|| channel_id.to_string(), |detail| detail.login.clone());
         match result {
@@ -1043,7 +1050,8 @@ impl App {
                     // No channel named: a context catch-up on every
                     // live channel finds the waiting claim.
                     let live: Vec<u64> = self
-                        .channels
+                        .channels_state
+                        .by_id
                         .iter()
                         .filter(|(_, detail)| detail.live)
                         .map(|(id, _)| *id)
@@ -1095,7 +1103,8 @@ impl App {
         if self.config.watchpoints.attempts.len() != before {
             self.queue_save();
             let login = self
-                .channels
+                .channels_state
+                .by_id
                 .get(&channel_id)
                 .map_or_else(|| channel_id.to_string(), |detail| detail.login.clone());
             self.bus.log(
@@ -1123,7 +1132,7 @@ impl App {
         let credited = self.watchpoints.slots.contains_key(&channel_id);
         let claim = self.watchpoints.claim_channels.contains(&channel_id);
         let config = self.channel_config(channel_id);
-        let Some(detail) = self.channels.get_mut(&channel_id) else {
+        let Some(detail) = self.channels_state.by_id.get_mut(&channel_id) else {
             return;
         };
         if detail.points_streak == streak
