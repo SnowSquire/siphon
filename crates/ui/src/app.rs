@@ -139,7 +139,39 @@ fn stop_watch(
     watching.set(None);
 }
 
-/// One watch tick (every 250 ms while the window lives): publishes the
+/// Registers the next animation-frame callback while a lane is watched,
+/// keeping the window counting as animating (frames paced at refresh)
+/// for exactly as long as the watch lasts: each callback re-registers
+/// itself, storing the new handle over the fired one (dropping a
+/// handle cancels its registration), and the chain stops when the
+/// watch state empties. At most one registration is ever pending
+/// (`frame_slot`): a tick that finds one pending leaves it be. The
+/// liveness check happens in the callback, not here — the tick calls
+/// this with the watch state taken out, so checking here would stop
+/// the chain on its first link.
+fn request_watch_frame(
+    timers: &Timers,
+    watch: &Rc<RefCell<Option<WatchState>>>,
+    frame_slot: &Rc<RefCell<Option<zgui::view::FrameHandle>>>,
+) {
+    if frame_slot.borrow().is_some() {
+        return;
+    }
+    let timers_cb = timers.clone();
+    let watch_cb = Rc::clone(watch);
+    let slot_cb = Rc::clone(frame_slot);
+    let handle = timers_cb.clone().request_frame(move |_at| {
+        *slot_cb.borrow_mut() = None;
+        if watch_cb.borrow().is_some() {
+            request_watch_frame(&timers_cb, &watch_cb, &slot_cb);
+        }
+    });
+    *frame_slot.borrow_mut() = Some(handle);
+}
+
+/// One watch tick (every 250 ms idle, every 16 ms while a lane is
+/// watched — the cadence that paces presented frames, see `arm_watch`):
+/// publishes the
 /// anchor tile's rect for the renderer, applies a seek's
 /// `StreamStarted` to the player, sends the playback heartbeat, notices
 /// a finished thread or a vanished lane, and refreshes the status line.
@@ -157,6 +189,7 @@ fn watch_tick(
     mode: RwSignal<Mode, LocalStorage>,
     watching: RwSignal<Option<StreamKey>, LocalStorage>,
     status: RwSignal<String, LocalStorage>,
+    frame_slot: &Rc<RefCell<Option<zgui::view::FrameHandle>>>,
 ) {
     // The surface's rect, for the renderer's underlay crop. Outside the
     // Watch workspace there is no tile on screen, so the rect clears and
@@ -216,6 +249,18 @@ fn watch_tick(
         return;
     }
 
+    // A watched lane needs a full draw per display refresh: without a
+    // pending frame request zgui re-presents held frames without
+    // calling the renderer, and held frames never map the slot's
+    // newest video frame — measured at ~15 presented frames/s against
+    // 60 puts/s. A pending `request_frame` registration counts as
+    // animating (frames paced at refresh), and its callback re-registers
+    // itself — storing the handle, since dropping it cancels — until
+    // the watch goes away and the chain stops.
+    if let Some(timers) = Timers::current() {
+        request_watch_frame(&timers, watch, frame_slot);
+    }
+
     // A seek's answer applies to the player (the discard target is the
     // user's, the anchor is the daemon's start).
     if current.pending_seek.is_some()
@@ -251,6 +296,27 @@ fn watch_tick(
                 buffer_ms: 10_000,
             },
         });
+        // The player's counters at the heartbeat cadence, beside the
+        // daemon's own stream-update line: puts vs presented (slot
+        // overwrites), ring-overflow samples, underruns, and what the
+        // feed into the decoder dropped on the way.
+        let player_stats = current.player.stats();
+        let media = state.media.get_untracked();
+        tracing::debug!(
+            target: "media",
+            channel = current.key.channel,
+            frames = player_stats.video_frames,
+            presented = player_stats.video_presented,
+            late = player_stats.video_dropped_late,
+            seek_dropped = player_stats.video_dropped_seek,
+            audio_pkts = player_stats.audio_packets,
+            samples_dropped = player_stats.audio_samples_dropped,
+            underruns = player_stats.underruns,
+            resyncs = player_stats.resyncs,
+            feed_dropped_video = media.map_or(0, |view| view.dropped_feed_video),
+            feed_dropped_audio = media.map_or(0, |view| view.dropped_feed_audio),
+            "player stats"
+        );
         current.last_heartbeat = now;
         current.last_sent_ms = position;
     }
@@ -1208,6 +1274,8 @@ fn App(
             watching: RwSignal<Option<StreamKey>, LocalStorage>,
             status: RwSignal<String, LocalStorage>,
             slot: Rc<RefCell<Option<zgui::view::TimeoutHandle>>>,
+            delay: Duration,
+            frame_slot: Rc<RefCell<Option<zgui::view::FrameHandle>>>,
         ) {
             let next = Rc::clone(&slot);
             let state_next = state.clone();
@@ -1216,7 +1284,8 @@ fn App(
             let slot_next = Arc::clone(&video_slot);
             let rect_next = Arc::clone(&video_rect);
             let surface_next = surface;
-            let handle = set_timeout(Duration::from_millis(250), move || {
+            let frame_next = Rc::clone(&frame_slot);
+            let handle = set_timeout(delay, move || {
                 watch_tick(
                     &state,
                     &intents,
@@ -1227,7 +1296,19 @@ fn App(
                     mode,
                     watching,
                     status,
+                    &frame_slot,
                 );
+                // While a lane is watched the tick is the frame pacer:
+                // it sets the status counters every pass, which is the
+                // damage that makes the (otherwise damage-driven) UI
+                // draw, and only a draw maps the slot's newest frame.
+                // At the idle 250 ms cadence a 60 fps stream presents
+                // at ~4 fps no matter how fast the decoder puts.
+                let delay = if watch_next.borrow().is_some() {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(250)
+                };
                 arm_watch(
                     state_next,
                     intents_next,
@@ -1239,6 +1320,8 @@ fn App(
                     watching,
                     status,
                     next,
+                    delay,
+                    frame_next,
                 );
             });
             *slot.borrow_mut() = Some(handle);
@@ -1253,6 +1336,8 @@ fn App(
             view_state.mode,
             watching,
             watch_status,
+            Rc::new(RefCell::new(None)),
+            Duration::from_millis(250),
             Rc::new(RefCell::new(None)),
         );
     }

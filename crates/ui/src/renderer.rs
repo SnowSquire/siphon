@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use libplacebo_sys as pl;
 use zgui::atlas::TextureSink;
@@ -74,9 +75,13 @@ pub struct UiRenderer {
     /// The frame currently mapped for presenting.
     #[cfg(all(feature = "video", target_os = "linux"))]
     mapped: Option<MappedVideo>,
-    /// A frame import failed once: don't retry (and re-log) every frame.
+    /// When the last frame-import refusal was logged. Refusals are
+    /// transient at a low rate (measured: a few per minute, the next
+    /// frame maps fine), so they retry every frame and warn at most
+    /// this often — never latch: a latched refusal froze the picture
+    /// for good while the decoder kept putting frames.
     #[cfg(all(feature = "video", target_os = "linux"))]
-    video_failed: bool,
+    last_import_warn: Option<Instant>,
 }
 
 impl UiRenderer {
@@ -126,7 +131,7 @@ impl UiRenderer {
             #[cfg(all(feature = "video", target_os = "linux"))]
             mapped: None,
             #[cfg(all(feature = "video", target_os = "linux"))]
-            video_failed: false,
+            last_import_warn: None,
         })
     }
 
@@ -444,14 +449,11 @@ impl UiRenderer {
     /// Prepares the mapped video frame for this present: maps the slot's
     /// newest frame when it changed, unmapping the previous one only
     /// after the GPU has finished with it (the map's textures alias the
-    /// frame's surfaces). A failed import latches — retrying every frame
-    /// would churn surfaces and spam the log for a permanent condition
-    /// (a tiling this GPU's libplacebo rejects).
+    /// frame's surfaces). A failed import retries on the next frame
+    /// (refusals are transient at a low rate; the warning is
+    /// rate-limited instead of latching the picture off).
     #[cfg(all(feature = "video", target_os = "linux"))]
     fn update_mapped(&mut self) {
-        if self.video_failed {
-            return;
-        }
         let Some(area) = *self
             .video_rect
             .lock()
@@ -494,10 +496,17 @@ impl UiRenderer {
                     pl_frame,
                     pts_ms: current.pts_ms,
                 });
+                slot.note_presented();
             }
             Err(failure) => {
-                tracing::warn!(target: "ui", "video frame import failed: {failure}");
-                self.video_failed = true;
+                let now = Instant::now();
+                let stale = self
+                    .last_import_warn
+                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5));
+                if stale {
+                    self.last_import_warn = Some(now);
+                    tracing::warn!(target: "ui", "video frame import failed: {failure}");
+                }
             }
         }
     }

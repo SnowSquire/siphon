@@ -454,7 +454,13 @@ async fn serve_connection(
     let (config_tx, config_rx) = kanal::bounded(CONFIG_CAP);
     if let Some(source) = source {
         let events = events.clone();
-        compio::runtime::spawn(crate::media::run(source, events, feed_tx, config_rx)).detach();
+        compio::runtime::spawn(crate::media::run(
+            source,
+            events,
+            feed_tx.to_async(),
+            config_rx,
+        ))
+        .detach();
     }
     if events
         .as_async()

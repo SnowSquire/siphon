@@ -14,10 +14,12 @@
 //! Video-only streams have no audio clock; the playhead then advances by
 //! wall time from the last decoded frame's anchor.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 /// Converts track ticks to milliseconds, saturating rather than wrapping
@@ -442,6 +444,7 @@ impl Counters {
     fn snapshot(&self) -> Stats {
         Stats {
             video_frames: self.video_frames.load(Ordering::Relaxed),
+            video_presented: 0,
             video_dropped_late: self.video_dropped_late.load(Ordering::Relaxed),
             video_dropped_seek: self.video_dropped_seek.load(Ordering::Relaxed),
             audio_packets: self.audio_packets.load(Ordering::Relaxed),
@@ -489,15 +492,21 @@ impl Player {
         let slot = Arc::new(VideoSlot::new());
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-        // The output device's spec sizes the ring (two seconds of it) and
-        // gives the resampler its target. The stream itself is opened on
-        // the decode thread (`cpal::Stream` is not `Send`), against this
-        // spec. No device still gets a player: the failure is recorded
-        // and the lane runs video-only silent.
+        // The output device's spec sizes the ring and gives the
+        // resampler its target. The ring holds sixteen seconds: the
+        // daemon may burst a full buffer ahead (10 s) at lane open, and
+        // the decode thread works through that burst faster than
+        // realtime — a two-second ring dropped the overflow as missing
+        // audio (measured: ~118k samples at every 1080p60 open). Depth
+        // costs only memory; the clock anchors per pushed frame, so a
+        // deep ring adds no latency to the first samples. The stream
+        // itself is opened on the decode thread (`cpal::Stream` is not
+        // `Send`), against this spec. No device still gets a player:
+        // the failure is recorded and the lane runs video-only silent.
         let (spec, ring) = match audio_spec() {
             Ok(spec) => {
                 let ring = Arc::new(Ring::with_capacity(
-                    usize::try_from(spec.sample_rate).unwrap_or(48_000) * 2,
+                    usize::try_from(spec.sample_rate).unwrap_or(48_000) * 16,
                     usize::from(spec.channels),
                 ));
                 (Some(spec), ring)
@@ -552,6 +561,7 @@ impl Player {
             config: None,
             discard_before_ms: i64::MIN,
             pending_anchor_ms: None,
+            pending: VecDeque::new(),
         };
         let thread = std::thread::Builder::new()
             .name("siphon-decode".to_owned())
@@ -605,10 +615,14 @@ impl Player {
             .clone()
     }
 
-    /// The decode counters so far.
+    /// The decode counters so far, presented filled in from the slot
+    /// (the renderer owns that count; the decode thread's snapshot
+    /// leaves it zero).
     #[must_use]
     pub fn stats(&self) -> Stats {
-        self.counters.snapshot()
+        let mut stats = self.counters.snapshot();
+        stats.video_presented = self.slot.presented_count();
+        stats
     }
 
     /// Whether the decode thread has ended (its feed closed, or it was
@@ -734,6 +748,13 @@ struct Runner {
     discard_before_ms: i64,
     /// A seek's start, to anchor the clock offset on the next frame.
     pending_anchor_ms: Option<u64>,
+    /// Decoded frames waiting for the audio clock to reach them, in
+    /// pts order. The slot is one-deep latest-wins, so putting frames
+    /// as decoded presents each producer batch seconds early and then
+    /// freezes; holding them here paces presentation to the clock
+    /// without sleeping the thread that must decode the audio the
+    /// clock runs on. Flushed by `flush_pending` on every packet.
+    pending: VecDeque<SlotFrame>,
 }
 
 impl Runner {
@@ -806,6 +827,7 @@ impl Runner {
         self.clock.clear();
         self.ring.discard_all();
         self.slot.clear();
+        self.pending.clear();
         self.reopen_video(false);
         self.reopen_audio(false);
     }
@@ -860,6 +882,7 @@ impl Runner {
         }
         self.ring.discard_all();
         self.slot.clear();
+        self.pending.clear();
         self.clock.clear();
     }
 
@@ -909,7 +932,8 @@ impl Runner {
     }
 
     /// One decoded frame's way into the slot: seek discards, the
-    /// one-second-late supersede against the audio clock, then the put.
+    /// one-second-late supersede against the audio clock, pacing to
+    /// that clock, then the put.
     fn present_video(&mut self, frame: Frame, timescale: u32) {
         let pts_ticks = frame.pts();
         if let Some(start_ms) = self.pending_anchor_ms.take() {
@@ -948,13 +972,92 @@ impl Runner {
         if self.audio.is_none() {
             self.clock.set_video_anchor(pts_ticks, timescale);
         }
-        self.slot.put(SlotFrame {
+        self.pending.push_back(SlotFrame {
             frame,
             pts_ms,
             width,
             height,
         });
-        self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
+        self.flush_pending();
+    }
+
+    /// Puts every pending frame the audio clock has reached (50 ms
+    /// early, for the draw that follows) into the slot, oldest first.
+    ///
+    /// Without this the decode thread races through each producer
+    /// batch at decoder speed and then starves until the next: the
+    /// one-deep slot presents frames seconds early in a burst, then
+    /// freezes — measured as slot pts frozen for seconds, then jumping
+    /// ~10 s, with presented frames at a few per second while puts ran
+    /// at 60/s. Holding frames here keeps the thread decoding the
+    /// audio the clock runs on: every packet flushes again after its
+    /// anchor moves.
+    ///
+    /// The queue is also the decoder's throttle: held frames pin
+    /// VA-API surfaces from the 64-surface pool, so past 16 frames the
+    /// flush waits for the clock instead of putting early — the audio
+    /// already decoded into the ring covers the wait (the callback
+    /// keeps consuming it, so the clock advances in realtime), and a
+    /// stalled clock escapes after 300 ms rather than deadlocking the
+    /// thread that has to decode the audio behind this frame.
+    ///
+    /// One put per call on the audio path: when the clock jumps (an
+    /// audio burst re-anchors it after a supply gap), every pending
+    /// frame is suddenly due, and putting them all at once overwrites
+    /// the slot between draws — measured at ~12 presented frames/s
+    /// against 60 puts/s. One per packet spreads the catch-up across
+    /// the packets already being processed, at decode pace.
+    fn flush_pending(&mut self) {
+        const BOUND: usize = 16;
+        let force_all = self.audio.is_none();
+        while let Some(front_pts) = self.pending.front().map(|frame| frame.pts_ms) {
+            let due = force_all
+                || self
+                    .clock_now_ms()
+                    .is_some_and(|now_ms| front_pts <= now_ms.saturating_add(50));
+            if !due {
+                if self.pending.len() < BOUND {
+                    break;
+                }
+                // At the bound: wait for the clock, or put early on a
+                // stalled clock — either way the queue makes progress
+                // and the surfaces it pins get freed.
+                let _ = self.wait_until_due(front_pts);
+            }
+            let frame = self
+                .pending
+                .pop_front()
+                .expect("the front was just borrowed");
+            self.slot.put(frame);
+            self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
+            if !force_all {
+                break;
+            }
+        }
+    }
+
+    /// Waits until the audio clock reaches `pts_ms` (50 ms early).
+    /// `false` when the clock is absent or has not advanced for
+    /// 300 ms — the audio that would advance it is behind the frame
+    /// being waited on, so the caller puts it early and moves on.
+    fn wait_until_due(&self, pts_ms: i64) -> bool {
+        let mut last_ms = i64::MIN;
+        let mut progressed_at = Instant::now();
+        loop {
+            let Some(now_ms) = self.clock_now_ms() else {
+                return false;
+            };
+            if pts_ms <= now_ms.saturating_add(50) {
+                return true;
+            }
+            if now_ms > last_ms {
+                last_ms = now_ms;
+                progressed_at = Instant::now();
+            } else if progressed_at.elapsed() >= Duration::from_millis(300) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
     }
 
     /// Decodes one audio packet into the ring; `true` when it produced
@@ -998,6 +1101,8 @@ impl Runner {
                 self.reopen_audio(true);
             }
         }
+        // The anchor just moved: pending frames may be due now.
+        self.flush_pending();
         emitted
     }
 }

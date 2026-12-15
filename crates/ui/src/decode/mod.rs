@@ -59,6 +59,11 @@ pub enum PlayerCmd {
 pub struct Stats {
     /// Video frames decoded and handed to the slot.
     pub video_frames: u64,
+    /// Slot frames the renderer actually mapped for presenting. Puts
+    /// minus presented is frames the slot overwrote unseen (the frame
+    /// loop is slower than the decode thread) — the drop no other
+    /// counter sees.
+    pub video_presented: u64,
     /// Video frames dropped as more than a second behind the audio clock.
     pub video_dropped_late: u64,
     /// Video frames discarded by a seek's precise target.
@@ -155,6 +160,7 @@ mod stub {
         pub const fn stats(&self) -> super::Stats {
             super::Stats {
                 video_frames: 0,
+                video_presented: 0,
                 video_dropped_late: 0,
                 video_dropped_seek: 0,
                 audio_packets: 0,

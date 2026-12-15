@@ -200,12 +200,17 @@ impl LaneFeed {
 /// forwarded to the decoder — but per lane, only behind that lane's
 /// configuration.
 ///
-/// The send never blocks: this sink runs on the RPC worker's compio thread,
-/// and a blocking send there is a deadlock, not backpressure. A full channel
-/// drops the unit and counts it, audio and video alike; the decoder's queue
-/// is sized so that means it has already fallen behind past saving.
+/// Completed units queue here first and [`Self::drain`] awaits channel
+/// space: a full feed applies backpressure to the receiver task instead
+/// of dropping the unit (measured at lane open: the daemon's initial
+/// burst overflowed the bounded channel and dropped ~560 packets that
+/// the decoder would have played). The queue is memory-bounded in
+/// practice by the daemon's buffer-ahead cap (~10 s of media), since
+/// the producer stops offering past it. Only a closed feed still drops,
+/// counted by class like before.
 pub struct FeedSink {
-    tx: kanal::Sender<FeedMsg>,
+    tx: kanal::AsyncSender<FeedMsg>,
+    queue: VecDeque<FeedMsg>,
     lanes: HashMap<u16, LaneFeed>,
     dropped_video: u64,
     dropped_audio: u64,
@@ -213,9 +218,10 @@ pub struct FeedSink {
 
 impl FeedSink {
     #[must_use]
-    pub fn new(tx: kanal::Sender<FeedMsg>) -> Self {
+    pub fn new(tx: kanal::AsyncSender<FeedMsg>) -> Self {
         Self {
             tx,
+            queue: VecDeque::new(),
             lanes: HashMap::new(),
             dropped_video: 0,
             dropped_audio: 0,
@@ -238,33 +244,63 @@ impl FeedSink {
         }
     }
 
-    /// Forwards one packet now, or counts it dropped when the feed is full
-    /// or gone.
+    /// Queues one packet for the decoder, behind everything queued
+    /// before it, and tries to flush into the channel.
     fn forward(&mut self, packet: Packet) {
-        let class = packet.class;
-        match self.tx.try_send(FeedMsg::Packet(packet)) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => self.note_dropped(class),
+        self.queue.push_back(FeedMsg::Packet(packet));
+        self.try_drain();
+    }
+
+    /// Sends queued messages while the channel takes them without
+    /// waiting. Returns when the channel is full (the rest stays queued
+    /// for [`Self::drain`]) or the queue is empty. A closed feed drops
+    /// and counts the remainder by class.
+    fn try_drain(&mut self) {
+        while !self.queue.is_empty() {
+            // `try_send_option` leaves the message in the option on
+            // both full and closed, so it goes back only when full.
+            let mut message = Some(
+                self.queue
+                    .pop_front()
+                    .expect("the queue was just checked non-empty"),
+            );
+            match self.tx.try_send_option(&mut message) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.queue.push_front(message.expect("still queued"));
+                    break;
+                }
+                Err(_) => {
+                    if let Some(FeedMsg::Packet(packet)) = message {
+                        self.note_dropped(packet.class);
+                    }
+                }
+            }
         }
     }
 
-    /// A lane's configuration arrived: forward it, then everything held
+    /// Sends everything queued, waiting for channel space. This is the
+    /// receiver task's backpressure point: while it waits, no further
+    /// datagrams are read and the sender's own queues absorb the burst
+    /// instead of the units being dropped here.
+    pub async fn drain(&mut self) {
+        loop {
+            self.try_drain();
+            let Some(message) = self.queue.pop_front() else {
+                return;
+            };
+            match self.tx.send(message).await {
+                Ok(()) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// A lane's configuration arrived: queue it, then everything held
     /// behind it, in order. Called by [`run`] as control updates arrive; a
     /// re-sent config (unchanged) forwards again, which is the flush cue.
     pub fn set_config(&mut self, lane: u16, key: StreamKey, config: StreamConfig) {
-        // The config itself must not be lost to a full feed: it is tiny and
-        // rare, and without it every later packet queues behind a config
-        // that will never re-arrive. There is no honest non-blocking retry,
-        // so a failure here is logged and the packets behind it still go —
-        // the decoder treats a packet for an unconfigured lane as an error
-        // to count, never as bytes to configure from.
-        if self
-            .tx
-            .try_send(FeedMsg::Config { lane, key, config })
-            .is_err()
-        {
-            tracing::warn!(target: "media", lane, "feed closed before a lane config could be sent");
-        }
+        self.queue.push_back(FeedMsg::Config { lane, key, config });
         let pending = {
             let feed = self.lanes.entry(lane).or_default();
             feed.configured = true;
@@ -274,6 +310,7 @@ impl FeedSink {
         for packet in pending {
             self.forward(packet);
         }
+        self.try_drain();
     }
 }
 
@@ -335,8 +372,9 @@ pub struct MediaView {
     pub dropped_audio: u64,
     pub dropped_control: u64,
     pub dropped_blob: u64,
-    /// Units the receiver completed but the feed to the decoder would not
-    /// take (full, or held past the pending bound awaiting a config).
+    /// Units the receiver completed but the feed to the decoder dropped:
+    /// held past the pending bound awaiting a config, or the feed closed
+    /// under them. A merely full feed queues instead (see `FeedSink`).
     /// Separate from the reassembly drops above: these arrived whole.
     pub dropped_feed_video: u64,
     pub dropped_feed_audio: u64,
@@ -727,7 +765,7 @@ async fn arrive(source: &Source) -> Arrival {
 pub async fn run(
     source: Source,
     events: kanal::Sender<UiEvent>,
-    feed: kanal::Sender<FeedMsg>,
+    feed: kanal::AsyncSender<FeedMsg>,
     configs: kanal::Receiver<(u16, StreamKey, StreamConfig)>,
 ) {
     let mut receiver = MediaReceiver::new(FeedSink::new(feed));
@@ -745,6 +783,10 @@ pub async fn run(
         while let Ok(Some((lane, key, config))) = configs.try_recv() {
             receiver.sink_mut().set_config(lane, key, config);
         }
+        // Backpressure point: wait for feed space before reading more,
+        // so a decoder-side backlog queues here (bounded by the
+        // daemon's buffer-ahead cap) instead of dropping packets.
+        receiver.sink_mut().drain().await;
         let now = Instant::now();
         if now.saturating_duration_since(last_report) >= REPORT_INTERVAL {
             last_report = now;
@@ -1065,7 +1107,7 @@ mod tests {
     /// A receiver feeding a real channel, with a capacity a test can fill.
     fn feed_receiver(cap: usize) -> (MediaReceiver<FeedSink>, kanal::Receiver<FeedMsg>) {
         let (tx, rx) = kanal::bounded(cap);
-        (MediaReceiver::new(FeedSink::new(tx)), rx)
+        (MediaReceiver::new(FeedSink::new(tx.to_async())), rx)
     }
 
     fn next_feed(rx: &kanal::Receiver<FeedMsg>) -> Option<FeedMsg> {
@@ -1139,12 +1181,12 @@ mod tests {
     }
 
     #[test]
-    fn a_full_feed_drops_and_counts_instead_of_blocking() {
+    fn a_full_feed_queues_instead_of_dropping() {
         let now = Instant::now();
-        // One slot: the config takes it, and the packet behind it has nowhere
-        // to go. The sink runs on the compio thread, so it must drop, never
-        // wait — and count what it dropped.
-        let (mut receiver, _rx) = feed_receiver(1);
+        // One slot: the config takes it, and the packet behind it waits in
+        // the sink's queue — the receiver task drains it (awaiting space)
+        // rather than dropping a whole, reassembled unit under a burst.
+        let (mut receiver, rx) = feed_receiver(1);
         receiver
             .sink_mut()
             .set_config(1, StreamKey::new(1, None), test_config());
@@ -1152,8 +1194,15 @@ mod tests {
             receiver.push(&datagram, now);
         }
         let view = receiver.view(now);
-        assert_eq!(view.dropped_feed_video, 1);
+        assert_eq!(view.dropped_feed_video, 0);
         assert_eq!(view.dropped_feed_audio, 0);
-        assert_eq!(view.delivered, 1, "reassembled whole, dropped at the feed");
+        assert_eq!(view.delivered, 1, "reassembled whole, queued at the feed");
+        // The config took the one slot; freeing it lets the packet through.
+        assert!(matches!(next_feed(&rx), Some(FeedMsg::Config { .. })));
+        receiver.sink_mut().try_drain();
+        assert!(matches!(
+            next_feed(&rx),
+            Some(FeedMsg::Packet(packet)) if packet.pts == 7
+        ));
     }
 }
