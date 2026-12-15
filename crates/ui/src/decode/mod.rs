@@ -14,15 +14,16 @@
 
 #![allow(dead_code)]
 
+pub mod align;
 #[cfg(all(feature = "video", target_os = "linux"))]
 mod linux;
 #[cfg(all(feature = "video", target_os = "linux"))]
 mod player;
 #[cfg(all(feature = "video", target_os = "linux"))]
 mod sys;
+mod tap;
 #[cfg(all(feature = "video", target_os = "linux"))]
 mod tempo;
-
 #[cfg(all(feature = "video", target_os = "linux"))]
 pub use linux::Frame as DecodedFrame;
 #[cfg(all(feature = "video", target_os = "linux"))]
@@ -39,6 +40,7 @@ pub use stub::HwDevice;
 pub use stub::Player;
 #[cfg(not(all(feature = "video", target_os = "linux")))]
 pub use stub::VideoSlot;
+pub use tap::AudioTap;
 
 /// Commands from the UI thread to a lane's decode thread.
 #[derive(Debug)]
@@ -51,11 +53,18 @@ pub enum PlayerCmd {
     /// `start_pts_ms` is where the daemon actually started (the GOP
     /// keyframe, from its `StreamStarted` reply); the first frame after
     /// the seek anchors the broadcast offset against it.
-    Seek { target_ms: u64, start_pts_ms: u64 },
-    /// Audibility follows the anchor tile: only the anchor player sounds.
-    /// Muting pauses output and stops audio decoding (video paces off
-    /// the wall-clock anchor); unmuting resumes both.
+    Seek {
+        target_ms: u64,
+        start_pts_ms: u64,
+    },
+    /// Per-stream mixer routing (Mute/Solo): the output callback ramps
+    /// gain to zero while continuing to consume the ring, so the audio
+    /// clock, video pacer and sync-group tap keep running in real time.
     Audible(bool),
+    /// Per-stream mixer gain/pan: applied in the output callback with a
+    /// per-buffer ramp so fader moves do not click.
+    Gain(f32),
+    Pan(f32),
     /// Sets the playback tempo (catch-up). 1.0 is normal speed; WSOLA
     /// stretches audio without shifting pitch while video is paced off
     /// the same accelerated clock.
@@ -160,6 +169,15 @@ mod stub {
         pub const fn set_audible(&self, _audible: bool) {}
 
         pub const fn set_speed(&self, _speed: f32) {}
+
+        pub const fn set_gain(&self, _gain: f32) {}
+
+        pub const fn set_pan(&self, _pan: f32) {}
+
+        #[must_use]
+        pub fn tap(&self) -> std::sync::Arc<AudioTap> {
+            std::sync::Arc::new(AudioTap::new(48_000))
+        }
 
         #[must_use]
         pub const fn last_put_pts(&self) -> Option<u64> {

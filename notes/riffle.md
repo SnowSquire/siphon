@@ -339,6 +339,58 @@ and a 0.5 s target runs past the newest segment and waits for the next listing
 (measured: 22 put/frame gaps and underruns climbing to 173 at 0.5 s; 0 gaps,
 underruns unchanged, 60 fps at 1.5 s).
 
+### Wall mixer and sync groups
+
+Every wall stream is its own mixer strip. Audibility is routed per channel:
+`audible = !muted && (no member is soloed || this member is soloed)`; all
+members default unmuted, mute wins over solo, and any number of members may be
+soloed. The anchor is only the focused tile (seek, status, chat, catch-up), not
+the audio owner. Each player still owns one cpal output stream; its callback
+reads the strip's atomic routing, gain and pan and applies them with a
+per-buffer ramp so a fader or mute move does not click. Gain is linear (0–4
+internally, 0–1.5 on the strip fader, unity 1.0); pan is stereo balance (−1
+left .. 1 right) that attenuates the opposite channel. Routing is applied in
+the callback, not by stopping the transport: a muted player still pops the
+ring and advances its audio clock and video pacer, with its effective target
+gain ramped to zero, so muting drops no frames and unmute resumes at the live
+point with no seek/resync. The `Wall` stores mute/solo/gain/pan per channel in
+`LocalStorage`, and `Player::set_gain`/`set_pan` dedupe against the last coarse
+value so the UI tick does not spam the bounded command channel.
+
+A sync group is a set of wall streams that carry shared audio (co-streams,
+watch-party feeds) and should play that audio together. **Sync** starts one
+listening pass at a time:
+
+1. Each member's output tap asks its audio callback to record a 5 s mono
+   downmix decimated to ~8 kHz. The tap is taken from the samples actually
+   handed to the device, before the strip's gain/pan, and reserves its capture
+   buffer up front so the real-time callback never allocates.
+2. After 5.25 s the UI correlates each member's capture against the first
+   member. A box-decimated (`/8`) normalized waveform correlation finds the
+   coarse lag over ±2 s; a full-rate normalized waveform correlation over the
+   central window refines it to one sample. A peak below 0.15 is rejected as
+   unrelated audio instead of applying a bogus offset. Captures shorter than
+   the full 5 s (for example an underrun during the pass) shrink the search
+   range while keeping at least 0.5 s of central waveform. Lag uses the
+   syncprobe convention: positive means `other[n + d] == reference[n]`, so
+   `other` is late.
+3. The group's latest stream is the anchor (largest lag); every earlier member
+   gets an output delay of `latest - lag`. The callback emits silence until a
+   shared deadline without popping the ring, which freezes that player's audio
+   clock and therefore its video pacer; the early stream resumes where it left
+   off, aligned with the latest one. The UI records each member's applied
+   delay in `shifts_ms` and reports it in the strip status.
+
+The pass reports missing players, silent/no-audio captures, and unrelated
+streams explicitly instead of claiming success. Unsync, group delete, member
+removal, player close/stop and stream end clear the members' delays and reset
+the group to Not synced; a sequence counter cancels a pass whose wall or
+members changed while listening. Alignment is integer-millisecond and only
+delays early streams (it does not trim late ones or stretch tempo), so synced
+streams trade some live latency for a common playback point. Because the tap
+records pre-fader samples, a mixer-muted member still has a running audio
+callback and participates in listening normally.
+
 ## Seek, join and the window
 
 - **Seek** is GOP-aligned by the daemon and precise by the client. `StreamSeek {

@@ -1831,8 +1831,34 @@ pub const SHEET: &str = css!(
 }
 .wall-chip-unit {
     display: inline-flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+}
+.wall-chip-top {
+    display: inline-flex;
     align-items: center;
     gap: 3px;
+}
+.wall-mix {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 3px;
+}
+.wall-mix-label {
+    font-family: UIFont, Archivo, sans-serif;
+    font-size: 9px;
+    font-weight: 700;
+    color: var(--ink-3);
+    width: 8px;
+    flex: none;
+    text-align: center;
+}
+.wall-fader {
+    width: 68px;
+    flex: none;
+    height: 14px;
 }
 .wall-chip {
     display: inline-flex;
@@ -1897,6 +1923,29 @@ pub const SHEET: &str = css!(
 }
 .wall-mute.is-muted {
     color: var(--ink-3);
+}
+.wall-solo {
+    width: 22px;
+    height: 22px;
+    border: 1px solid var(--line);
+    background-color: var(--dark-3);
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-3);
+    padding: 0;
+    flex: none;
+    margin-left: 3px;
+    font-family: UIFont, Archivo, sans-serif;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1;
+}
+.wall-solo.is-solo {
+    background-color: oklch(0.80 0.13 85);
+    border-color: oklch(0.80 0.13 85);
+    color: oklch(0.20 0.01 285);
 }
 .wall-chip-remove {
     width: 20px;

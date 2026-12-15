@@ -58,6 +58,8 @@ use zgui_ui_tokens::prelude::*;
 
 use crate::css::SHEET;
 use crate::css::THEME_CSS;
+use crate::decode::AudioTap;
+use crate::decode::align;
 use crate::format::format_ago;
 use crate::format::format_bytes;
 use crate::format::format_count;
@@ -88,9 +90,10 @@ enum RailTab {
 
 /// Lanes being decoded: one player per wall tile (capped at
 /// [`MAX_DECODERS`]), owned by the window (`run`), not `UiState` — a
-/// player is a thread and an audio stream, not protocol state. The
-/// anchor player (the focused tile) is audible and rendered; the
-/// rest decode muted. The bookkeeping fields describe the anchor.
+/// player is a thread and an audio stream, not protocol state. Every
+/// wall player is rendered; audibility follows the per-stream Mute/Solo
+/// mixer toggles (mute zeroes output but keeps the transport running).
+/// The bookkeeping fields describe the focused anchor.
 struct WatchState {
     players: HashMap<StreamKey, crate::decode::Player>,
     anchor: Option<StreamKey>,
@@ -254,6 +257,7 @@ fn stop_watch(
     video_slot: &Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
     watching: RwSignal<Option<StreamKey>, LocalStorage>,
     state: &UiState,
+    wall: &Wall,
 ) {
     // The take drops the players after `close` joins their threads:
     // the borrow ends before the intents go out, so nothing here can
@@ -270,6 +274,15 @@ fn stop_watch(
             intents.send(Request::StreamClose { key });
         }
     }
+    wall.taps.borrow_mut().clear();
+    wall.listen_seq.set(wall.listen_seq.get() + 1);
+    wall.groups.update(|groups| {
+        for group in groups {
+            group.synced = false;
+            group.syncing = false;
+            group.shifts_ms.clear();
+        }
+    });
     watching.set(None);
 }
 
@@ -336,23 +349,19 @@ fn watch_tick(
 
     // Reconcile decoders with the wall: every live member (anchor first,
     // capped at `MAX_DECODERS`) gets a player, players for channels no
-    // longer on the wall close. The anchor is audible + rendered; the
-    // rest decode muted.
+    // longer on the wall close. Every player is rendered; audibility is
+    // routed by the per-stream Mute/Solo toggles below.
     let desired: Vec<StreamKey> = members
         .iter()
         .take(MAX_DECODERS)
         .map(|id| StreamKey::new(*id, None))
         .collect();
+    let audible = audible_ids(wall, &members);
     if current
         .anchor
         .as_ref()
         .is_none_or(|anchor| !desired.contains(anchor))
     {
-        if let Some(prev) = current.anchor.take()
-            && let Some(player) = current.players.get(&prev)
-        {
-            player.set_audible(false);
-        }
         current.anchor = desired.first().cloned();
         current.started_at = std::time::Instant::now();
         current.saw_lane = false;
@@ -366,7 +375,6 @@ fn watch_tick(
         if let Some(anchor) = &current.anchor
             && let Some(player) = current.players.get(anchor)
         {
-            player.set_audible(true);
             video_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -385,6 +393,8 @@ fn watch_tick(
             player.close();
         }
         state.unregister_feed(&key);
+        wall.taps.borrow_mut().remove(&key.channel);
+        wall.invalidate_member(key.channel);
         video_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -406,7 +416,7 @@ fn watch_tick(
                 if current.players.contains_key(key) {
                     continue;
                 }
-                let audible = current.anchor.as_ref() == Some(key);
+                let audible = audible.contains(&key.channel);
                 let Some(feed) = state.register_feed(key) else {
                     continue;
                 };
@@ -417,6 +427,7 @@ fn watch_tick(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(key.clone(), Arc::clone(player.slot()));
+                        wall.taps.borrow_mut().insert(key.channel, player.tap());
                         current.players.insert(key.clone(), player);
                         intents.send(Request::StreamOpen {
                             key: key.clone(),
@@ -433,6 +444,14 @@ fn watch_tick(
         }
     }
 
+    for key in &desired {
+        if let Some(player) = current.players.get(key) {
+            player.set_audible(audible.contains(&key.channel));
+            player.set_gain(wall.gain_for(key.channel));
+            player.set_pan(wall.pan_for(key.channel));
+        }
+    }
+
     let Some(anchor_key) = current.anchor.clone() else {
         *watch.borrow_mut() = Some(current);
         return;
@@ -446,6 +465,8 @@ fn watch_tick(
             player.close();
         }
         state.unregister_feed(&anchor_key);
+        wall.taps.borrow_mut().remove(&anchor_key.channel);
+        wall.invalidate_member(anchor_key.channel);
         intents.send(Request::StreamClose {
             key: anchor_key.clone(),
         });
@@ -474,6 +495,8 @@ fn watch_tick(
             player.close();
         }
         state.unregister_feed(&anchor_key);
+        wall.taps.borrow_mut().remove(&anchor_key.channel);
+        wall.invalidate_member(anchor_key.channel);
         intents.send(Request::StreamClose {
             key: anchor_key.clone(),
         });
@@ -666,8 +689,9 @@ fn watch_tick(
     *watch.borrow_mut() = Some(current);
 }
 
-/// One sync group on the Watch wall. Shifts are in tenths of a second so
-/// the group can sit in a signal without a float comparison problem.
+/// One sync group on the Watch wall. `shifts_ms` records the output delay
+/// applied to each member, in milliseconds relative to the group's latest
+/// stream; the group can sit in a signal as plain integers.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct SyncGroup {
     id: u64,
@@ -675,7 +699,7 @@ struct SyncGroup {
     members: Vec<u64>,
     synced: bool,
     syncing: bool,
-    shifts_tenths: Vec<(u64, u32)>,
+    shifts_ms: Vec<(u64, u64)>,
 }
 
 /// The colors a sync group chip cycles through.
@@ -738,6 +762,9 @@ struct Wall {
     group_sel: RwSignal<Vec<u64>, LocalStorage>,
     editing: RwSignal<Option<u64>, LocalStorage>,
     muted: RwSignal<HashMap<u64, bool>, LocalStorage>,
+    solo: RwSignal<HashMap<u64, bool>, LocalStorage>,
+    gain: RwSignal<HashMap<u64, f32>, LocalStorage>,
+    pan: RwSignal<HashMap<u64, f32>, LocalStorage>,
     active_chat: RwSignal<Option<u64>, LocalStorage>,
     chat_open: RwSignal<bool, LocalStorage>,
     /// The composer's text.
@@ -766,6 +793,9 @@ struct Wall {
     /// the servo has requested, for its label/status.
     catch_up: RwSignal<bool, LocalStorage>,
     catch_up_speed: RwSignal<f32, LocalStorage>,
+    /// Per-stream audio output taps, for sync-group listening and delays.
+    taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
+    listen_seq: Rc<Cell<u64>>,
 }
 
 impl Wall {
@@ -777,6 +807,9 @@ impl Wall {
             group_sel: RwSignal::new_local(Vec::new()),
             editing: RwSignal::new_local(None),
             muted: RwSignal::new_local(HashMap::new()),
+            solo: RwSignal::new_local(HashMap::new()),
+            gain: RwSignal::new_local(HashMap::new()),
+            pan: RwSignal::new_local(HashMap::new()),
             active_chat: RwSignal::new_local(None),
             chat_open: RwSignal::new_local(false),
             chat_draft: RwSignal::new_local(String::new()),
@@ -796,6 +829,8 @@ impl Wall {
             tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
             catch_up: RwSignal::new_local(false),
             catch_up_speed: RwSignal::new_local(1.0),
+            taps: Rc::new(RefCell::new(HashMap::new())),
+            listen_seq: Rc::new(Cell::new(0)),
         }
     }
 
@@ -852,10 +887,6 @@ impl Wall {
         if members.contains(&id) || members.len() >= WALL_CAP {
             return;
         }
-        let muted = !members.is_empty();
-        self.muted.update(|muted_map| {
-            muted_map.insert(id, muted);
-        });
         if members.is_empty() {
             self.anchor.set(Some(id));
         } else {
@@ -879,6 +910,18 @@ impl Wall {
         self.selected.set(rest[1..].to_vec());
         self.group_sel
             .update(|selected| selected.retain(|m| *m != id));
+        self.muted.update(|map| {
+            map.remove(&id);
+        });
+        self.solo.update(|map| {
+            map.remove(&id);
+        });
+        self.gain.update(|map| {
+            map.remove(&id);
+        });
+        self.pan.update(|map| {
+            map.remove(&id);
+        });
         self.remove_from_groups(id, None);
         if self.active_chat.get_untracked() == Some(id) {
             self.active_chat.set(Some(rest[0]));
@@ -937,14 +980,90 @@ impl Wall {
         });
     }
 
+    fn toggle_solo(&self, id: u64) {
+        let soloed = self.solo.get_untracked().get(&id).copied().unwrap_or(false);
+        self.solo.update(|map| {
+            if soloed {
+                map.remove(&id);
+            } else {
+                map.insert(id, true);
+            }
+        });
+    }
+
+    fn set_gain(&self, id: u64, gain: f32) {
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        self.gain.update(|map| {
+            map.insert(id, gain);
+        });
+    }
+
+    fn set_pan(&self, id: u64, pan: f32) {
+        let pan = if pan.is_finite() {
+            pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.pan.update(|map| {
+            map.insert(id, pan);
+        });
+    }
+
+    fn gain_for(&self, id: u64) -> f32 {
+        self.gain.get_untracked().get(&id).copied().unwrap_or(1.0)
+    }
+
+    fn pan_for(&self, id: u64) -> f32 {
+        self.pan.get_untracked().get(&id).copied().unwrap_or(0.0)
+    }
+
+    /// Drops the applied alignment of any group containing `id`: its
+    /// playback tap is gone (removed, stopped, or its lane ended), so the
+    /// group no longer has a measured delay and must not claim to be synced.
+    fn invalidate_member(&self, id: u64) {
+        let mut affected = false;
+        self.groups.update(|groups| {
+            for group in groups {
+                if group.members.contains(&id) {
+                    affected = true;
+                    group.synced = false;
+                    group.syncing = false;
+                    group.shifts_ms.clear();
+                }
+            }
+        });
+        if affected {
+            self.listen_seq.set(self.listen_seq.get() + 1);
+        }
+    }
+
+    fn clear_delays(&self, members: &[u64]) {
+        let taps = self.taps.borrow();
+        for member in members {
+            if let Some(tap) = taps.get(member) {
+                tap.clear_delay();
+            }
+        }
+    }
+
     fn remove_from_groups(&self, id: u64, except: Option<u64>) {
         let mut groups = self.groups.get_untracked();
+        let affected: Vec<u64> = groups
+            .iter()
+            .filter(|group| Some(group.id) != except && group.members.contains(&id))
+            .flat_map(|group| group.members.iter().copied())
+            .collect();
+        self.clear_delays(&affected);
         for group in &mut groups {
             if Some(group.id) != except && group.members.contains(&id) {
                 group.members.retain(|member| *member != id);
                 group.synced = false;
                 group.syncing = false;
-                group.shifts_tenths.clear();
+                group.shifts_ms.clear();
             }
         }
         groups.retain(|group| Some(group.id) == except || group.members.len() >= 2);
@@ -978,6 +1097,13 @@ impl Wall {
     }
 
     fn delete_group(&self, id: u64) {
+        let members = self
+            .groups
+            .get_untracked()
+            .into_iter()
+            .find(|group| group.id == id)
+            .map_or_else(Vec::new, |group| group.members);
+        self.clear_delays(&members);
         self.groups
             .update(|groups| groups.retain(|group| group.id != id));
         if self.editing.get_untracked() == Some(id) {
@@ -988,10 +1114,17 @@ impl Wall {
     }
 
     fn unsync_group(&self, id: u64) {
+        let members = self
+            .groups
+            .get_untracked()
+            .into_iter()
+            .find(|group| group.id == id)
+            .map_or_else(Vec::new, |group| group.members);
+        self.clear_delays(&members);
         self.groups.update(|groups| {
             if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
                 group.synced = false;
-                group.shifts_tenths.clear();
+                group.shifts_ms.clear();
             }
         });
         self.last_action
@@ -1024,6 +1157,9 @@ impl Wall {
                 .find(|group| group.id == editing_id)?;
             let changed = editing.members != selected;
             let was_synced = editing.synced;
+            if changed || !was_synced {
+                self.clear_delays(&editing.members);
+            }
             for member in &selected {
                 self.remove_from_groups(*member, Some(editing_id));
             }
@@ -1033,7 +1169,7 @@ impl Wall {
                     if changed || !was_synced {
                         group.synced = false;
                         group.syncing = false;
-                        group.shifts_tenths.clear();
+                        group.shifts_ms.clear();
                     }
                 }
             });
@@ -1062,7 +1198,7 @@ impl Wall {
                 members: selected,
                 synced: false,
                 syncing: false,
-                shifts_tenths: Vec::new(),
+                shifts_ms: Vec::new(),
             });
         });
         self.group_sel.set(Vec::new());
@@ -1091,7 +1227,7 @@ struct ViewState {
     record_dir_draft: RwSignal<String, LocalStorage>,
     start_watch: UnsyncCallback<u64>,
     wall: Wall,
-    /// The anchor lane (audible + focused; others decode muted), if
+    /// The anchor lane (focused tile for seek/status/chat/catch-up), if
     /// any (by channel id; quality is the daemon-resolved one the
     /// player opened with).
     watching: RwSignal<Option<StreamKey>, LocalStorage>,
@@ -1480,11 +1616,10 @@ fn App(
             let channels = state.channels.get_untracked();
             wall.promote(&channels, id);
             mode.set(Mode::Watch);
-            // Make this channel the anchor. The wall promotion above is
-            // the visual half; this is the audibility switch and the
-            // decode thread: the previous anchor keeps decoding muted,
-            // this one sounds. Watching attaches with no quality named:
-            // the daemon resolves its best variant.
+            // Promote this channel to the focused anchor for seek/status
+            // and chat, while audio routing stays with each stream's
+            // Mute/Solo toggles. Watching attaches with no quality
+            // named: the daemon resolves its best variant.
             let key = StreamKey::new(id, None);
             tracing::info!(target: "media", channel = key.channel, "watch start requested");
             let device = {
@@ -1516,11 +1651,6 @@ fn App(
                     live_edge: None,
                 });
                 if ws.anchor.as_ref() != Some(&key) {
-                    if let Some(prev) = ws.anchor.clone()
-                        && let Some(player) = ws.players.get(&prev)
-                    {
-                        player.set_audible(false);
-                    }
                     ws.anchor = Some(key.clone());
                     ws.started_at = std::time::Instant::now();
                     ws.saw_lane = false;
@@ -1528,9 +1658,12 @@ fn App(
                     ws.last_heartbeat = std::time::Instant::now();
                     ws.last_sent_ms = None;
                 }
+                let audible = audible_ids(&wall, &wall.members(&channels)).contains(&id);
                 match ws.players.get(&key) {
                     Some(player) => {
-                        player.set_audible(true);
+                        player.set_audible(audible);
+                        player.set_gain(wall.gain_for(id));
+                        player.set_pan(wall.pan_for(id));
                         video_slot
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1539,12 +1672,15 @@ fn App(
                     }
                     None => match state.register_feed(&key) {
                         Some(feed) => {
-                            match crate::decode::Player::start(feed, key.clone(), device, true) {
+                            match crate::decode::Player::start(feed, key.clone(), device, audible) {
                                 Ok(player) => {
+                                    player.set_gain(wall.gain_for(id));
+                                    player.set_pan(wall.pan_for(id));
                                     video_slot
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .insert(key.clone(), Arc::clone(player.slot()));
+                                    wall.taps.borrow_mut().insert(id, player.tap());
                                     ws.players.insert(key.clone(), player);
                                     opened = Some(key.clone());
                                 }
@@ -1580,8 +1716,9 @@ fn App(
         let state = state.clone();
         let watch = Rc::clone(&watch);
         let video_slot = Arc::clone(&video_slot);
+        let wall = wall.clone();
         UnsyncCallback::new(move |()| {
-            stop_watch(&watch, &intents, &video_slot, watching, &state);
+            stop_watch(&watch, &intents, &video_slot, watching, &state, &wall);
             watch_status.set(String::new());
         })
     };
@@ -4254,8 +4391,8 @@ fn WallTile(
     let start_watch = view.start_watch;
     let promote = {
         move |_: &mut EventCx<'_, events::Click>| {
-            // Promotes this tile to anchor (audible + focused; the
-            // others keep decoding muted).
+            // Promotes this tile to anchor (focused; every wall strip
+            // keeps its own mixer routing and transport).
             start_watch.run(id);
         }
     };
@@ -4417,8 +4554,7 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
     let group_sel_sig = wall.group_sel;
     let groups_sig = wall.groups;
     let muted_sig = wall.muted;
-    let anchor_sig = wall.anchor;
-    let selected_sig = wall.selected;
+    let solo_sig = wall.solo;
     let display_name = Signal::derive_local(move || {
         channels
             .get()
@@ -4446,18 +4582,8 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
                 .then(|| GROUP_COLORS[group.color_index % GROUP_COLORS.len()].to_owned())
         })
     });
-    let muted = Signal::derive_local(move || {
-        let list = channels.get();
-        let anchor = anchor_sig.get();
-        let selected = selected_sig.get();
-        let members = compute_wall_members(&list, anchor, &selected);
-        muted_sig.get().get(&id).copied().unwrap_or_else(|| {
-            members
-                .iter()
-                .position(|member| *member == id)
-                .is_some_and(|i| i > 0)
-        })
-    });
+    let muted = Signal::derive_local(move || muted_sig.get().get(&id).copied().unwrap_or(false));
+    let soloed = Signal::derive_local(move || solo_sig.get().get(&id).copied().unwrap_or(false));
     let toggle_select = {
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| wall.toggle_select(id)
@@ -4469,6 +4595,20 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
             wall.toggle_mute(&list, id);
         }
     };
+    let toggle_solo = {
+        let wall = wall.clone();
+        move |_: &mut EventCx<'_, events::Click>| wall.toggle_solo(id)
+    };
+    let gain = RwSignal::new_local(f64::from(wall.gain_for(id)));
+    let pan = RwSignal::new_local(f64::from(wall.pan_for(id)));
+    let gain_change = {
+        let wall = wall.clone();
+        UnsyncCallback::new(move |value: f64| wall.set_gain(id, value as f32))
+    };
+    let pan_change = {
+        let wall = wall.clone();
+        UnsyncCallback::new(move |value: f64| wall.set_pan(id, value as f32))
+    };
     let remove = {
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| {
@@ -4478,7 +4618,8 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
     };
 
     view! {
-        row(class = "wall-chip-unit") {
+        column(class = "wall-chip-unit") {
+            row(class = "wall-chip-top") {
             control(
                 class = "wall-chip",
                 class:selected = move || selected.get(),
@@ -4495,6 +4636,15 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
                         style:background-color = move || group_color.get()
                     ) {}
                 }
+            }
+            control(
+                class = "wall-solo",
+                class:is-solo = move || soloed.get(),
+                tabindex = Focus::Sequential,
+                a11y:label = move || if soloed.get() { "Unsolo" } else { "Solo" },
+                on:click = toggle_solo
+            ) {
+                text {"S"}
             }
             control(
                 class = "wall-mute",
@@ -4516,6 +4666,31 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
                 on:click = remove
             ) {
                 text {"×"}
+            }
+            }
+            row(class = "wall-mix") {
+                text(class = "wall-mix-label") {"G"}
+                Slider(
+                    value = gain,
+                    min = 0.0,
+                    max = 1.5,
+                    step = 0.05,
+                    label = "Gain",
+                    on_change = gain_change,
+                    class = "wall-fader",
+                    style:width = "68px"
+                )
+                text(class = "wall-mix-label") {"P"}
+                Slider(
+                    value = pan,
+                    min = -1.0,
+                    max = 1.0,
+                    step = 0.05,
+                    label = "Pan",
+                    on_change = pan_change,
+                    class = "wall-fader",
+                    style:width = "68px"
+                )
             }
         }
     }
@@ -4579,7 +4754,7 @@ fn CandidateCard(id: u64, state: UiState, view: ViewState) -> impl IntoView {
             if wall.members(&list).is_empty() {
                 // The first stream on an empty wall becomes the anchor
                 // and starts playing; later additions join the wall
-                // and decode muted until promoted to anchor.
+                // and sound independently; the anchor only drives focus.
                 start_watch.run(id);
             } else {
                 wall.add(&list, id);
@@ -6039,7 +6214,44 @@ fn begin_listening(
     else {
         return;
     };
-    if group.members.len() < 2 || group.syncing {
+    if group.members.len() < 2
+        || group.syncing
+        || wall
+            .groups
+            .get_untracked()
+            .iter()
+            .any(|group| group.syncing)
+    {
+        return;
+    }
+    let members = group.members;
+    let seq = wall.listen_seq.get() + 1;
+    wall.listen_seq.set(seq);
+    let list = channels.get_untracked();
+    let mut missing = Vec::new();
+    {
+        let taps = wall.taps.borrow();
+        for member in &members {
+            let Some(tap) = taps.get(member) else {
+                missing.push(display_name_for(&list, *member));
+                continue;
+            };
+            let target = (f64::from(tap.capture_rate()) * align::CAPTURE_SECS).ceil() as usize;
+            tap.begin_capture(seq, target);
+        }
+    }
+    if !missing.is_empty() {
+        wall.groups.update(|groups| {
+            if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
+                group.syncing = false;
+                group.synced = false;
+                group.shifts_ms.clear();
+            }
+        });
+        wall.last_action.set(format!(
+            "Could not sync: {} not playing on the wall.",
+            missing.join(", ")
+        ));
         return;
     }
     wall.groups.update(|groups| {
@@ -6049,32 +6261,131 @@ fn begin_listening(
     });
     wall.last_action
         .set("Listening. Comparing audio.".to_owned());
+    tracing::debug!(target: "media", group = id, streams = members.len(), "sync group listening");
     let finish = {
         let wall = wall.clone();
         move || {
+            if wall.listen_seq.get() != seq {
+                {
+                    let taps = wall.taps.borrow();
+                    for member in &members {
+                        if let Some(tap) = taps.get(member) {
+                            let _ = tap.take_capture(seq);
+                        }
+                    }
+                }
+                wall.groups.update(|groups| {
+                    if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
+                        group.syncing = false;
+                    }
+                });
+                return;
+            }
             let list = channels.get_untracked();
+            let mut captures: Vec<(u64, Vec<f32>, u32)> = Vec::new();
+            let mut failures = Vec::new();
+            {
+                let taps = wall.taps.borrow();
+                for member in &members {
+                    let name = display_name_for(&list, *member);
+                    let Some(tap) = taps.get(member) else {
+                        failures.push(format!("{name} is not playing"));
+                        continue;
+                    };
+                    let rate = tap.capture_rate();
+                    let audio = tap.take_capture(seq).unwrap_or_default();
+                    let needed = (f64::from(rate) * align::CAPTURE_SECS * 0.7) as usize;
+                    if audio.len() < needed {
+                        failures.push(format!("{name} had no audio"));
+                        continue;
+                    }
+                    captures.push((*member, audio, rate));
+                }
+            }
+            let mut delays: Vec<(u64, u64)> = Vec::new();
+            if failures.is_empty() && captures.len() >= 2 {
+                let reference_name = display_name_for(&list, captures[0].0);
+                let reference = &captures[0].1;
+                let rate = captures[0].2;
+                let mut lags: Vec<(u64, i64)> = vec![(captures[0].0, 0)];
+                for (member, samples, _) in captures.iter().skip(1) {
+                    let name = display_name_for(&list, *member);
+                    let Some((lag, _peak)) = align::find_lag(reference, samples, rate) else {
+                        failures.push(format!(
+                            "no shared audio between {reference_name} and {name}"
+                        ));
+                        continue;
+                    };
+                    let lag_ms = lag.saturating_mul(1000) / i64::from(rate);
+                    lags.push((*member, lag_ms));
+                }
+                if failures.is_empty() {
+                    let latest = lags.iter().map(|(_, lag)| *lag).max().unwrap_or(0);
+                    for (member, lag) in &lags {
+                        let delay_ms = u64::try_from((latest - lag).max(0)).unwrap_or(0);
+                        delays.push((*member, delay_ms));
+                    }
+                }
+            } else if failures.is_empty() {
+                failures.push("need at least two streams with audio".to_owned());
+            }
             let mut sentence = String::new();
+            let mut applied = false;
             wall.groups.update(|groups| {
                 if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
+                    applied = true;
                     group.syncing = false;
-                    group.synced = true;
-                    group.shifts_tenths = compute_shifts_tenths(&group.members);
-                    let mut parts = Vec::new();
-                    for (member, tenths) in group.shifts_tenths.iter().skip(1) {
-                        let name = display_name_for(&list, *member);
-                        parts.push(format!(
-                            "{name} shifted by {} seconds.",
-                            format_tenths(*tenths)
-                        ));
+                    if failures.is_empty() {
+                        group.synced = true;
+                        group.shifts_ms.clone_from(&delays);
+                        let base = std::time::Instant::now();
+                        let mut parts = Vec::new();
+                        let taps = wall.taps.borrow();
+                        for (member, delay_ms) in &delays {
+                            if let Some(tap) = taps.get(member) {
+                                if *delay_ms == 0 {
+                                    tap.clear_delay();
+                                } else {
+                                    tap.delay_until(base + Duration::from_millis(*delay_ms));
+                                }
+                            }
+                            tracing::debug!(
+                                target: "media",
+                                group = id,
+                                member,
+                                delay_ms,
+                                "group sync delay"
+                            );
+                            if *delay_ms > 0 {
+                                let name = display_name_for(&list, *member);
+                                parts.push(format!(
+                                    "{name} delayed by {:.2} s.",
+                                    *delay_ms as f64 / 1000.0
+                                ));
+                            }
+                        }
+                        drop(taps);
+                        sentence = if parts.is_empty() {
+                            "Group synced: already aligned.".to_owned()
+                        } else {
+                            format!("Group synced. {}", parts.join(" "))
+                        };
+                    } else {
+                        group.synced = false;
+                        group.shifts_ms.clear();
+                        sentence = format!("Could not sync: {}.", failures.join("; "));
                     }
-                    sentence = format!("Group synced. {}", parts.join(" "));
                 }
             });
-            wall.last_action.set(sentence);
+            if applied {
+                tracing::debug!(target: "media", group = id, result = %sentence, "sync group result");
+                wall.last_action.set(sentence);
+            }
         }
     };
     if let Some(timers) = timers {
-        let handle = timers.set_timeout(Duration::from_millis(900), finish);
+        let handle =
+            timers.set_timeout(Duration::from_secs_f64(align::CAPTURE_SECS + 0.25), finish);
         std::mem::forget(handle);
     } else {
         finish();
@@ -6109,41 +6420,30 @@ fn compute_wall_members(
     out
 }
 
-fn is_muted(wall: &Wall, members: &[u64], id: u64) -> bool {
+fn is_muted(wall: &Wall, _members: &[u64], id: u64) -> bool {
     wall.muted
         .get_untracked()
         .get(&id)
         .copied()
-        .unwrap_or_else(|| {
-            members
-                .iter()
-                .position(|member| *member == id)
-                .is_some_and(|i| i > 0)
-        })
+        .unwrap_or(false)
 }
 
-fn compute_shifts_tenths(members: &[u64]) -> Vec<(u64, u32)> {
-    let offsets = [8_u32, 14, 20];
+/// The wall members whose audio should be audible right now: unmuted, and
+/// either nobody is soloed or this member is soloed (DAW mixer routing).
+fn audible_ids(wall: &Wall, members: &[u64]) -> Vec<u64> {
+    let muted = wall.muted.get_untracked();
+    let solo = wall.solo.get_untracked();
+    let any_solo = members
+        .iter()
+        .any(|member| solo.get(member).copied().unwrap_or(false));
     members
         .iter()
-        .enumerate()
-        .map(|(index, member)| {
-            let tenths = if index == 0 {
-                0
-            } else {
-                offsets[(index - 1) % offsets.len()]
-            };
-            (*member, tenths)
+        .copied()
+        .filter(|member| {
+            !muted.get(member).copied().unwrap_or(false)
+                && (!any_solo || solo.get(member).copied().unwrap_or(false))
         })
         .collect()
-}
-
-fn format_tenths(tenths: u32) -> String {
-    if tenths.is_multiple_of(10) {
-        format!("{}", tenths / 10)
-    } else {
-        format!("{}.{}", tenths / 10, tenths % 10)
-    }
 }
 
 const fn grid_dims(count: usize) -> (usize, usize) {

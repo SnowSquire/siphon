@@ -293,6 +293,35 @@ above:
   60 presented/s, 0 put/frame gaps, 0 late/resyncs/drops; 4×mock 1080p30 wall
   locked 30 puts/s = 30 presented/s with 0 put gaps and one startup frame gap.
 
+### Wall mixer and sync groups (2026-12-15)
+
+Each wall strip now has Mute, Solo, a gain fader and a pan fader, and audio is
+routed independently of the focused anchor. Mute is applied in the output
+callback by ramping the target gain to zero while still popping the ring: the
+audio clock, video pacer and sync tap keep running, so mute/unmute does not
+seek or drop frames and a mixer-muted stream still participates in group
+listening (which taps pre-fader samples).
+
+Measured on two real 60 fps streams (`ThePrimeagen`, `Wirtual`; the other two
+configured channels were offline at test time): both held 60 puts/s = 60
+presented/s across mute, multi-solo, mute-wins-over-solo and unmute routing
+changes, with 0 late frames, 0 sample drops and audio underruns flat at their
+startup values (19 and 54). The routing log matched the expected transition
+sequence, and fader clicks reached the callbacks (`gain 0.15`, `pan 0.10`).
+Syncing those unrelated streams took one 5.25 s listening pass and reported
+`Could not sync: no shared audio between ThePrimeagen and Wirtual.` rather
+than applying a bogus offset (group status `Not synced`).
+
+Measured on the four-channel 30 fps mock wall (`mocka`–`mockd`, `SPEED=1`):
+all four held 30 puts/s = 30 presented/s, 0 late, 0 sample drops, underruns
+flat at their startup values (6, 14, 5, 7) through two sync passes. Grouping
+`mocka + mockb` measured `mockb` late by 1307 ms and delayed it that much
+(`Group synced. mockb delayed by 1.31 s.`); unsync then resync measured the
+residual at 27 ms and delayed `mockb` by 0.03 s, confirming the first pass
+aligned them. During the 1.31 s output delay the stream paused transport
+(no frames put for the delay interval, then resumed at the same rate) with 0
+late/dropped frames and 0 sample drops.
+
 ## Open
 
 - Whether ANV accepts iHD's NV12 modifier on ADL-N. One frame answers it; if not,

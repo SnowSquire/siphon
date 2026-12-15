@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -501,6 +502,8 @@ use super::linux::HwDevice;
 use super::linux::SlotFrame;
 use super::linux::VideoDecoder;
 use super::linux::VideoSlot;
+use super::tap::AudioTap;
+use super::tap::push_capture;
 use super::tempo::TempoStretcher;
 use crate::media::FeedMsg;
 use crate::media::Packet;
@@ -514,6 +517,11 @@ struct Counters {
     audio_samples_dropped: AtomicU64,
     underruns: AtomicU64,
     resyncs: AtomicU64,
+    /// Per-stream mixer routing, gain (linear, 0-4) and balance pan
+    /// (-1..1), atomic so the audio callback reads them without locking.
+    audible: AtomicBool,
+    gain: AtomicU32,
+    pan: AtomicU32,
     /// Pts (broadcast ms) of the last frame put to the slot: the true
     /// consumed position reported to the daemon for flow control.
     /// `i64::MIN` until the first put.
@@ -535,6 +543,9 @@ impl Default for Counters {
             audio_samples_dropped: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             resyncs: AtomicU64::new(0),
+            audible: AtomicBool::new(true),
+            gain: AtomicU32::new(1.0f32.to_bits()),
+            pan: AtomicU32::new(0.0f32.to_bits()),
             last_put_pts: AtomicI64::new(i64::MIN),
             video_origin_ms: AtomicI64::new(0),
         }
@@ -573,6 +584,13 @@ pub struct Player {
     ring: Arc<Ring>,
     counters: Arc<Counters>,
     error: Arc<Mutex<Option<String>>>,
+    tap: Arc<AudioTap>,
+    /// Last audibility routed to the decode thread; makes repeated
+    /// per-tick mixer updates cheap and keeps the bounded cmd channel
+    /// from filling with duplicates.
+    audible: AtomicBool,
+    gain: AtomicU32,
+    pan: AtomicU32,
 }
 
 impl Player {
@@ -595,6 +613,7 @@ impl Player {
         audible: bool,
     ) -> eros::Result<Self> {
         let counters = Arc::new(Counters::default());
+        counters.audible.store(audible, Ordering::Relaxed);
         let clock = Arc::new(Clock::new());
         let slot = Arc::new(VideoSlot::new());
         let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -610,10 +629,12 @@ impl Player {
         // itself is opened on the decode thread (`cpal::Stream` is not
         // `Send`), against this spec. No device still gets a player:
         // the failure is recorded and the lane runs video-only silent.
-        // Muted players (non-anchor wall tiles) share this path: the
-        // spec is queried and the stream built on the runner thread,
-        // but while muted no audio packet is decoded and the stream
-        // never plays (see `Runner::muted`).
+        // Every wall player builds its output stream and decodes audio
+        // even while mixer-muted: the callback consumes the ring and
+        // emits silence (ramped to zero), so the audio clock stays
+        // real-time and mute/unmute is a gain change, not a transport
+        // restart (no dropped video frames, sync groups still measure
+        // the stream, and unmute resumes at the live point).
         let (spec, ring) = match audio_spec() {
             Ok(spec) => {
                 let ring = Arc::new(Ring::with_capacity(
@@ -630,6 +651,8 @@ impl Player {
                 (None, Arc::new(Ring::with_capacity(96_000, 2)))
             }
         };
+
+        let tap = Arc::new(AudioTap::new(spec.map_or(48_000, |spec| spec.sample_rate)));
 
         let (cmd_tx, cmd_rx) = kanal::bounded(8);
         // One blocking inbox for both sources (see `InMsg`): the feed and
@@ -691,7 +714,7 @@ impl Player {
             pending_anchor_ms: None,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
-            muted: !audible,
+            tap: Arc::clone(&tap),
             tempo: None,
             tempo_out: Vec::with_capacity(8192),
             speed: 1.0,
@@ -710,6 +733,10 @@ impl Player {
             ring,
             counters,
             error,
+            tap,
+            audible: AtomicBool::new(audible),
+            gain: AtomicU32::new(1.0f32.to_bits()),
+            pan: AtomicU32::new(0.0f32.to_bits()),
         })
     }
 
@@ -724,11 +751,49 @@ impl Player {
         }
     }
 
-    /// Follows the anchor tile: only the anchor player sounds.
+    /// Sets whether this wall player's audio is routed to the output.
     pub fn set_audible(&self, audible: bool) {
-        if let Some(tx) = &self.cmd {
+        if self.audible.swap(audible, Ordering::Relaxed) != audible
+            && let Some(tx) = &self.cmd
+        {
             let _ = tx.try_send(PlayerCmd::Audible(audible));
         }
+    }
+
+    /// Per-stream mixer gain (linear 0..4; 1.0 is unity).
+    pub fn set_gain(&self, gain: f32) {
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        let bits = gain.to_bits();
+        if self.gain.swap(bits, Ordering::Relaxed) != bits
+            && let Some(tx) = &self.cmd
+        {
+            let _ = tx.try_send(PlayerCmd::Gain(gain));
+        }
+    }
+
+    /// Per-stream mixer pan/balance (-1 left .. 0 center .. 1 right).
+    pub fn set_pan(&self, pan: f32) {
+        let pan = if pan.is_finite() {
+            pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let bits = pan.to_bits();
+        if self.pan.swap(bits, Ordering::Relaxed) != bits
+            && let Some(tx) = &self.cmd
+        {
+            let _ = tx.try_send(PlayerCmd::Pan(pan));
+        }
+    }
+
+    /// Shared output tap and sync-delay handle for group audio sync.
+    #[must_use]
+    pub fn tap(&self) -> Arc<AudioTap> {
+        Arc::clone(&self.tap)
     }
 
     /// Sets the playback tempo (catch-up): 1.0 normal, above 1.0 speeds up
@@ -853,6 +918,7 @@ fn build_stream(
     spec: AudioSpec,
     ring: &Arc<Ring>,
     counters: &Arc<Counters>,
+    tap: &Arc<AudioTap>,
 ) -> eros::Result<cpal::Stream> {
     let host = cpal::default_host();
     let device = host
@@ -865,11 +931,75 @@ fn build_stream(
     };
     let ring = Arc::clone(ring);
     let counters = Arc::clone(counters);
+    let tap = Arc::clone(tap);
+    let channels = usize::from(spec.channels);
+    let mut last_gain = if counters.audible.load(Ordering::Relaxed) {
+        1.0f32
+    } else {
+        0.0f32
+    };
+    let mut last_pan = 0.0f32;
     let stream = device
         .build_output_stream(
             &config,
             move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
+                if tap.delay_active() {
+                    data.fill(0.0);
+                    return;
+                }
                 let read = ring.pop(data);
+                let frames = read / channels;
+                let decimate = tap.decimate();
+                let mut capture = if tap.is_capturing() {
+                    Some(tap.lock_state())
+                } else {
+                    None
+                };
+                if frames > 0 {
+                    let target_gain = if counters.audible.load(Ordering::Relaxed) {
+                        f32::from_bits(counters.gain.load(Ordering::Relaxed))
+                    } else {
+                        0.0
+                    };
+                    let target_pan = f32::from_bits(counters.pan.load(Ordering::Relaxed));
+                    let gain_step = (target_gain - last_gain) / frames as f32;
+                    let pan_step = (target_pan - last_pan) / frames as f32;
+                    for (index, frame) in data[..frames * channels]
+                        .chunks_exact_mut(channels)
+                        .enumerate()
+                    {
+                        if let Some(state) = capture.as_mut()
+                            && state.active
+                        {
+                            let mono = frame.iter().sum::<f32>() / channels as f32;
+                            push_capture(state, mono, decimate);
+                        }
+                        let at = (index + 1) as f32;
+                        let gain = gain_step.mul_add(at, last_gain);
+                        let pan = pan_step.mul_add(at, last_pan).clamp(-1.0, 1.0);
+                        if channels == 2 {
+                            let (left, right) = if pan >= 0.0 {
+                                (1.0 - pan, 1.0)
+                            } else {
+                                (1.0, 1.0 + pan)
+                            };
+                            frame[0] *= gain * left;
+                            frame[1] *= gain * right;
+                        } else {
+                            for sample in frame.iter_mut() {
+                                *sample *= gain;
+                            }
+                        }
+                    }
+                    last_gain = target_gain;
+                    last_pan = target_pan;
+                }
+                if capture.as_ref().is_some_and(|state| !state.active) {
+                    drop(capture);
+                    tap.mark_capture_done();
+                } else {
+                    drop(capture);
+                }
                 for sample in &mut data[read..] {
                     *sample = 0.0;
                 }
@@ -907,6 +1037,7 @@ struct Runner {
     clock: Arc<Clock>,
     ring: Arc<Ring>,
     counters: Arc<Counters>,
+    tap: Arc<AudioTap>,
     error: Arc<Mutex<Option<String>>>,
     audio_spec: Option<AudioSpec>,
     video: Option<VideoDecoder>,
@@ -936,11 +1067,6 @@ struct Runner {
     /// video batches). Drained one per loop pass once `pending`
     /// drops below the bound.
     deferred: VecDeque<Packet>,
-    /// Non-anchor wall tiles decode video only: audio packets are
-    /// skipped (no decode, no ring, no clock), and pacing follows
-    /// the wall-clock video anchor. The anchor player is the only
-    /// audible one; `PlayerCmd::Audible` flips this on swap.
-    muted: bool,
     /// Real-time WSOLA tempo stretcher feeding the audio ring, and its
     /// reusable output scratch. `None` until an audio track is opened.
     tempo: Option<TempoStretcher>,
@@ -958,19 +1084,19 @@ const DEFER_BOUND: usize = 24;
 impl Runner {
     fn run(mut self) {
         // The output stream lives here, on this thread, for the thread's
-        // life (dropping it stops the output).
-        // Muted players build no stream at all (some backends start
-        // playback on creation, which would spin the callback on an
-        // empty ring); `Audible(true)` builds it lazily on this thread.
-        let mut stream = match self.audio_spec {
-            Some(spec) if !self.muted => match build_stream(spec, &self.ring, &self.counters) {
+        // life (dropping it stops the output). It is built even for a
+        // player that starts mixer-muted: the callback consumes the ring
+        // and emits silence, keeping the audio clock and video pacer
+        // running so mute/unmute stays in real time.
+        let stream = match self.audio_spec {
+            Some(spec) => match build_stream(spec, &self.ring, &self.counters, &self.tap) {
                 Ok(stream) => Some(stream),
                 Err(failure) => {
                     self.note_error(format!("{failure}"));
                     None
                 }
             },
-            _ => None,
+            None => None,
         };
         // The stream starts on the first produced samples and pauses on a
         // seek: an empty ring before either is waiting, not an underrun.
@@ -1003,7 +1129,7 @@ impl Runner {
             }
             match self.inbox.try_recv() {
                 Ok(Some(msg)) => {
-                    if !self.handle(msg, &mut stream, &mut stream_started) {
+                    if !self.handle(msg, stream.as_ref(), &mut stream_started) {
                         break 'outer;
                     }
                 }
@@ -1023,7 +1149,7 @@ impl Runner {
                     }
                     match self.inbox.recv() {
                         Ok(msg) => {
-                            if !self.handle(msg, &mut stream, &mut stream_started) {
+                            if !self.handle(msg, stream.as_ref(), &mut stream_started) {
                                 break 'outer;
                             }
                         }
@@ -1040,7 +1166,7 @@ impl Runner {
     fn handle(
         &mut self,
         msg: InMsg,
-        stream: &mut Option<cpal::Stream>,
+        stream: Option<&cpal::Stream>,
         stream_started: &mut bool,
     ) -> bool {
         match msg {
@@ -1058,6 +1184,26 @@ impl Runner {
                 tracing::debug!(target: "media", channel = self.key.channel, speed = self.speed, "playback speed");
                 true
             }
+            InMsg::Cmd(PlayerCmd::Gain(gain)) => {
+                let gain = if gain.is_finite() {
+                    gain.clamp(0.0, 4.0)
+                } else {
+                    1.0
+                };
+                self.counters.gain.store(gain.to_bits(), Ordering::Relaxed);
+                tracing::debug!(target: "media", channel = self.key.channel, gain, "mixer gain");
+                true
+            }
+            InMsg::Cmd(PlayerCmd::Pan(pan)) => {
+                let pan = if pan.is_finite() {
+                    pan.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.counters.pan.store(pan.to_bits(), Ordering::Relaxed);
+                tracing::debug!(target: "media", channel = self.key.channel, pan, "mixer pan");
+                true
+            }
             InMsg::Cmd(PlayerCmd::Close) => false,
             InMsg::Cmd(PlayerCmd::Seek {
                 target_ms,
@@ -1067,7 +1213,7 @@ impl Runner {
                 self.deferred.clear();
                 if *stream_started {
                     *stream_started = false;
-                    if let Some(out) = stream.as_ref()
+                    if let Some(out) = stream
                         && let Err(failure) = out.pause()
                     {
                         self.note_error(format!("pause the audio stream: {failure}"));
@@ -1076,40 +1222,12 @@ impl Runner {
                 true
             }
             InMsg::Cmd(PlayerCmd::Audible(audible)) => {
-                self.muted = !audible;
-                self.ring.discard_all();
-                self.clock.clear();
-                self.clock.set_speed(self.speed);
-                if let Some(tempo) = self.tempo.as_mut() {
-                    tempo.clear();
-                }
-                if self.muted {
-                    if *stream_started {
-                        *stream_started = false;
-                        if let Some(out) = stream.as_ref()
-                            && let Err(failure) = out.pause()
-                        {
-                            self.note_error(format!("pause the audio stream: {failure}"));
-                        }
-                    }
-                } else {
-                    // First unmute builds the stream (muted players
-                    // never built one); later unmutes reuse it.
-                    if stream.is_none()
-                        && let Some(spec) = self.audio_spec
-                    {
-                        match build_stream(spec, &self.ring, &self.counters) {
-                            Ok(built) => *stream = Some(built),
-                            Err(failure) => self.note_error(format!("{failure}")),
-                        }
-                    }
-                    if let Some(decoder) = &mut self.audio {
-                        // Packets skipped while muted leave the decoder's
-                        // timeline stale; flush so the next push re-primes
-                        // cleanly against the fresh anchor.
-                        decoder.flush();
-                    }
-                }
+                // Mixer routing only: the callback ramps gain to zero or
+                // back without stopping ring consumption, so the audio
+                // clock and video pacer never jump and unmute lands at
+                // the live point.
+                self.counters.audible.store(audible, Ordering::Relaxed);
+                tracing::debug!(target: "media", channel = self.key.channel, audible, "audio routing");
                 true
             }
             InMsg::Feed(FeedMsg::Config { lane, key, config }) => {
@@ -1182,9 +1300,7 @@ impl Runner {
         self.pending.clear();
         self.deferred.clear();
         self.reopen_video(false);
-        if !self.muted {
-            self.reopen_audio(false);
-        }
+        self.reopen_audio(false);
     }
 
     fn reopen_video(&mut self, after_error: bool) {
@@ -1268,25 +1384,7 @@ impl Runner {
                 self.on_video(packet);
                 false
             }
-            Class::Audio => {
-                if self.muted {
-                    // Muted players pace off the audio track's clock
-                    // too: anchor the wall-clock extrapolation once,
-                    // at the first audio packet's pts (samples stay
-                    // discarded — no decode, no ring, no stream).
-                    // Same container timeline as the video frames, so
-                    // due-ness in `flush_pending` is the audible
-                    // player's, minus playback.
-                    if self.clock.mode() == Mode::None
-                        && let Some(audio) = self.config.as_ref().and_then(|c| c.audio.as_ref())
-                    {
-                        self.clock.set_video_anchor(packet.pts, audio.timescale);
-                    }
-                    false
-                } else {
-                    self.on_audio(packet)
-                }
-            }
+            Class::Audio => self.on_audio(packet),
             _ => false,
         }
     }
@@ -1357,7 +1455,7 @@ impl Runner {
         // decoder races through the buffered media faster than
         // realtime and then starves (measured on a muted 1080p60
         // tile: burst puts, then stalls for lack of data).
-        if (self.audio.is_none() || self.muted) && self.clock.mode() == Mode::None {
+        if self.audio.is_none() && self.clock.mode() == Mode::None {
             self.clock.set_video_anchor(pts_ticks, timescale);
         }
         self.pending.push_back(SlotFrame {
@@ -1402,10 +1500,10 @@ impl Runner {
     /// jump (it froze with consumption), so the due backlog is
     /// bounded by what `pending` held across the gap.
     fn flush_pending(&mut self) {
-        // Video-only streams (no audio track) put everything; a muted
-        // player with an audio track paces off its wall-clock video
-        // anchor instead (see `present_video`).
-        let force_all = self.audio.is_none() && !self.muted;
+        // Video-only streams (no audio track) put everything; streams
+        // with audio pace off the audio clock (audio output stays
+        // consumed even while mixer-muted).
+        let force_all = self.audio.is_none();
         while let Some(front_pts) = self.pending.front().map(|frame| frame.pts_ms) {
             let now_ms = self.clock_now_ms();
             let due =
