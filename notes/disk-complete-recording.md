@@ -278,6 +278,27 @@ hash-verified (there are few), so a torn map is detected rather than played.
   on both `play` and `daemon`, not a config field, and the recorder notifies
   whenever it stops for any reason other than being finished.
 
+## Muted segments
+
+DVR playlists only become muted **after the broadcast ends**: a segment such as
+`384-muted.ts` carries video but no audio until Twitch restores it. The recorder
+only follows live broadcasts today, so non-live (VOD/ended) recording is a
+prerequisite for ever reaching this state.
+
+The index reserves `flags` bit 0 for muted, but the bit is clear until detection
+exists. Detection runs at DVR fetch time and tries, in order:
+
+1. strip the `-muted` suffix from the segment URL (`384-muted.ts` → `384.ts`)
+   and fetch that;
+2. if that fails, try the `audio_only` playlist;
+3. if that fails, try the 360p variant, then 160p, and extract the audio from
+   those segments — lower quality, but it keeps an audio track in the archive.
+
+The `ertmpaudio1` rendition parsed from `com.amazon.ivs.unavailable-media` is
+always withheld in the *live* master; a VOD/ended master is the likely place for
+it to become reachable, so the `audio_only` rung should reuse that parsed
+variant rather than grow a second path.
+
 ## Twitch quirks the format has to absorb
 
 - **The trailing live entry claims a second that has no media.** When Twitch
@@ -347,10 +368,16 @@ hash-verified (there are few), so a torn map is detected rather than played.
 
 ## Deferred
 
-- **Disk-backed RTSP seeking**: read the index/`segs` instead of fetching from
+- **Disk-backed Riffle seeking**: read the index/`segs` instead of fetching from
   Twitch; then the DVR timeline refresh can stop when disk output is on.  The
   format is designed for it (timestamp-ordered records, exact byte ranges, stop
-  at a pending `Run`).
+  at a pending `Run`).  **Blocked on the video/player implementation** — wait
+  for that work before starting.
+- **Non-live (VOD/ended) recording**: the recorder follows live broadcasts only;
+  this is the prerequisite for the muted-segment path above, since DVR
+  playlists only go muted once the broadcast has ended.
+- **Muted-segment detection**: set `flags` bit 0 via the unmute ladder in
+  "Muted segments" above.  After the current round of work.
 - fMP4/HEVC/AV1 archives: recording is container-agnostic and init segments
   are inserted by hash, including map changes; the RTSP sink is still TS-only.
 - DVR → live automatic fallback (deliberately manual).
