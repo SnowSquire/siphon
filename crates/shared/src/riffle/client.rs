@@ -152,10 +152,12 @@ type Pending = Rc<RefCell<HashMap<u64, Sender<Result<Response, RpcError>>>>>;
 /// and a lost `Snapshot` is the resync itself.
 const EVENT_QUEUE: usize = 512;
 
-/// Decoded media frames waiting for the assembler. Media is lossy by design:
-/// a full queue drops the frame and the receiver expires the incomplete
-/// object.
-const MEDIA_QUEUE: usize = 64;
+/// Decoded media frames waiting for the assembler. Sends wait for space
+/// rather than drop: the assembler applies its own backpressure through
+/// the decoder feed, and dropping a fragment here would strand the rest
+/// of its object to the reassembly deadline. 512 deep absorbs scheduling
+/// jitter between the read task and the assembler task.
+const MEDIA_QUEUE: usize = 512;
 
 /// What the UI writes and the connection task drains.
 struct Outbox {
@@ -277,7 +279,7 @@ impl Client {
         // a control event behind it.
         let (frames_tx, frames) = if datagrams.is_none() {
             let (tx, rx) = kanal::bounded(MEDIA_QUEUE);
-            (Some(tx), Some(rx.to_async()))
+            (Some(tx.to_async()), Some(rx.to_async()))
         } else {
             (None, None)
         };
@@ -453,7 +455,7 @@ async fn drive(
     out: Rc<Outbox>,
     pending: Pending,
     events: AsyncSender<ClientEvent>,
-    frames: Option<Sender<RiffleFrame>>,
+    frames: Option<AsyncSender<RiffleFrame>>,
 ) {
     // One read future per frame, pinned across wake iterations: recreating
     // (and dropping) it on every wake used to cancel submitted socket reads
@@ -497,8 +499,13 @@ async fn drive(
                 // Media is not a message and never becomes one: it goes to the
                 // assembler, whole, on its own task.
                 FrameClass::Media => {
-                    if let Some(frames) = &frames {
-                        let _ = frames.try_send(frame);
+                    // Wait for assembler space: dropping a fragment here
+                    // strands the rest of its object. A closed channel
+                    // (the assembler is gone) ends the read.
+                    if let Some(frames) = &frames
+                        && frames.send(frame).await.is_err()
+                    {
+                        break 'read;
                     }
                 }
                 FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
