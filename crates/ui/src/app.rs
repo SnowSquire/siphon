@@ -2486,8 +2486,15 @@ fn RemoteDaemon(
                 if typed.is_empty() {
                     return;
                 }
-                phase.set(PairPhase::Confirming);
-                intents.pair_confirm(typed);
+                match siphon_shared::riffle::quic::Sas::parse(&typed) {
+                    Some(sas) => {
+                        phase.set(PairPhase::Confirming);
+                        intents.pair_confirm(sas);
+                    }
+                    None => {
+                        phase.set(PairPhase::Failed("that is not a pairing code".to_owned()));
+                    }
+                }
             }
             PairPhase::Idle | PairPhase::Paired(_) | PairPhase::Failed(_) => {
                 let address = endpoint.get_untracked().trim().to_owned();

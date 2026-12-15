@@ -819,7 +819,7 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         };
-        if attempt.decision.is_some() {
+        if attempt.decision != siphon_shared::riffle::quic::Decision::Pending {
             // Already answered (this process wrote it and is about to exit).
             return Ok(());
         }

@@ -837,12 +837,12 @@ impl App {
     /// Both files are touched with `compio::fs`, because this runs on the
     /// reactor. Pairing happens once, on a human's keystroke, but a blocking
     /// read there would stall every other task all the same.
-    async fn confirm_pairing(&self, conn: &mut riffle::Conn, sas: &str, name: &str) -> bool {
+    async fn confirm_pairing(&self, conn: &mut riffle::Conn, sas: &quic::Sas, name: &str) -> bool {
         let Some(provisional) = conn.provisional() else {
             warn!(target: "rpc", "rpc: PairConfirm on a connection that was not pairing");
             return false;
         };
-        if sas != provisional.sas {
+        if *sas != provisional.sas {
             warn!(target: "rpc", "quic: the pairing code did not match");
             return false;
         }

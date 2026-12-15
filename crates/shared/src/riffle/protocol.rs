@@ -1131,6 +1131,10 @@ impl std::error::Error for RpcError {}
 /// The first exchange on a connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    variant_size_differences,
+    reason = "the Request payload dwarfs PairConfirm now that its code is a Sas; boxing it is a separate change"
+)]
 pub enum ClientMessage {
     Hello {
         magic: u32,
@@ -1148,7 +1152,7 @@ pub enum ClientMessage {
     /// a mismatch closes it. Any other message on a provisional connection is a
     /// protocol error.
     PairConfirm {
-        sas: String,
+        sas: crate::riffle::quic::Sas,
         /// What the daemon records in `peers.json`. Display only.
         name: String,
     },

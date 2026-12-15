@@ -140,7 +140,7 @@ pub struct AdminStream {
 #[derive(Debug, Clone)]
 pub struct Provisional {
     /// The code the daemon derived; a `PairConfirm` must repeat it exactly.
-    pub sas: String,
+    pub sas: quic::Sas,
     /// The client's key, to add on a match.
     pub spki: quic::Pin,
     /// The pairing window's expiry, in the same Unix-millisecond clock as the
@@ -283,13 +283,13 @@ impl Conn {
     }
 
     /// Finish the handshake: the welcome and snapshot are queued.
-    pub fn mark_ready(&mut self) {
+    pub const fn mark_ready(&mut self) {
         self.phase = Phase::Ready;
     }
 
     /// The pairing attempt is over (confirmed or refused); the connection is
     /// no longer provisional, but is not ready until its welcome is queued.
-    pub fn clear_provisional(&mut self) {
+    pub const fn clear_provisional(&mut self) {
         if let Phase::Handshake { provisional } = &mut self.phase {
             *provisional = None;
         }
@@ -651,7 +651,7 @@ enum Admission {
 /// answer is the authority.
 async fn admit(handshake: &quic::Handshake, trust: &Trust) -> Option<Admission> {
     let pin = *handshake.pin();
-    let sas = handshake.sas().to_owned();
+    let sas = *handshake.sas();
     let mut peers = match Peers::load_async(trust.peers()).await {
         Ok(peers) => peers,
         Err(error) => {
@@ -673,7 +673,7 @@ async fn admit(handshake: &quic::Handshake, trust: &Trust) -> Option<Admission> 
             window.is_open()
                 && window
                     .attempt()
-                    .is_none_or(|attempt| attempt.decision.is_none())
+                    .is_none_or(|attempt| attempt.decision == quic::Decision::Pending)
         })?;
     match PairingWindow::record_attempt_async(trust.pairing(), &sas, &pin).await {
         Ok(_) => info!(
@@ -785,13 +785,16 @@ mod tests {
             let server = compio::net::UnixStream::from_std(server).unwrap();
             let mut stream = AdminStream::pipe(server);
             stream.provisional = Some(Provisional {
-                sas: "ABC-123".to_owned(),
+                sas: quic::Sas::parse("ABC-123").expect("code"),
                 spki: quic::Pin::parse(&"ee".repeat(32)).expect("pin"),
                 expires_ms: 1,
             });
             let mut conn = Conn::new(stream);
             assert!(!conn.is_ready());
-            assert_eq!(conn.provisional().map(|p| p.sas.as_str()), Some("ABC-123"));
+            assert_eq!(
+                conn.provisional().map(|p| p.sas.to_string()),
+                Some("ABC-123".to_owned())
+            );
 
             assert!(conn.take_writer().is_some());
             assert!(conn.take_writer().is_none(), "the write half is in flight");
@@ -1700,7 +1703,7 @@ mod tests {
 
             let pairing = begin_pairing(&daemon).await;
             let attempt = published_attempt(&daemon.trust).await;
-            assert_eq!(attempt.sas, pairing.sas(), "both sides derive one code");
+            assert_eq!(attempt.sas, *pairing.sas(), "both sides derive one code");
             PairingWindow::decide(daemon.trust.pairing(), &attempt.sas, true).unwrap();
 
             let (client, snapshot) = pairing.confirm("test-ui").await.expect("paired");
@@ -1746,7 +1749,7 @@ mod tests {
             codec::write(
                 &mut stream,
                 &ClientMessage::PairConfirm {
-                    sas: "000-000".to_owned(),
+                    sas: quic::Sas::parse("000-000").expect("code"),
                     name: "impostor".to_owned(),
                 },
             )
@@ -1760,7 +1763,7 @@ mod tests {
                 PairingWindow::read(daemon.trust.pairing())
                     .unwrap()
                     .attempt()
-                    .is_none_or(|attempt| attempt.decision.is_none()),
+                    .is_none_or(|attempt| attempt.decision == quic::Decision::Pending),
                 "nothing approved this attempt"
             );
             let peers = Peers::load(daemon.trust.peers()).unwrap();

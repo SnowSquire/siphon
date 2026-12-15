@@ -69,7 +69,7 @@ pub enum UiEvent {
     /// derived, which the person compares with the daemon's terminal before
     /// anything is sent over it.
     PairCode {
-        sas: String,
+        sas: siphon_shared::riffle::quic::Sas,
     },
     /// A pairing finished. The worker connects to that daemon from now on; the
     /// window is told so it can write the connection down.
@@ -130,7 +130,7 @@ pub enum Intent {
     },
     /// Sends the code back, if it is the one this handshake derived.
     PairConfirm {
-        code: String,
+        code: siphon_shared::riffle::quic::Sas,
     },
 }
 
@@ -171,7 +171,7 @@ impl IntentSender {
     ///
     /// The worker compares it with the one it derived before spending the one
     /// attempt the pairing window allows.
-    pub fn pair_confirm(&self, code: String) {
+    pub fn pair_confirm(&self, code: siphon_shared::riffle::quic::Sas) {
         self.queue(Intent::PairConfirm { code });
     }
 
@@ -381,21 +381,6 @@ async fn begin_pairing(
     })
 }
 
-/// Whether a typed code is the one the handshake derived.
-///
-/// Case, the hyphen and stray spaces are the person's business: the two sides
-/// derive the same six characters, and a terminal is not where one learns to
-/// type them exactly as a parser wants.
-fn codes_match(typed: &str, derived: &str) -> bool {
-    let normalize = |code: &str| -> String {
-        code.chars()
-            .filter(|character| !character.is_whitespace() && *character != '-')
-            .flat_map(char::to_uppercase)
-            .collect()
-    };
-    normalize(typed) == normalize(derived)
-}
-
 /// Serves one connection until the backend or the UI goes away.
 async fn serve_connection(
     client: Client,
@@ -519,7 +504,7 @@ async fn serve_connection(
                     compio::runtime::spawn(async move {
                         match begin_pairing(endpoint.clone(), pin).await {
                             Ok(hold) => {
-                                let sas = hold.pairing.sas().to_owned();
+                                let sas = *hold.pairing.sas();
                                 // Stored before the event: the confirm that
                                 // follows the code has to find it.
                                 *slot.borrow_mut() = Some(hold);
@@ -548,7 +533,7 @@ async fn serve_connection(
                     // Nothing is sent on a code that does not match: the
                     // provisional connection is dropped instead, and the daemon
                     // never hears a confirmation for this attempt.
-                    if !codes_match(&code, pairing.sas()) {
+                    if code != *pairing.sas() {
                         let _ = events.try_send(UiEvent::PairFailed(
                             "that is not the code this handshake derived".to_owned(),
                         ));
@@ -769,7 +754,7 @@ pub enum PairPhase {
     Connecting,
     /// A provisional connection is up and this is the code both sides derived.
     /// The daemon's terminal shows the same one; nothing has been sent yet.
-    Code(String),
+    Code(siphon_shared::riffle::quic::Sas),
     /// The confirmation is with the daemon.
     Confirming,
     /// The window is on that daemon now.
@@ -1601,11 +1586,11 @@ mod tests {
         scope.with(|| {
             let state = unpersisted();
             state.apply_event(UiEvent::PairCode {
-                sas: "7K4Q-2M9X".to_owned(),
+                sas: siphon_shared::riffle::quic::Sas::parse("7K4Q-2M").expect("code"),
             });
             assert_eq!(
                 state.pair.get_untracked(),
-                PairPhase::Code("7K4Q-2M9X".to_owned())
+                PairPhase::Code(siphon_shared::riffle::quic::Sas::parse("7K4Q-2M").expect("code"))
             );
             assert!(!state.pair.get_untracked().busy());
 
@@ -1622,10 +1607,13 @@ mod tests {
     /// and stray spaces are not part of the comparison.
     #[test]
     fn a_typed_code_is_compared_without_its_formatting() {
-        assert!(codes_match("7K4Q-2M9X", "7K4Q-2M9X"));
-        assert!(codes_match("7k4q-2m9x", "7K4Q-2M9X"));
-        assert!(codes_match(" 7K4Q2M9X ", "7K4Q-2M9X"));
-        assert!(!codes_match("7K4Q-2M9Y", "7K4Q-2M9X"));
-        assert!(!codes_match("", "7K4Q-2M9X"));
+        use siphon_shared::riffle::quic::Sas;
+
+        let derived = Sas::parse("7K4Q-2M").expect("code");
+        assert_eq!(Sas::parse("7K4Q-2M"), Some(derived));
+        assert_eq!(Sas::parse("7k4q-2m"), Some(derived));
+        assert_eq!(Sas::parse(" 7K4Q2M "), Some(derived));
+        assert_ne!(Sas::parse("7K4Q-2N"), Some(derived));
+        assert_eq!(Sas::parse(""), None);
     }
 }

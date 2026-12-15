@@ -332,7 +332,7 @@ impl Pairing {
 
     /// The six characters to compare with the daemon's.
     #[must_use]
-    pub fn sas(&self) -> &str {
+    pub const fn sas(&self) -> &quic::Sas {
         self.stream.sas()
     }
 
@@ -346,7 +346,7 @@ impl Pairing {
     /// Sends the code. The daemon answers `Welcome` and the snapshot when it
     /// matches, and drops the connection when it does not.
     pub async fn confirm(self, name: &str) -> Result<(Client, Snapshot), ConnectError> {
-        let sas = self.stream.sas().to_owned();
+        let sas = *self.stream.sas();
         let datagrams = self.stream.datagrams();
         let stream = self.stream.into_stream();
         Client::connect_over(

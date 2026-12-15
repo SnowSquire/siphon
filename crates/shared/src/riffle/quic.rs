@@ -540,18 +540,30 @@ impl Peers {
     }
 }
 
+/// The operator's answer for one pairing attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decision {
+    /// No answer yet.
+    #[default]
+    Pending,
+    /// The operator approved this attempt's code.
+    Approved,
+    /// The operator refused it.
+    Denied,
+}
+
 /// The one attempt a pairing window is for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingAttempt {
     /// The code the daemon derived for this handshake, as `XXX-XXX`.
-    pub sas: String,
+    pub sas: Sas,
     /// The client's key, waiting to be added.
     pub spki: Pin,
     pub at_ms: u64,
     /// The operator's answer for this attempt. It lives with the attempt so an
     /// answer can never outlive the code it answered.
     #[serde(default)]
-    pub decision: Option<bool>,
+    pub decision: Decision,
 }
 
 /// A pairing window: open until `expires_ms`, for one attempt, or closed.
@@ -631,33 +643,33 @@ impl PairingWindow {
     /// "One attempt at a time" is the file's own shape: a second handshake
     /// during the same window replaces the attempt, and its code is what the
     /// daemon will compare against — so the earlier approval cannot be reused.
-    pub fn record_attempt(path: &Path, sas: &str, spki: &Pin) -> Result<Self, Error> {
+    pub fn record_attempt(path: &Path, sas: &Sas, spki: &Pin) -> Result<Self, Error> {
         let Some(mut pairing) = Self::read(path) else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
-        pairing.set_attempt(sas, spki)?;
+        pairing.set_attempt(*sas, spki)?;
         pairing.save(path)?;
         Ok(pairing)
     }
 
     /// [`Self::record_attempt`] with `compio::fs`.
-    pub async fn record_attempt_async(path: &Path, sas: &str, spki: &Pin) -> Result<Self, Error> {
+    pub async fn record_attempt_async(path: &Path, sas: &Sas, spki: &Pin) -> Result<Self, Error> {
         let Some(mut pairing) = Self::read_async(path).await else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
-        pairing.set_attempt(sas, spki)?;
+        pairing.set_attempt(*sas, spki)?;
         pairing.save_async(path).await?;
         Ok(pairing)
     }
 
-    fn set_attempt(&mut self, sas: &str, spki: &Pin) -> Result<(), Error> {
+    fn set_attempt(&mut self, sas: Sas, spki: &Pin) -> Result<(), Error> {
         match self {
             Self::Open { attempt, .. } => {
                 *attempt = Some(PairingAttempt {
-                    sas: sas.to_owned(),
+                    sas,
                     spki: *spki,
                     at_ms: now_ms(),
-                    decision: None,
+                    decision: Decision::Pending,
                 });
                 Ok(())
             }
@@ -666,7 +678,7 @@ impl PairingWindow {
     }
 
     /// Records the operator's answer for one attempt.
-    pub fn decide(path: &Path, sas: &str, approve: bool) -> Result<Self, Error> {
+    pub fn decide(path: &Path, sas: &Sas, approve: bool) -> Result<Self, Error> {
         let Some(mut pairing) = Self::read(path) else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
@@ -676,12 +688,16 @@ impl PairingWindow {
         let Some(attempt) = pairing.attempt_mut() else {
             return Err(Error::Pairing("no pairing attempt to answer".to_owned()));
         };
-        if attempt.sas != sas {
+        if attempt.sas != *sas {
             return Err(Error::Pairing(
                 "the pairing attempt changed while asking".to_owned(),
             ));
         }
-        attempt.decision = Some(approve);
+        attempt.decision = if approve {
+            Decision::Approved
+        } else {
+            Decision::Denied
+        };
         pairing.save(path)?;
         Ok(pairing)
     }
@@ -732,11 +748,11 @@ impl PairingWindow {
     /// Whether the operator approved exactly this code, while the window is
     /// still open. An expired window approves nothing.
     #[must_use]
-    pub fn approved(&self, sas: &str) -> bool {
+    pub fn approved(&self, sas: &Sas) -> bool {
         self.is_open()
-            && self
-                .attempt()
-                .is_some_and(|attempt| attempt.decision == Some(true) && attempt.sas == sas)
+            && self.attempt().is_some_and(|attempt| {
+                attempt.decision == Decision::Approved && attempt.sas == *sas
+            })
     }
 
     fn save(&self, path: &Path) -> Result<(), Error> {
@@ -842,7 +858,7 @@ impl TrustSnapshot {
                     window.is_open()
                         && window
                             .attempt()
-                            .is_none_or(|attempt| attempt.decision.is_none())
+                            .is_none_or(|attempt| attempt.decision == Decision::Pending)
                 })
                 .map(PairingWindow::expires_ms),
         }
@@ -953,30 +969,104 @@ enum Verdict {
 /// between an honest pair and a swapped key, but it would be *identical* on
 /// both of a MITM's legs, so it detects a wrong key and never an active
 /// attacker. The exporter is what makes the code proof rather than comparison.
-fn sas(seed: &[u8], server_spki: &Pin, client_spki: &Pin) -> String {
-    let mut material = Vec::with_capacity(seed.len() + 64);
-    material.extend_from_slice(seed);
-    material.extend_from_slice(server_spki.bytes());
-    material.extend_from_slice(client_spki.bytes());
-    let digest = sha256(&material);
-    let packed = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
-    let mut out = String::with_capacity(7);
-    for index in 0..6u32 {
-        if index == 3 {
-            out.push('-');
-        }
-        let shift = 25 - index * 5;
-        let slot = usize::try_from((packed >> shift) & 0x1f).unwrap_or(0);
-        out.push(char::from(SAS_ALPHABET[slot]));
+/// The pairing comparison code: six base32 characters (30 bits) packed
+/// into a `u32`. The typed form is only its rendering (`XXX-XXX`); every
+/// comparison, storage and wire use is the integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Sas(u32);
+
+impl Sas {
+    /// Derives the code for one handshake from its exporter seed and both
+    /// pins (see the module docs above `derive` for why the seed matters).
+    #[must_use]
+    pub fn derive(seed: &[u8], server_spki: &Pin, client_spki: &Pin) -> Self {
+        let mut material = Vec::with_capacity(seed.len() + 64);
+        material.extend_from_slice(seed);
+        material.extend_from_slice(server_spki.bytes());
+        material.extend_from_slice(client_spki.bytes());
+        let digest = sha256(&material);
+        let packed = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+        Self(packed & 0x3fff_ffff)
     }
-    out
+
+    /// Parses a code a person typed: case, the hyphen and stray spaces
+    /// are not part of the comparison.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut value = 0u32;
+        let mut count = 0u32;
+        for character in text.chars() {
+            if character == '-' || character.is_whitespace() {
+                continue;
+            }
+            if count >= 6 {
+                return None;
+            }
+            let upper = character.to_ascii_uppercase();
+            let byte = u8::try_from(upper).ok()?;
+            let slot = SAS_ALPHABET
+                .iter()
+                .position(|&candidate| candidate == byte)?;
+            value |= u32::try_from(slot).unwrap_or_default() << (25 - count * 5);
+            count += 1;
+        }
+        (count == 6).then_some(Self(value))
+    }
+}
+
+impl std::fmt::Display for Sas {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for index in 0..6u32 {
+            if index == 3 {
+                formatter.write_str("-")?;
+            }
+            let shift = 25 - index * 5;
+            let slot = usize::try_from((self.0 >> shift) & 0x1f).unwrap_or(0);
+            formatter.write_str(std::str::from_utf8(&[SAS_ALPHABET[slot]]).unwrap_or("?"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Sas {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Sas {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SasVisitor;
+        impl serde::de::Visitor<'_> for SasVisitor {
+            type Value = Sas;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a six-character pairing code")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Sas::parse(value).ok_or_else(|| E::custom("not a valid pairing code"))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                self.visit_str(&value)
+            }
+        }
+        deserializer.deserialize_str(SasVisitor)
+    }
 }
 
 /// The code for this connection, from whichever side is asking.
 ///
 /// Both sides call the same exporter with the same label, so they get the same
 /// seed; the pin order is fixed (daemon first) so the two arguments agree.
-fn session_sas(connection: &Connection, local_pin: &Pin, peer_pin: &Pin) -> Result<String, Error> {
+fn session_sas(connection: &Connection, local_pin: &Pin, peer_pin: &Pin) -> Result<Sas, Error> {
     let mut seed = [0u8; 32];
     connection
         .export_keying_material(&mut seed, SAS_LABEL, SAS_CONTEXT)
@@ -986,7 +1076,7 @@ fn session_sas(connection: &Connection, local_pin: &Pin, peer_pin: &Pin) -> Resu
     } else {
         (peer_pin, local_pin)
     };
-    Ok(sas(&seed, server_pin, client_pin))
+    Ok(Sas::derive(&seed, server_pin, client_pin))
 }
 
 /// The peer's SPKI pin, from the certificate chain the handshake exchanged.
@@ -1348,7 +1438,7 @@ pub struct Session {
     datagrams: Datagrams,
     stream: Stream,
     pin: Pin,
-    sas: String,
+    sas: Sas,
 }
 
 impl Session {
@@ -1361,7 +1451,7 @@ impl Session {
     /// The code both sides derived. Compare it, then either send it back as a
     /// `PairConfirm` or ignore it.
     #[must_use]
-    pub fn sas(&self) -> &str {
+    pub const fn sas(&self) -> &Sas {
         &self.sas
     }
 
@@ -1413,7 +1503,7 @@ impl Session {
 pub struct Handshake {
     connection: Connection,
     pin: Pin,
-    sas: String,
+    sas: Sas,
 }
 
 impl Handshake {
@@ -1425,7 +1515,7 @@ impl Handshake {
 
     /// The code both sides derived for this handshake.
     #[must_use]
-    pub fn sas(&self) -> &str {
+    pub const fn sas(&self) -> &Sas {
         &self.sas
     }
 
@@ -1912,12 +2002,13 @@ mod tests {
         let seed = [7u8; 32];
         let daemon = Pin::parse(&"aa".repeat(32)).expect("pin");
         let client = Pin::parse(&"bb".repeat(32)).expect("pin");
-        let first = sas(&seed, &daemon, &client);
-        assert_eq!(first, sas(&seed, &daemon, &client));
-        assert_eq!(first.len(), 7);
-        assert_eq!(first.as_bytes()[3], b'-');
+        let first = Sas::derive(&seed, &daemon, &client);
+        assert_eq!(first, Sas::derive(&seed, &daemon, &client));
+        assert_eq!(first.to_string().len(), 7);
+        assert_eq!(first.to_string().as_bytes()[3], b'-');
         assert!(
             first
+                .to_string()
                 .chars()
                 .filter(|c| *c != '-')
                 .all(|c| SAS_ALPHABET.contains(&u8::try_from(c).unwrap_or(0)))
@@ -1926,14 +2017,14 @@ mod tests {
         // Either key, either order, and the seed itself: all four change it.
         assert_ne!(
             first,
-            sas(&seed, &daemon, &Pin::parse(&"cc".repeat(32)).expect("pin"))
+            Sas::derive(&seed, &daemon, &Pin::parse(&"cc".repeat(32)).expect("pin"))
         );
         assert_ne!(
             first,
-            sas(&seed, &Pin::parse(&"cc".repeat(32)).expect("pin"), &client)
+            Sas::derive(&seed, &Pin::parse(&"cc".repeat(32)).expect("pin"), &client)
         );
-        assert_ne!(first, sas(&seed, &client, &daemon));
-        assert_ne!(first, sas(&[8u8; 32], &daemon, &client));
+        assert_ne!(first, Sas::derive(&seed, &client, &daemon));
+        assert_ne!(first, Sas::derive(&[8u8; 32], &daemon, &client));
     }
 
     #[test]
@@ -1997,7 +2088,7 @@ mod tests {
 
         PairingWindow::record_attempt(
             trust.pairing(),
-            "ABC-123",
+            &Sas::parse("ABC-123").expect("code"),
             &Pin::parse(&"ee".repeat(32)).expect("pin"),
         )
         .expect("attempt");
@@ -2005,13 +2096,17 @@ mod tests {
             .expect("read")
             .attempt()
             .cloned();
-        assert_eq!(attempt.expect("attempt").sas, "ABC-123");
+        assert_eq!(
+            attempt.expect("attempt").sas,
+            Sas::parse("ABC-123").expect("code")
+        );
 
-        PairingWindow::decide(trust.pairing(), "ABC-123", true).expect("decide");
+        PairingWindow::decide(trust.pairing(), &Sas::parse("ABC-123").expect("code"), true)
+            .expect("decide");
         let pairing = PairingWindow::read(trust.pairing()).expect("read");
-        assert!(pairing.approved("ABC-123"));
+        assert!(pairing.approved(&Sas::parse("ABC-123").expect("code")));
         assert!(
-            !pairing.approved("XYZ-789"),
+            !pairing.approved(&Sas::parse("XYZ-789").expect("code")),
             "a different attempt is not approved"
         );
 
@@ -2019,19 +2114,19 @@ mod tests {
         // an old `y` cannot admit it.
         PairingWindow::record_attempt(
             trust.pairing(),
-            "XYZ-789",
+            &Sas::parse("XYZ-789").expect("code"),
             &Pin::parse(&"ff".repeat(32)).expect("pin"),
         )
         .expect("attempt");
         let pairing = PairingWindow::read(trust.pairing()).expect("read");
-        assert!(!pairing.approved("XYZ-789"));
-        assert!(!pairing.approved("ABC-123"));
+        assert!(!pairing.approved(&Sas::parse("XYZ-789").expect("code")));
+        assert!(!pairing.approved(&Sas::parse("ABC-123").expect("code")));
 
         PairingWindow::close(trust.pairing()).expect("close");
         let pairing = PairingWindow::read(trust.pairing()).expect("read");
         assert!(!pairing.is_open());
         assert!(
-            !pairing.approved("ABC-123"),
+            !pairing.approved(&Sas::parse("ABC-123").expect("code")),
             "an expired window approves nothing"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -2283,13 +2378,16 @@ mod tests {
         assert!(
             PairingWindow::record_attempt(
                 trust.pairing(),
-                "ABC-123",
+                &Sas::parse("ABC-123").expect("code"),
                 &Pin::parse(&"ee".repeat(32)).expect("pin")
             )
             .is_err(),
             "a closed window takes no attempt"
         );
-        assert!(PairingWindow::decide(trust.pairing(), "ABC-123", true).is_err());
+        assert!(
+            PairingWindow::decide(trust.pairing(), &Sas::parse("ABC-123").expect("code"), true)
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
