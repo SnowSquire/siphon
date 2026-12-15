@@ -481,7 +481,7 @@ impl App {
     /// Whether the credit loop may run: a TV access token in hand and
     /// an account to credit. Signed out, watchpoints is inert.
     const fn watchpoints_ready(&self) -> bool {
-        self.tv_access.is_some() && self.config.account.is_some()
+        self.login_state.access.is_some() && self.config.account.is_some()
     }
 
     /// The stable per-install device id, generated (and queued for
@@ -515,7 +515,7 @@ impl App {
         if !self.watchpoints_ready() {
             return None;
         }
-        let access = self.tv_access.clone()?;
+        let access = self.login_state.access.clone()?;
         let device_id = self.ensure_device_id();
         let session_id = self.ensure_session_id();
         Some((access, device_id, session_id))

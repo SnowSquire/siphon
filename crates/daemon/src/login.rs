@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use siphon_shared::riffle::Account;
+use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::Update;
@@ -86,6 +87,36 @@ impl LoginFlow {
     }
 }
 
+/// The login subsystem's state, owned by `App` as one field: the
+/// device-flow attempt, both halves of the TV credential (runtime
+/// mirrors of `auth.json`, seeded once at startup), the startup dues,
+/// and the published auth view cached for snapshots.
+#[derive(Debug, Clone)]
+pub struct LoginState {
+    /// The TV device-flow login attempt in progress, if any.
+    pub flow: LoginFlow,
+    /// Epoch source for login attempts: bumped per start/cancel so a
+    /// superseded attempt's completions are ignored.
+    pub epoch: Generation,
+    /// The current TV access token. `None` until enrollment, startup
+    /// validation, or a refresh mints one.
+    pub access: Option<String>,
+    /// The stored TV refresh token. Seeded with `access` at startup so
+    /// no reactor path re-reads the file to refresh.
+    pub refresh: Option<String>,
+    /// A TV refresh/validation exchange is in flight.
+    pub refreshing: bool,
+    /// A stored TV credential is owed its startup validation; the loop
+    /// spawns it on its first pass (spawning in `App::new` would panic
+    /// outside a runtime, and tests construct `App` directly).
+    pub refresh_due: bool,
+    /// The stored account has no resolvable avatar picture yet; the loop
+    /// resolves one on its first pass, like the startup validation.
+    pub avatar_due: bool,
+    /// The login state as published, cached for snapshots.
+    pub view: AuthView,
+}
+
 /// A finished enrollment: the credential pair plus the resolved account
 /// (avatar included when the cache accepted one).
 pub struct Enrollment {
@@ -139,18 +170,19 @@ impl App {
     /// caches it for snapshots. Callers set `auth.account` /
     /// `auth.login_again` at the transition before calling.
     pub(crate) fn publish_auth(&mut self) {
-        self.auth.phase = self.login.phase();
-        self.bus.publish(Update::Auth(self.auth.clone()));
+        self.login_state.view.phase = self.login_state.flow.phase();
+        self.bus
+            .publish(Update::Auth(self.login_state.view.clone()));
     }
 
     /// Starts a device-flow login. A no-op while one is already running.
     pub(crate) fn start_login(&mut self) {
-        if self.login.epoch().is_some() {
+        if self.login_state.flow.epoch().is_some() {
             return;
         }
-        let epoch = self.login_epoch.bump();
-        self.login = LoginFlow::Requesting { epoch };
-        self.auth.login_again = false;
+        let epoch = self.login_state.epoch.bump();
+        self.login_state.flow = LoginFlow::Requesting { epoch };
+        self.login_state.view.login_again = false;
         self.publish_auth();
         let client = Rc::clone(&self.client);
         let device_id = self.ensure_device_id();
@@ -170,8 +202,8 @@ impl App {
     /// the poll timer, the poll itself and every completion keyed to
     /// the old epoch become no-ops. Stored credentials are untouched.
     pub(crate) fn cancel_login(&mut self) {
-        self.login_epoch.bump();
-        self.login = LoginFlow::Idle;
+        self.login_state.epoch.bump();
+        self.login_state.flow = LoginFlow::Idle;
         self.publish_auth();
     }
 
@@ -181,14 +213,14 @@ impl App {
     /// session ends with it (the reconnect that follows is public-only
     /// until the next login).
     pub(crate) async fn logout(&mut self) {
-        self.login_epoch.bump();
-        self.login = LoginFlow::Idle;
-        self.tv_access = None;
-        self.tv_refresh = None;
+        self.login_state.epoch.bump();
+        self.login_state.flow = LoginFlow::Idle;
+        self.login_state.access = None;
+        self.login_state.refresh = None;
         self.registry.set_playback_auth(None);
-        self.tv_refreshing = false;
-        self.auth.login_again = false;
-        self.auth.account = None;
+        self.login_state.refreshing = false;
+        self.login_state.view.login_again = false;
+        self.login_state.view.account = None;
         self.config.account = None;
         self.drop_oauth_subs();
         if let Err(error) = auth::clear_async().await {
@@ -210,7 +242,8 @@ impl App {
         epoch: Generation,
         result: Result<auth::DeviceCodeGrant, String>,
     ) {
-        if !matches!(&self.login, LoginFlow::Requesting { epoch: live } if *live == epoch) {
+        if !matches!(&self.login_state.flow, LoginFlow::Requesting { epoch: live } if *live == epoch)
+        {
             return;
         }
         match result {
@@ -223,7 +256,7 @@ impl App {
                         .unwrap_or(i64::MAX),
                 );
                 let interval = grant.interval.max(1);
-                self.login = LoginFlow::Polling {
+                self.login_state.flow = LoginFlow::Polling {
                     epoch,
                     device_code: grant.device_code,
                     user_code: grant.user_code,
@@ -245,11 +278,11 @@ impl App {
             device_code,
             expires_at_ms,
             ..
-        } = &self.login
+        } = &self.login_state.flow
         else {
             return;
         };
-        if self.login.epoch() != Some(epoch) {
+        if self.login_state.flow.epoch() != Some(epoch) {
             return;
         }
         if crate::time::now_ms() > *expires_at_ms {
@@ -278,7 +311,7 @@ impl App {
         epoch: Generation,
         result: Result<auth::TokenGrant, auth::LoginPollError>,
     ) {
-        let interval = match &self.login {
+        let interval = match &self.login_state.flow {
             LoginFlow::Polling {
                 epoch: live,
                 interval,
@@ -288,7 +321,7 @@ impl App {
         };
         match result {
             Ok(grant) => {
-                self.login = LoginFlow::Authorizing { epoch };
+                self.login_state.flow = LoginFlow::Authorizing { epoch };
                 self.publish_auth();
                 let client = Rc::clone(&self.client);
                 self.spawn_job(async move {
@@ -301,7 +334,7 @@ impl App {
             }
             Err(auth::LoginPollError::SlowDown) => {
                 let widened = interval.saturating_add(5);
-                if let LoginFlow::Polling { interval: slot, .. } = &mut self.login {
+                if let LoginFlow::Polling { interval: slot, .. } = &mut self.login_state.flow {
                     *slot = widened;
                 }
                 self.schedule_login_poll(epoch, widened);
@@ -329,7 +362,8 @@ impl App {
         epoch: Generation,
         result: Result<Enrollment, String>,
     ) {
-        if !matches!(&self.login, LoginFlow::Authorizing { epoch: live } if *live == epoch) {
+        if !matches!(&self.login_state.flow, LoginFlow::Authorizing { epoch: live } if *live == epoch)
+        {
             return;
         }
         match result {
@@ -340,14 +374,14 @@ impl App {
                     self.fail_login(format!("could not store the login credential: {error}"));
                     return;
                 }
-                self.tv_access = Some(enrollment.access.clone());
-                self.tv_refresh = Some(enrollment.refresh);
+                self.login_state.access = Some(enrollment.access.clone());
+                self.login_state.refresh = Some(enrollment.refresh);
                 self.registry.set_playback_auth(Some(enrollment.access));
                 let login = enrollment.account.login.clone();
                 self.config.account = Some(enrollment.account.clone());
-                self.auth.account = Some(enrollment.account);
-                self.auth.login_again = false;
-                self.login = LoginFlow::Idle;
+                self.login_state.view.account = Some(enrollment.account);
+                self.login_state.view.login_again = false;
+                self.login_state.flow = LoginFlow::Idle;
                 self.publish_auth();
                 self.publish_config();
                 self.queue_save();
@@ -417,7 +451,7 @@ impl App {
                 if let Some(account) = self.config.account.as_mut() {
                     account.avatar = None;
                 }
-                self.auth.account = self.config.account.clone();
+                self.login_state.view.account = self.config.account.clone();
                 self.publish_auth();
                 self.publish_config();
                 self.queue_save();
@@ -428,16 +462,17 @@ impl App {
             account.avatar = Some(avatar);
         }
         if self
-            .auth
+            .login_state
+            .view
             .account
             .as_ref()
             .is_some_and(|account| account.user_id == user_id)
         {
-            if let Some(account) = self.auth.account.as_mut() {
+            if let Some(account) = self.login_state.view.account.as_mut() {
                 account.avatar = Some(avatar);
             }
         } else {
-            self.auth.account = self.config.account.clone();
+            self.login_state.view.account = self.config.account.clone();
         }
         self.publish_auth();
         self.publish_config();
@@ -451,11 +486,11 @@ impl App {
     /// not the normal path. Installs from before access tokens were
     /// stored have only a refresh token and go straight there.
     pub(crate) fn request_startup_tv_token(&mut self) {
-        if self.tv_refreshing {
+        if self.login_state.refreshing {
             return;
         }
-        if let Some(access) = self.tv_access.clone() {
-            self.tv_refreshing = true;
+        if let Some(access) = self.login_state.access.clone() {
+            self.login_state.refreshing = true;
             let client = Rc::clone(&self.client);
             self.spawn_job(async move {
                 let result = auth::validate(&client, &access).await;
@@ -477,7 +512,7 @@ impl App {
         access: String,
         result: Result<Account, String>,
     ) {
-        self.tv_refreshing = false;
+        self.login_state.refreshing = false;
         match result {
             Ok(mut account) => {
                 if self
@@ -494,10 +529,10 @@ impl App {
                 }
                 let changed = self.config.account.as_ref() != Some(&account);
                 self.config.account = Some(account.clone());
-                self.tv_access = Some(access.clone());
+                self.login_state.access = Some(access.clone());
                 self.registry.set_playback_auth(Some(access));
-                self.auth.login_again = false;
-                self.auth.account = Some(account);
+                self.login_state.view.login_again = false;
+                self.login_state.view.account = Some(account);
                 self.publish_auth();
                 if changed {
                     self.publish_config();
@@ -509,7 +544,7 @@ impl App {
             }
             Err(error) => {
                 if error.contains("401") {
-                    if self.tv_refresh.is_some() {
+                    if self.login_state.refresh.is_some() {
                         self.request_tv_refresh();
                     } else {
                         self.mark_login_again("the stored TV access token was rejected", true)
@@ -539,13 +574,13 @@ impl App {
     /// Deduped: concurrent callers (startup, auth rejection mid-flight)
     /// share the one exchange in flight.
     pub(crate) fn request_tv_refresh(&mut self) {
-        if self.tv_refreshing {
+        if self.login_state.refreshing {
             return;
         }
-        let Some(refresh) = self.tv_refresh.clone() else {
+        let Some(refresh) = self.login_state.refresh.clone() else {
             return;
         };
-        self.tv_refreshing = true;
+        self.login_state.refreshing = true;
         let client = Rc::clone(&self.client);
         let device_id = self.ensure_device_id();
         self.spawn_job(async move {
@@ -564,7 +599,7 @@ impl App {
     /// when Twitch issued a new one and re-authenticates Hermes;
     /// failure is the one-way transition into "log in again".
     pub(crate) async fn on_tv_refreshed(&mut self, result: Result<auth::TokenGrant, String>) {
-        self.tv_refreshing = false;
+        self.login_state.refreshing = false;
         match result {
             Ok(grant) => {
                 // Persist the minted pair either way: the access token is
@@ -581,12 +616,15 @@ impl App {
                     );
                 }
                 if let Some(rotated) = &grant.refresh_token {
-                    self.tv_refresh = Some(rotated.clone());
+                    self.login_state.refresh = Some(rotated.clone());
                 }
-                self.tv_access = Some(grant.access_token.clone());
+                self.login_state.access = Some(grant.access_token.clone());
                 self.registry.set_playback_auth(Some(grant.access_token));
-                self.auth.login_again = false;
-                self.auth.account.clone_from(&self.config.account);
+                self.login_state.view.login_again = false;
+                self.login_state
+                    .view
+                    .account
+                    .clone_from(&self.config.account);
                 self.publish_auth();
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
@@ -608,16 +646,16 @@ impl App {
     /// file and the UI log bus: living only in the bus made this failure
     /// invisible in `daemon.log`, where it was debugged from.
     pub(crate) async fn mark_login_again(&mut self, reason: &str, clear_tokens: bool) {
-        self.tv_access = None;
+        self.login_state.access = None;
         self.registry.set_playback_auth(None);
-        if self.auth.login_again {
+        if self.login_state.view.login_again {
             return;
         }
-        self.auth.login_again = true;
-        self.auth.account = None;
+        self.login_state.view.login_again = true;
+        self.login_state.view.account = None;
         self.drop_oauth_subs();
         if clear_tokens {
-            self.tv_refresh = None;
+            self.login_state.refresh = None;
         }
         if clear_tokens && let Err(error) = auth::clear_tv_async().await {
             tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
@@ -636,7 +674,7 @@ impl App {
     /// answers `authenticateResponse`; a resumed session is already
     /// authenticated server-side, so callers gate on a fresh session.
     pub(crate) async fn send_authenticate(&mut self) {
-        let Some(token) = self.tv_access.clone() else {
+        let Some(token) = self.login_state.access.clone() else {
             return;
         };
         if !self.hermes.welcomed() {
@@ -660,7 +698,7 @@ impl App {
 
     fn fail_login(&mut self, message: String) {
         self.bus.log(LogLevel::Error, "auth", message.clone());
-        self.login = LoginFlow::Failed(message);
+        self.login_state.flow = LoginFlow::Failed(message);
         self.publish_auth();
     }
 }

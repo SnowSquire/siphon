@@ -314,30 +314,9 @@ pub struct App {
     /// Epoch source for pending sockets: bumped per attempt, carried by the
     /// candidate and its jobs so a superseded one is recognizable.
     pub(crate) pending_epoch: Generation,
-    /// The TV device-flow login attempt in progress, if any.
-    pub(crate) login: crate::login::LoginFlow,
-    /// Epoch source for login attempts: bumped per start/cancel so a
-    /// superseded attempt's completions are ignored.
-    pub(crate) login_epoch: Generation,
-    /// The current TV access token, runtime only. Seeded once from the
-    /// stored credential at startup (the one synchronous file read);
-    /// enrollment and refresh replace it.
-    pub(crate) tv_access: Option<String>,
-    /// The stored TV refresh token, runtime mirror of `auth.json`'s
-    /// half, seeded with `tv_access` at startup so no reactor path
-    /// re-reads the file to refresh.
-    pub(crate) tv_refresh: Option<String>,
-    /// A TV refresh exchange is in flight.
-    pub(crate) tv_refreshing: bool,
-    /// A stored TV credential is owed its startup refresh; the loop
-    /// spawns it on its first pass (spawning in `new` would panic
-    /// outside a runtime, and tests construct `App` directly).
-    pub(crate) tv_refresh_due: bool,
-    /// The stored account has no avatar id yet; the loop resolves one on
-    /// its first pass, like the startup refresh above.
-    pub(crate) account_avatar_due: bool,
-    /// The login state as published, cached for snapshots.
-    pub(crate) auth: AuthView,
+    /// The login subsystem's state (flow, credentials, published view);
+    /// its handlers live in `login.rs`.
+    pub(crate) login_state: crate::login::LoginState,
     /// Runtime watchpoints state (slots, rows, balance); the persisted
     /// attempts/claims live in `config.watchpoints`.
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
@@ -467,16 +446,18 @@ impl App {
             },
             pending_hermes: None,
             pending_epoch: Generation::default(),
-            login: crate::login::LoginFlow::Idle,
-            login_epoch: Generation::default(),
-            tv_access: seed_access,
-            tv_refresh: seed_refresh,
-            tv_refreshing: false,
-            tv_refresh_due: has_tv_credential,
-            account_avatar_due,
+            login_state: crate::login::LoginState {
+                flow: crate::login::LoginFlow::Idle,
+                epoch: Generation::default(),
+                access: seed_access,
+                refresh: seed_refresh,
+                refreshing: false,
+                refresh_due: has_tv_credential,
+                avatar_due: account_avatar_due,
+                view: auth,
+            },
             watchpoints: crate::watchpoints::Watchpoints::default(),
             hermes_authenticated: false,
-            auth,
             session_id: None,
             recovery_url: None,
             socket_closed_at: None,
@@ -518,12 +499,12 @@ impl App {
         ops.push(bus_op(Rc::clone(&self.bus)));
 
         loop {
-            if self.tv_refresh_due {
-                self.tv_refresh_due = false;
+            if self.login_state.refresh_due {
+                self.login_state.refresh_due = false;
                 self.request_startup_tv_token();
             }
-            if self.account_avatar_due {
-                self.account_avatar_due = false;
+            if self.login_state.avatar_due {
+                self.login_state.avatar_due = false;
                 self.request_account_avatar_backfill();
             }
             self.maybe_reconnect();
@@ -693,7 +674,7 @@ impl App {
             }
             crate::hermes::Hermes::Connecting { .. } | crate::hermes::Hermes::Down { .. } => {}
         }
-        if self.tv_access.is_some() {
+        if self.login_state.access.is_some() {
             at = at.min(self.watchpoints.next_cycle());
         }
         // A connected replacement waiting on its welcome gets the same
@@ -1543,7 +1524,7 @@ impl App {
             logs: self.bus.logs(),
             error: self.error.clone(),
             update: self.updates.offer.as_ref().map(update::update_view),
-            auth: self.auth.clone(),
+            auth: self.login_state.view.clone(),
             points_balance: self.watchpoints.balance(),
         }
     }
