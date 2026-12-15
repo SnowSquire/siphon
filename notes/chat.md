@@ -208,15 +208,24 @@ tests pin it.
   `RpcError::BadRequest`; rate-limit queueing is internal (the send gate
   spaces or briefly queues, then sends; it never blocks the loop waiting).
 - IRC send: `@client-nonce=<nonce>` + `reply-parent-msg-id=<id>` when
-  replying, then `PRIVMSG #login :text`. The own message is published under
-  id `local:<nonce>` with `own = true`; Reply stays disabled on it (no
-  server id exists to reply to). `NOTICE` `msg-id`s for refused sends become
-  the composer notice.
+  replying, then `PRIVMSG #login :text`. The id is the **direct parent's**
+  room-local id (in shared chat, the copy in the room being answered — ids
+  differ per room; never a `source-id`, never a synthetic `local:` id).
+  Replying to a reply still names that reply as parent; Twitch derives the
+  thread root server-side. The body is sent as typed — no `@Name` prefix
+  added (the tag alone makes it a reply, per Twitch's own example; a
+  prepended mention would double-notify). The own message is published
+  under id `local:<nonce>` with `own = true`; Reply stays disabled on it
+  (no server id exists to reply to). `NOTICE` `msg-id`s for refused sends
+  become the composer notice.
 - Replies render from the tag snapshot, enriched from the ring when the
   parent is present: protocol carries both `parent_id` and the resolved
   parent summary (sender + body), so a quote renders even when the parent
-  scrolled out of the 200-ring. Thread root id groups replies for the
-  thread view.
+  scrolled out of the 200-ring (tag bodies may be truncated by Twitch).
+  Thread root id groups replies for the thread view. Web clients prepend
+  `@ParentDisplayName ` to the body text itself; segment building strips
+  that one leading mention for display (raw text stays in `text` for
+  search), the same courtesy Chatterino's strip-reply-mention makes.
 
 ### Pins
 
