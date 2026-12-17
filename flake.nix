@@ -210,7 +210,7 @@
           # that is the source and this flake (README.md).
           # The project baseline is x86-64-v3 (AVX2/FMA era): the default
           # payload is built for it, matching the Linux derivation.
-          msvc = callPackage ./nix/msvc.nix { cpu = "x86_64-v3"; };
+          msvc = callPackage ./nix/msvc.nix { cpu = "x86-64-v3"; };
           windows = callPackage ./nix/windows.nix { inherit msvc; };
 
           # One machine's tuning: every C and Rust translation unit built for

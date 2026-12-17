@@ -21,7 +21,7 @@
   llvmPackages_23,
   sources,
   # `-march=` for every C/C++ translation unit and `-C target-cpu=` for rustc,
-  # e.g. `"znver4"`. The default payload passes `"x86_64-v3"` (the project
+  # e.g. `"znver4"`. The default payload passes `"x86-64-v3"` (the project
   # baseline); `null` would keep generic x86-64 for a stranger's machine.
   cpu ? null,
 }:

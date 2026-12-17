@@ -119,7 +119,7 @@ Four pieces are Nix-only plumbing worth knowing about:
 Every Windows payload links libplacebo statically: `nix/msvc.nix` always builds
 the archive, so the executable carries it and the payload is two files.
 The default payloads target the project baseline **x86-64-v3** (AVX2/FMA
-era): `flake.nix` passes `cpu = "x86_64-v3"` to `msvc.nix`, `linux.nix`
+era): `flake.nix` passes `cpu = "x86-64-v3"` to `msvc.nix`, `linux.nix`
 sets the equivalent `RUSTFLAGS`/`-march` flags, and the repo's
 `.cargo/config.toml` makes local builds match. `.#windows-zen4` adds the
 one-machine choice on top, `cpu = "znver4"`, and gives the derivation
