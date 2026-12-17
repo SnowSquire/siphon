@@ -303,7 +303,10 @@ retained for reference, with no phase committed.
 
 Daemon-side toggles live with the other persisted state; per-channel opt-out
 belongs in the daemon config attempt state, not new wire `Channel` fields.
-UI exposure
+`Config::watchpoints_active` (`watchpointsActive`, default on) is the active
+earning/claim switch: off stops minute-watched heartbeats, streak attempts and
+bonus claims (`SendEvents`, `ClaimCommunityPoints`) while still reading the
+streak list and points balance for display. UI exposure
 (streak count/due, balance, next-claim) is phase 2: new `ChannelView` fields
 in `siphon-shared`'s riffle protocol, both sides together, plus settings
 switches. Phase 1 surfaces only channel log lines through the existing bus,

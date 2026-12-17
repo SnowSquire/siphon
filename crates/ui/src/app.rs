@@ -3303,6 +3303,15 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
+    let watchpoints_active = Binding::controlled(
+        Signal::derive_local(move || config.with(|config| config.watchpoints_active)),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |on: bool| {
+                intents.send(Request::SetWatchpointsActive(on));
+            }
+        },
+    );
     let chat_timestamps = Binding::controlled(
         Signal::derive_local(move || settings.with(|settings| settings.chat.show_timestamps)),
         move |on: bool| {
@@ -3533,6 +3542,16 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                             Switch(checked = portrait)
                         }
 
+                        text(class = "settings-subhead") {"Twitch account"}
+                        row(class = "setting-row last") {
+                            column(class = "s-label") {
+                                text(class = "s-label__name") {"Earn points and streaks"}
+                                text(class = "s-sub") {
+                                    "Send minute-watched heartbeats and claim bonus chests. Streaks and balance are still shown."
+                                }
+                            }
+                            Switch(checked = watchpoints_active)
+                        }
                         RemoteDaemon(
                             intents = Rc::clone(&view.intents),
                             phase = state.pair,
@@ -3819,6 +3838,9 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             .map(|balance| format!("◆ {}", format_balance(balance)))
     });
     let claimable = Signal::derive_local(move || {
+        if !state.config.with(|config| config.watchpoints_active) {
+            return None;
+        }
         channels.get().iter().find_map(|row| {
             let (id, claim) = row.with(|channel| {
                 (

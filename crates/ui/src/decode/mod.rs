@@ -103,6 +103,7 @@ use linux::probe as probe_impl;
 
 #[cfg(not(all(feature = "video", target_os = "linux")))]
 mod stub {
+    use super::AudioTap;
     use super::Capabilities;
 
     /// No backend is linked on this build: the `video` feature is off, or

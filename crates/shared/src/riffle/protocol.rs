@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 13; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 14; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -602,11 +602,16 @@ pub struct Config {
     /// Watch-streak attempts and redeemed claim ids (see
     /// [`WatchpointsState`]).
     pub watchpoints: WatchpointsState,
+    /// Send minute-watched heartbeats, work streak attempts, and claim
+    /// bonus chests on the user's behalf. Off still reads the streak list
+    /// and points balance for display, but sends no earning or claim
+    /// mutations to Twitch.
+    pub watchpoints_active: bool,
 }
 
 impl Config {
     /// Current on-disk schema.
-    pub const VERSION: u64 = 8;
+    pub const VERSION: u64 = 9;
 }
 
 impl Default for Config {
@@ -621,6 +626,7 @@ impl Default for Config {
             network: Network::default(),
             device_id: None,
             watchpoints: WatchpointsState::default(),
+            watchpoints_active: true,
         }
     }
 }
@@ -1509,6 +1515,9 @@ pub enum Request {
     /// Resolve third-party emotes in chat (see
     /// [`Config::chat_third_party_emotes`]).
     SetThirdPartyEmotes(bool),
+    /// Send watch heartbeats and claim bonus chests (see
+    /// [`Config::watchpoints_active`]).
+    SetWatchpointsActive(bool),
     /// Fetch one emote's bytes by content id (see
     /// [`ChatSegment::Emote`]); at most [`MAX_EMOTE_IMAGE`].
     GetEmoteImage {
@@ -1641,7 +1650,7 @@ mod tests {
     #[test]
     fn config_defaults_to_the_current_version() {
         assert_eq!(Config::default().version, Config::VERSION);
-        assert_eq!(Config::VERSION, 8);
+        assert_eq!(Config::VERSION, 9);
     }
 
     #[test]

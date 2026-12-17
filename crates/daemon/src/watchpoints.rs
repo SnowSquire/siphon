@@ -491,6 +491,24 @@ impl App {
         self.login_state.access.is_some() && self.config.account.is_some()
     }
 
+    /// Whether active earning and claiming are enabled on top of a signed-in
+    /// account. Reads (streak list, points balance) keep running when off.
+    const fn watchpoints_active(&self) -> bool {
+        self.config.watchpoints_active && self.watchpoints_ready()
+    }
+
+    /// Applies the active-earning switch: turning it off drops the slot and
+    /// attempt bookkeeping and updates the standing rows immediately.
+    pub(crate) fn set_watchpoints_active(&mut self, on: bool) {
+        self.config.watchpoints_active = on;
+        if !on {
+            self.watchpoints.slots.clear();
+            self.watchpoints.farm_order.clear();
+            self.config.watchpoints.attempts.clear();
+            self.sync_all_points();
+        }
+    }
+
     /// The stable per-install device id, generated (and queued for
     /// saving) on first use after a config that predates one.
     pub(crate) fn ensure_device_id(&mut self) -> u128 {
@@ -545,12 +563,14 @@ impl App {
 
         // Streak-list cadence: 5 min ordinary, 45 s while an attempt is
         // awaiting confirmation (events sent, channel since gone quiet).
-        let awaiting = self.config.watchpoints.attempts.iter().any(|attempt| {
-            attempt.events_in_round > 0
-                && attempt
-                    .last_event_ms
-                    .is_some_and(|last| now_ms.saturating_sub(last) >= CONFIRM_AFTER_MS)
-        });
+        let active = self.watchpoints_active();
+        let awaiting = active
+            && self.config.watchpoints.attempts.iter().any(|attempt| {
+                attempt.events_in_round > 0
+                    && attempt
+                        .last_event_ms
+                        .is_some_and(|last| now_ms.saturating_sub(last) >= CONFIRM_AFTER_MS)
+            });
         let read_interval = if awaiting {
             CONFIRM_READ_MS
         } else {
@@ -559,6 +579,9 @@ impl App {
         if now_ms.saturating_sub(self.watchpoints.last_streak_read_ms) >= read_interval {
             self.watchpoints.last_streak_read_ms = now_ms;
             self.spawn_streaks_fetch();
+        }
+        if !active {
+            return;
         }
 
         // Expire slots, then pick credited channels by precedence.
@@ -945,7 +968,7 @@ impl App {
     /// resolves the id when not). Idempotent: the persisted claimed set
     /// and the in-flight set both refuse a second claim on the same id.
     pub(crate) fn enqueue_claim(&mut self, channel_id: u64, claim_id: Option<String>) {
-        if !self.watchpoints_ready() {
+        if !self.watchpoints_active() {
             return;
         }
         let Some(claim_id) = claim_id else {
@@ -1035,7 +1058,9 @@ impl App {
                     if let Some(channel_id) = channel_id {
                         self.confirm_attempt(channel_id, "points-earned push");
                     }
-                } else if let Some(channel_id) = channel_id {
+                } else if let Some(channel_id) = channel_id
+                    && self.config.watchpoints_active
+                {
                     // Slot evidence: the channel is being credited, so
                     // hold its slot from the push rather than the send.
                     let now_ms = crate::time::now_ms();

@@ -70,6 +70,7 @@ struct RawConfig {
     network: Option<Network>,
     device_id: Option<String>,
     watchpoints: Option<WatchpointsState>,
+    watchpoints_active: Option<bool>,
 }
 
 /// The config path under the platform config directory.
@@ -149,7 +150,8 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
     // file, and `account` and `network` are new. v6 -> v7: `deviceId` and
     // `watchpoints` are new; the device id is generated once here and
     // stored explicitly on the next save. v7 -> v8: `chatThirdPartyEmotes`
-    // is new, defaulting on. Nothing here reads the old
+    // is new, defaulting on. v8 -> v9: `watchpointsActive` is new,
+    // defaulting on. Nothing here reads the old
     // fields: serde ignores what it is not told to keep, and a client's first
     // run after the move starts with the defaults.
     // The recording directory: a stored path wins, an explicit null (or an
@@ -181,6 +183,7 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
                 .unwrap_or_else(generate_device_id),
         ),
         watchpoints: raw.watchpoints.unwrap_or_default(),
+        watchpoints_active: raw.watchpoints_active.unwrap_or(true),
     };
     if from < Config::VERSION {
         tracing::info!(
@@ -351,6 +354,20 @@ mod tests {
                 .record_dir
                 .is_some_and(|dir| dir.ends_with("Siphon"))
         );
+    }
+
+    #[test]
+    fn watchpoints_active_defaults_on_and_can_be_turned_off() {
+        let path = scratch_path("watchpoints-active");
+        std::fs::write(&path, r#"{"version":8,"channels":[]}"#).unwrap();
+        assert!(load(&path).watchpoints_active);
+        std::fs::write(
+            &path,
+            r#"{"version":9,"channels":[],"watchpointsActive":false}"#,
+        )
+        .unwrap();
+        assert!(!load(&path).watchpoints_active);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

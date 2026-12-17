@@ -1364,7 +1364,9 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::ClaimPoints { channel } => {
-                self.spawn_points_context(channel);
+                if self.config.watchpoints_active {
+                    self.spawn_points_context(channel);
+                }
                 Ok(Response::Ack)
             }
             Request::ClearError => {
@@ -1448,6 +1450,12 @@ impl App {
                 self.publish_config();
                 self.queue_save();
                 self.chat_third_party_toggled(on);
+                Ok(Response::Ack)
+            }
+            Request::SetWatchpointsActive(on) => {
+                self.set_watchpoints_active(on);
+                self.publish_config();
+                self.queue_save();
                 Ok(Response::Ack)
             }
         }
