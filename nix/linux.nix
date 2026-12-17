@@ -15,6 +15,7 @@
   symlinkJoin,
   libplacebo,
   ffmpegLgpl,
+  alsa-lib,
   vulkan-headers,
   libxkbcommon,
   fontconfig,
@@ -41,8 +42,10 @@ let
     libplacebo
     # The UI's video path (`notes/video-decode.md`): libavcodec/libavutil/
     # libswresample headers for the bindings and the shared libraries to
-    # link. LGPL only — see `ffmpegLgpl` in the flake.
+    # link. LGPL only — see `ffmpegLgpl` in the flake. cpal's ALSA backend
+    # resolves its `alsa.pc` through pkg-config for audio output.
     ffmpegLgpl
+    alsa-lib
     vulkan-headers
     # zgui's text stack resolves system fonts through fontconfig, and the
     # Wayland driver needs xkbcommon. wgpu is only a build-time dependency of
